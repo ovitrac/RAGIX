@@ -22,6 +22,28 @@ SEED = 20
 WRITTEN = sorted(n for n, r in G.SCAN_RECIPES.items() if not r.pending and r.twin_of is None)
 
 
+def _page_rasters(pdf: bytes, gt: dict):
+    """One raster per page: R17 b's strips stacked again, None for b' (no image)."""
+    from PIL import Image
+
+    images, out = iter(_rasters(pdf)), []
+    for page in gt["pages"]:
+        if page["raster_px"] is None:
+            out.append(None)
+            continue
+        enc = next(d for d in page["degradations"] if d["step"] == "encoding")
+        parts = [next(images) for _ in range(enc.get("tiles", 1))]
+        whole = Image.new("L", (parts[0].width, sum(p.height for p in parts)))
+        y = 0
+        for part in parts:
+            whole.paste(part, (0, y))
+            y += part.height
+        assert list(whole.size) == page["raster_px"]
+        out.append(whole)
+    assert next(images, None) is None
+    return out
+
+
 def _noisy(page) -> bool:
     return any(d["step"] in ("noise", "blur") for d in page["degradations"])
 
@@ -41,8 +63,8 @@ def test_p_s4_5_closure_on_every_written_document(scan_doc, recipe):
     from PIL import Image, ImageDraw
 
     d = scan_doc(recipe, "clean", SEED)
-    for raster, page in zip(_rasters(d.pdf_path.read_bytes()), d.gt["pages"]):
-        if _noisy(page):  # a page with its own preset (S14's hard page)
+    for raster, page in zip(_page_rasters(d.pdf_path.read_bytes(), d.gt), d.gt["pages"], strict=True):
+        if _noisy(page) or raster is None:  # S14's hard page; R17 b' has no image
             continue
         dark = np.asarray(raster) < 128
         a = page["affine_design_to_scanpx"]
@@ -54,7 +76,7 @@ def test_p_s4_5_closure_on_every_written_document(scan_doc, recipe):
         assert int(outside.sum()) == 0, (recipe, page["file_page"], int(outside.sum()))
 
 
-@pytest.mark.parametrize("recipe", ["S08", "S11", "S16"])
+@pytest.mark.parametrize("recipe", ["S08", "S11", "S16", "S13a", "S13bp", "S13cp"])
 def test_display_frame_on_marks_and_distractors(scan_doc, tmp_path, recipe):
     if importlib.util.find_spec("pypdfium2") is None:
         pytest.skip("pypdfium2 is not installed")

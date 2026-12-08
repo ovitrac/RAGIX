@@ -87,15 +87,18 @@ def _elements(page):
 # ---------------------------------------------------------------- registry
 
 
-def test_registry_is_closed_and_pending_refuses():
+def test_registry_is_closed_and_pending_refuses(monkeypatch):
     with pytest.raises(G.ScanGenError, match="registry is closed"):
         G.build_document("S99", "clean", 1, fonts=None)
     with pytest.raises(G.ScanGenError, match="registry is closed"):
         G.build_document("S01", "foggy", 1, fonts=None)
+    assert not any(r.pending for r in G.SCAN_RECIPES.values())  # every §7 document is written
+    monkeypatch.setitem(G.SCAN_RECIPES, "S99", G.Recipe("S99", None, ("R17",), "office", 1))
+    monkeypatch.setitem(G.SCAN_RECIPES, "S99r", G.Recipe("S99r", None, (), "office", 1, "rot90key", "S99"))
     with pytest.raises(G.ScanGenError, match="_pending"):
-        G.build_document("S13a", "office", 1, fonts=None)
+        G.build_document("S99", "office", 1, fonts=None)
     with pytest.raises(G.ScanGenError, match="_pending"):
-        G.build_document("S13ap", "office", 1, fonts=None)
+        G.build_document("S99r", "office", 1, fonts=None)
     for bad in (True, -1, "3", 2.0):
         with pytest.raises(G.ScanGenError, match="seed"):
             G.build_document("S01", "clean", bad, fonts=None)
