@@ -93,9 +93,9 @@ def test_registry_is_closed_and_pending_refuses():
     with pytest.raises(G.ScanGenError, match="registry is closed"):
         G.build_document("S01", "foggy", 1, fonts=None)
     with pytest.raises(G.ScanGenError, match="_pending"):
-        G.build_document("S05", "office", 1, fonts=None)
+        G.build_document("S13a", "office", 1, fonts=None)
     with pytest.raises(G.ScanGenError, match="_pending"):
-        G.build_document("S05r", "office", 1, fonts=None)
+        G.build_document("S13ap", "office", 1, fonts=None)
     for bad in (True, -1, "3", 2.0):
         with pytest.raises(G.ScanGenError, match="seed"):
             G.build_document("S01", "clean", bad, fonts=None)

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import dataclasses
 import json
 import math
 import os
@@ -657,6 +658,7 @@ class DesignPage:
         self.distractors: list[dict] = []
         self.pictures: list[dict] = []
         self.paragraphs: list[dict] = []
+        self.leftover = ""  # what the last flow() could not place above the footer
         self.margin = 56.7
         self.y = self.margin + 28.0  # below the header band
         self.recipes: list[str] = []
@@ -720,6 +722,37 @@ class DesignPage:
         self.lines.append(line)
         return line
 
+    def text_rotated(self, x: float, y: float, text: str, angle: float, *, family: str = "sans",
+                     size: float = 10.0, role: str = "body", fill: Sequence[int] = TEXT_INK) -> dict:
+        """A line turned ``angle`` degrees counter-clockwise; (x, y) is the top-left
+        of its turned bounding box. The truth keeps the turned polygon."""
+        Image, ImageDraw = self.Image, self.ImageDraw
+        font = self.font(family, size)
+        l, t, r, b = font.getbbox(text, anchor="la")
+        w, h = int(math.ceil(r)) + 2, int(math.ceil(b)) + 2
+        layer = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(layer).text((0, 0), text, font=font, fill=255, anchor="la")
+        rot = layer.rotate(angle, resample=Image.NEAREST, expand=True)
+        ox, oy = round_half_up(x * self.sx), round_half_up(y * self.sy)
+        self.img.paste(Image.new("RGB", rot.size, tuple(fill)), (ox, oy), rot)
+        self.ink.paste(255, (ox, oy), rot)
+        th = math.radians(angle)
+        cx, cy = w / 2.0, h / 2.0
+        rcx, rcy = rot.width / 2.0, rot.height / 2.0
+        poly = []
+        for px_, py_ in ((l, t), (r, t), (r, b), (l, b)):
+            dx, dy = px_ - cx, py_ - cy
+            poly.append(((ox + rcx + dx * math.cos(th) + dy * math.sin(th)) / self.sx,
+                         (oy + rcy - dx * math.sin(th) + dy * math.cos(th)) / self.sy))
+        xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+        line = {"_key": self._key("L"), "text": text, "role": role,
+                "font": {"family": FAMILY_NAMES[family], "size_pt": size,
+                         "weight": "bold" if family == "sans_bold" else "regular"},
+                "box": [min(xs), min(ys), max(xs), max(ys)], "poly": poly, "angle": angle,
+                "struck_by": None, "occluded_by": []}
+        self.lines.append(line)
+        return line
+
     def flow(self, text: str, *, family: str = "sans", size: float = 10.0, role: str = "body",
              x: float | None = None, width: float | None = None, gap: float = 1.35) -> list[dict]:
         """Wrap ``text`` to the width, one ground-truth line per printed line."""
@@ -736,8 +769,10 @@ class DesignPage:
         if cur:
             wrapped.append(cur)
         out = []
-        for t in wrapped:  # what does not fit is not drawn, so it is not in the truth
+        self.leftover = ""
+        for i, t in enumerate(wrapped):  # what does not fit is not drawn, so it is not in the truth
             if self.y > self.bottom:
+                self.leftover = " ".join(wrapped[i:])
                 break
             out.append(self.text(x, self.y, t, family=family, size=size, role=role))
             self.y += size * gap
@@ -1428,7 +1463,7 @@ def _page_truth(page: DesignPage, *, file_page, D, UC, P, raster, mediabox, crop
                "angle_deg": q_angle(_norm_angle_line(line["angle"] + angle_offset)),
                "struck_by": ids.get(line["struck_by"]) if line["struck_by"] else None,
                "occluded_by": [ids[k] for k in line["occluded_by"]]}
-        rec.update(boxes(line["box"]))
+        rec.update(boxes(line.get("poly") or line["box"]))
         lines_out.append(rec)
     idents_out = []
     by_line = {ln["_key"]: ln for ln in page.lines}
@@ -1491,6 +1526,8 @@ def _page_truth(page: DesignPage, *, file_page, D, UC, P, raster, mediabox, crop
             a, b = _apply(D, seg[0], seg[1]), _apply(D, seg[2], seg[3])
             rec["segment_pt"] = [q2(a[0]), q2(a[1]), q2(b[0]), q2(b[1])]
             rec["struck_text_ids"] = [ids[k] for k in mk["struck_text_keys"]]
+        elif mk["kind"] == "redaction_box":
+            del rec["text"]  # P-S4.8: a redaction box has no content field, by schema
         elif mk["kind"] == "page_counter":
             for f in ("n", "N", "pattern", "sequence_id", "readable"):
                 rec[f] = mk[f]
@@ -1590,6 +1627,9 @@ class DocBuilder:
         self.pages: list[DesignPage] = []
         self.band = False
         self.band_pattern = "Page {n}/{N}"
+        self.seq_of: dict[int, str] = {}  # design page index -> sequence id ("main" when absent)
+        self.seq_pattern: dict[str, str] = {}
+        self.ops: list[dict] = []  # R14 file-page operations, in the order applied
         self.cover_printed = False
         self.family: dict | None = None
         self._fields: DocFields | None = None
@@ -1610,24 +1650,57 @@ class DocBuilder:
             self._fields = _draw_fields(self.st("fields"), self.lang)
         return self._fields
 
+    def _sequences(self) -> dict[str, list[int]]:
+        seqs: dict[str, list[int]] = {}
+        for i in range(len(self.pages)):
+            seqs.setdefault(self.seq_of.get(i, "main"), []).append(i)
+        return seqs
+
     def finalize(self) -> None:
-        """Footer label on every page (§6, place 1); the R02 band once N is known."""
-        N = len(self.pages)
-        for n, page in enumerate(self.pages, start=1):
-            yf = page.h_pt - page.margin + 16.0
-            page.text(page.margin, yf, LABEL_TEXT, family="sans_bold", size=BAND_SIZE, role="label")
-            if self.band:
-                _band(self, page, n, N, yf)
+        """Footer label on every page (§6, place 1); the R02 band once N is known.
+        Counters are printed from the design sequence; R14's operations act on
+        file pages afterwards (``file_order``)."""
+        unreadable = {(o["sequence_id"], o["n"]) for o in self.ops if o["op"] == "unreadable"}
+        for seq_id, members in self._sequences().items():
+            N = len(members)
+            for n, i in enumerate(members, start=1):
+                page = self.pages[i]
+                yf = page.h_pt - page.margin + 16.0
+                page.text(page.margin, yf, LABEL_TEXT, family="sans_bold", size=BAND_SIZE, role="label")
+                if self.band:
+                    _band(self, page, n, N, yf, seq_id, (seq_id, n) in unreadable)
 
     def file_order(self) -> list[int]:
-        return list(range(len(self.pages)))
+        """Design page indices in file order, after R14's remove, duplicate and swap."""
+        seqs = self._sequences()
+        order = list(range(len(self.pages)))
+        for o in self.ops:
+            members = seqs[o["sequence_id"]]
+            if o["op"] == "remove":
+                order.remove(members[o["n"] - 1])
+            elif o["op"] == "duplicate":
+                i = members[o["n"] - 1]
+                order.insert(order.index(i) + 1, i)
+            elif o["op"] == "swap":
+                a, b = (members[k - 1] for k in o["n"])
+                ia, ib = order.index(a), order.index(b)
+                order[ia], order[ib] = b, a
+        return order
 
-    def sequences(self) -> list[dict]:
+    def sequences(self) -> tuple[list[dict], list[dict]]:
+        """(``sequences``, ``missing_pages``) of the ground truth."""
         if not self.band:
-            return []
-        N = len(self.pages)
-        return [{"sequence_id": "main", "pattern": self.band_pattern, "N_printed": N,
-                 "pages_present": list(range(1, N + 1)), "operations": []}]
+            return [], []
+        present_idx = set(self.file_order())
+        out, missing = [], []
+        for seq_id, members in self._sequences().items():
+            N = len(members)
+            present = [n for n, i in enumerate(members, start=1) if i in present_idx]
+            out.append({"sequence_id": seq_id, "pattern": self.seq_pattern.get(seq_id, self.band_pattern),
+                        "N_printed": N, "pages_present": present,
+                        "operations": [o for o in self.ops if o["sequence_id"] == seq_id]})
+            missing += [{"sequence_id": seq_id, "n": n} for n in range(1, N + 1) if n not in present]
+        return out, missing
 
 
 def _nonspace(text: str) -> int:
@@ -1644,7 +1717,8 @@ def _clip_words(text: str, max_chars: int) -> str:
     return out
 
 
-def _band(b: DocBuilder, page: DesignPage, n: int, N: int, yf: float) -> None:
+def _band(b: DocBuilder, page: DesignPage, n: int, N: int, yf: float, seq_id: str = "main",
+          unreadable: bool = False) -> None:
     """R02: running title and "extracted on" in the header, the counter in the footer."""
     f, m = b.fields, page.margin
     yh = m - 26.0
@@ -1654,14 +1728,22 @@ def _band(b: DocBuilder, page: DesignPage, n: int, N: int, yf: float) -> None:
     line = page.text(page.w_pt - m - page.text_width(text, "sans", BAND_SIZE), yh, text,
                      size=BAND_SIZE, role="header")
     page.identifier(line, len(prefix), f.extracted.printed, "extracted_on", f.extracted.iso)
-    pattern = b.band_pattern
+    pattern = b.seq_pattern.get(seq_id, b.band_pattern)
     counter = pattern.format(n=n, N=N)
     cl = page.text(page.w_pt - m - page.text_width(counter, "sans", BAND_SIZE), yf, counter,
                    size=BAND_SIZE, role="page_counter")
     value = f"{n}/{N}" if "{N}" in pattern else str(n)
     page.identifier(cl, counter.index(value), value, "page_counter", value)
-    page.page_counter_mark(cl, n=n, N=N if "{N}" in pattern else None, pattern=pattern,
-                           sequence_id="main")
+    mark = page.page_counter_mark(cl, n=n, N=N if "{N}" in pattern else None, pattern=pattern,
+                                  sequence_id=seq_id, readable=not unreadable)
+    if unreadable:  # R14: the counter overdrawn by seeded strokes, inside its own box
+        st = b.st(f"unreadable:{page.tag}")
+        x0, y0, x1, y1 = (v * s_ for v, s_ in zip(cl["box"], (page.sx, page.sy, page.sx, page.sy)))
+        md = page.ImageDraw.Draw(mark["mask"])
+        for _ in range(60):
+            seg = [(st.uniform(x0, x1), st.uniform(y0, y1)), (st.uniform(x0, x1), st.uniform(y0, y1))]
+            page.draw.line(seg, fill=TEXT_INK, width=2)
+            md.line(seg, fill=255, width=2)
 
 
 def _body_lines(page: DesignPage, st: Stream, lang: str, n_lines: int, size: float = 10.0) -> list[dict]:
@@ -1868,6 +1950,409 @@ def r10_dark(b: DocBuilder, page: DesignPage, *, bordered: bool) -> dict:
     return mark
 
 
+# -- R04/R05 tables ----------------------------------------------------------------
+
+_CONT_COLS = (0, 1, 2, 3, 4, 9)  # Item, Code, Qty, Unit, Value, Status (TABLE_HEADERS / _token kinds)
+_OTHER_COLS = (10, 1, 2, 3, 4, 12)  # Zone, Code, Qty, Unit, Value, Check: another table, same grid
+_CONT_WIDTHS = (40.0, 90.0, 50.0, 50.0, 70.0, 60.0)
+ROW_H = 15.0
+
+
+def _caption_line(page: DesignPage, st: Stream, lang: str, kind: str = "table") -> dict:
+    words = _clip_words(st.choice(BODY[lang]), 34)
+    line = page.text(page.margin, page.y, f"{FIELD_LABELS[lang][kind]} {st.randint(1, 9)} – {words}",
+                     family="sans_bold", size=9.0, role="caption")
+    page.y += 16.0
+    return line
+
+
+def table_part(page: DesignPage, st: Stream, lang: str, *, cols: Sequence[int], widths: Sequence[float],
+               header: bool, start: int, max_rows: int | None = None, logical_table_id: str | None = None) -> tuple[dict, int]:
+    """One page's part of a table: an optional header row, then body rows from
+    item ``start`` until the footer (or ``max_rows``). Returns (table, next item)."""
+    fit = int((page.bottom - page.y - 6.0) // ROW_H) - (1 if header else 0)
+    n_body = max(1, min(fit, max_rows) if max_rows else fit)
+    cells, r0 = [], 0
+    if header:
+        cells += [{"row": 0, "col": c, "text": TABLE_HEADERS[lang][k]} for c, k in enumerate(cols)]
+        r0 = 1
+    for r in range(n_body):
+        for c, k in enumerate(cols):
+            cells.append({"row": r0 + r, "col": c, "text": _token(st, lang, k, start + r)})
+    tab = page.table(page.margin, page.y, list(widths), r0 + n_body, cells, row_h=ROW_H,
+                     header_rows=r0, size=8.0, logical_table_id=logical_table_id)
+    return tab, start + n_body
+
+
+def link_tables(a: dict, b: dict) -> None:
+    """A continuation edge, resolved to {table_id, file_page} once ids exist."""
+    a["continues_to"], b["continues_from"] = b["_key"], a["_key"]
+
+
+def r04_merged(page: DesignPage, st: Stream, lang: str, *, uncovered: tuple[int, int] | None = None,
+               n_body: int | None = 8, logical_table_id: str | None = None, start: int = 1) -> dict:
+    """R04: a two-tier header (two row spans, two column spans, units in the
+    header); R04b: one body grid position covered by no cell."""
+    H = TABLE_HEADERS[lang]
+    pressure = {"en": "Pressure (bar)", "fr": "Pression (bar)"}[lang]
+    temp = {"en": "Temperature (°C)", "fr": "Température (°C)"}[lang]
+    cells = [{"row": 0, "col": 0, "rowspan": 2, "text": H[0]}, {"row": 0, "col": 1, "rowspan": 2, "text": H[1]},
+             {"row": 0, "col": 2, "colspan": 2, "text": pressure}, {"row": 0, "col": 4, "colspan": 2, "text": temp},
+             {"row": 1, "col": 2, "text": H[5]}, {"row": 1, "col": 3, "text": H[6]},
+             {"row": 1, "col": 4, "text": H[5]}, {"row": 1, "col": 5, "text": H[6]}]
+    if n_body is None:  # fill the page down to the footer
+        n_body = int((page.bottom - page.y - 6.0) // ROW_H) - 2
+    for r in range(2, 2 + n_body):
+        for c in range(6):
+            if uncovered == (r, c):
+                continue
+            text = str(start + r - 2) if c == 0 else _token(st, lang, 1 if c == 1 else 4, r)
+            cells.append({"row": r, "col": c, "text": text})
+    return page.table(page.margin, page.y, [40.0, 90.0, 60.0, 60.0, 65.0, 65.0], 2 + n_body, cells,
+                      row_h=ROW_H, header_rows=2, size=8.0, logical_table_id=logical_table_id)
+
+
+def r05d_paragraph(page_a: DesignPage, page_b: DesignPage, st: Stream, lang: str) -> dict:
+    """R05d: one body paragraph that runs across the page break."""
+    page_a.y = max(page_a.y, page_a.bottom - 3 * 13.5)
+    lines_a = page_a.flow(" ".join(st.choice(BODY[lang]) for _ in range(6)))
+    rest = page_a.leftover
+    assert lines_a and rest, "R05d must break across the page"
+    lines_b = page_b.flow(rest)
+    page_b.y += 8.0
+    g = {"_key": page_a._key("P"), "line_keys": [ln["_key"] for ln in lines_a + lines_b]}
+    page_a.paragraphs.append(g)
+    return g
+
+
+# -- R06 checkboxes, R07 sweep, R08b outline ---------------------------------------
+
+CHECK_LABELS = {
+    "en": ("Visual inspection", "Leak test", "Torque check", "Cleaning done", "Labels legible", "Pressure test",
+           "Drawing updated", "Spare parts listed", "Calibration valid", "Safety briefing", "Photos taken",
+           "Report sent"),
+    "fr": ("Inspection visuelle", "Essai d'étanchéité", "Contrôle du couple", "Nettoyage fait",
+           "Étiquettes lisibles", "Essai de pression", "Plan mis à jour", "Pièces listées", "Étalonnage valide",
+           "Consignes de sécurité", "Photos prises", "Rapport envoyé"),
+}
+
+
+def r06_checkboxes(page: DesignPage, st: Stream, lang: str, *, n: int = 12, touching: bool = True) -> None:
+    """R06: every tick style, selected and unselected, labels at 6 pt clearance;
+    with ``touching``, the last label touches its box (labelled so in the truth)."""
+    styles = ("check", "cross", "fill", "scribble")
+    x0, y0 = page.margin, page.y
+    for i in range(n):
+        selected = i % 3 != 2
+        x = x0 + (i % 2) * 240.0
+        y = y0 + (i // 2) * 24.0
+        page.checkbox(x, y, state="selected" if selected else "unselected",
+                      tick_style=styles[i % 4] if selected else None, label=CHECK_LABELS[lang][i % 12], st=st,
+                      touching=touching and i == n - 1)
+    page.y = y0 + ((n + 1) // 2) * 24.0 + 10.0
+
+
+def r07_stamp(b: DocBuilder, page: DesignPage, target: float, *, bordered: bool = True) -> dict:
+    """R07: a grey diagonal stamp at a design ΔL* target."""
+    st = b.st(f"r07:{page.tag}")
+    text = st.choice(STAMP_TEXTS)
+    mark = page.stamp(text, _stamp_centre(st, page), _stamp_angle(st), size=st.uniform(18.0, 26.0), ink=GREY_STAMP,
+                      alpha=alpha_for_contrast(GREY_STAMP, target), bordered=bordered, recipe="stamp_diagonal",
+                      layer="light")
+    _stamp_dates(page, mark)
+    return mark
+
+
+def r08b_outline(b: DocBuilder, page: DesignPage, *, stroke: int, target: float) -> dict:
+    """R08b: a large hollow diagonal word (stroke only), crossing text and rules."""
+    st = b.st(f"r08b:{page.tag}")
+    word = st.choice(WATERMARK_BY_LANG[b.lang])
+    per_pt = page.text_width(word, "sans_bold", 100.0) / 100.0
+    size = st.uniform(0.55, 0.8) * math.hypot(page.w_pt, page.h_pt) / per_pt
+    angle = (1.0 if st.bernoulli(0.5) else -1.0) * (math.degrees(math.atan2(page.h_pt, page.w_pt))
+                                                     + st.uniform(-5.0, 5.0))
+    ink = (150, 150, 150)
+    return page.stamp(word, (page.w_pt / 2.0, page.h_pt * 0.52), angle, size=size, ink=ink,
+                      alpha=alpha_for_contrast(ink, target), bordered=False, recipe="watermark_outline",
+                      layer="light", outline_px=stroke)
+
+
+# -- R11 strike-through, R12 redaction, R13 signature --------------------------------
+
+PERSON_FIELDS = {"en": ("Prepared by", "Checked by", "Approved by", "Reference"),
+                 "fr": ("Rédigé par", "Vérifié par", "Approuvé par", "Référence")}
+
+
+def r11_strikes(page: DesignPage, st: Stream, lang: str) -> None:
+    lines = _body_paragraphs(page, st, lang, n_par=2)
+    singles = [ln for ln in lines if len(ln["text"].split()) >= 4]
+    page.strike(singles[1])  # a whole line
+    target = singles[len(singles) // 2]
+    word = max(target["text"].split(), key=len)
+    page.strike(target, word=word)  # one word
+
+
+def r12_redactions(page: DesignPage, st: Stream, lang: str) -> None:
+    """R12: labels followed by a filled box over blank paper; nothing under it."""
+    for label in PERSON_FIELDS[lang]:
+        line = page.text(page.margin, page.y, f"{label}:", size=11.0, role="field")
+        x = line["box"][2] + 8.0
+        w = st.uniform(70.0, 110.0) if label not in ("Reference", "Référence") else st.uniform(110.0, 140.0)
+        page.redaction([x, page.y - 1.0, x + w, page.y + 12.0])
+        page.y += 24.0
+    page.y += 10.0
+
+
+def r13_signatures(page: DesignPage, st: Stream, lang: str) -> None:
+    """R13: a scribble in a signature box, and initials in the right margin."""
+    label = {"en": "Signature", "fr": "Signature"}[lang]
+    page.text(page.margin, page.y, label, size=10.0, role="label")
+    page.y += 16.0
+    box = [page.margin, page.y, page.margin + 200.0, page.y + 60.0]
+    page.rect(box, width_px=2)
+    page.signature(box, st, ink=st.choice((INK_BLUE, INK_BLACK)))  # the zone is the whole box, frame included
+    page.y = box[3] + 20.0
+    x = page.w_pt - page.margin + 8.0
+    page.signature([x, page.h_pt * 0.5, x + 36.0, page.h_pt * 0.5 + 20.0], st, ink=INK_BLUE, strokes=2)
+
+
+# -- R15 distractors -------------------------------------------------------------------
+
+
+def _ink_shape(page: DesignPage, draw_fn, colour: Sequence[int] = TEXT_INK) -> None:
+    """Draw on a blank layer, then paste it onto the page and into the ink mask."""
+    layer = page._blank_mask()
+    draw_fn(page.ImageDraw.Draw(layer))
+    page.img.paste(page.Image.new("RGB", layer.size, tuple(colour)), (0, 0), layer)
+    page.ink.paste(255, (0, 0), layer)
+    if len(set(colour)) > 1:
+        page.has_colour = True
+
+
+def r15_distractors(page: DesignPage, st: Stream, lang: str, *, which: Sequence[str]) -> None:
+    """R15: S3's list. Every distractor is drawn and recorded with ``kind: null``."""
+    m, P = page.margin, page.px
+    for kind in which:
+        if kind == "side_text_90":
+            ln = page.text_rotated(m - 36.0, page.h_pt * 0.35, _clip_words(st.choice(BODY[lang]), 40), 90.0, size=8.0)
+            page.distractor(kind, ln["box"])
+        elif kind == "rule_or_underline":
+            ln = page.text(m, page.y, _clip_words(st.choice(BODY[lang]), 50), size=10.0)
+            y = ln["box"][3] + 1.5
+            page.rule(ln["box"][0], y, ln["box"][2], y, width_px=2)
+            page.distractor(kind, [ln["box"][0], y - 1.0, ln["box"][2], y + 1.0])
+            page.y += 18.0
+            page.rule(m, page.y, page.w_pt - m, page.y, width_px=3)
+            page.distractor(kind, [m, page.y - 1.0, page.w_pt - m, page.y + 1.0])
+            page.y += 12.0
+        elif kind == "solid_black_cell":
+            box = [m, page.y, m + 160.0, page.y + 18.0]
+            page.rect(box, outline=TEXT_INK, fill=INK_BLACK, width_px=2)
+            page.text(m + 6.0, page.y + 4.0, TABLE_HEADERS[lang][st.randint(0, 13)], family="sans_bold", size=9.0,
+                      role="label", fill=PAPER_RGB)
+            page.distractor(kind, box)
+            page.y += 28.0
+        elif kind == "logo_block":
+            x, y = page.w_pt - m - 60.0, m - 10.0
+            _ink_shape(page, lambda d: (d.rectangle([*P(x, y), *P(x + 40, y + 40)], fill=255),
+                                        d.rectangle([*P(x + 10, y + 10), *P(x + 30, y + 30)], fill=0)))
+            page.distractor(kind, [x, y, x + 40.0, y + 40.0])
+        elif kind == "bullet_or_small_cell":
+            for bullet in ("■", "□"):
+                ln = page.text(m, page.y, f"{bullet} {_clip_words(st.choice(BODY[lang]), 45)}", size=10.0)
+                bw = page.text_width(bullet, "sans", 10.0)
+                page.distractor(kind, [ln["box"][0], ln["box"][1], ln["box"][0] + bw, ln["box"][3]])
+                page.y += 16.0
+            x = m
+            for _ in range(8):  # a row of small empty cells, as on a form
+                page.rect([x, page.y, x + 9.0, page.y + 9.0], width_px=2)
+                page.distractor(kind, [x, page.y, x + 9.0, page.y + 9.0])
+                x += 11.0
+            page.y += 20.0
+        elif kind == "coloured_logo":
+            x, y = page.w_pt - m - 60.0, page.h_pt - m - 90.0
+            _ink_shape(page, lambda d: d.ellipse([*P(x, y), *P(x + 40, y + 40)], fill=255), INK_BLUE)
+            _ink_shape(page, lambda d: d.rectangle([*P(x + 14, y + 14), *P(x + 26, y + 26)], fill=255), INK_RED)
+            page.distractor(kind, [x, y, x + 40.0, y + 40.0])
+        elif kind == "ink_signature":
+            box = [m + 260.0, page.y, m + 420.0, page.y + 40.0]
+
+            def scribble(d, box=box):
+                for _ in range(3):
+                    p = [P(box[0] + st.uniform(0.05, 0.95) * (box[2] - box[0]),
+                           box[1] + st.uniform(0.2, 0.8) * (box[3] - box[1])) for _ in range(4)]
+                    pts = []
+                    for k in range(41):
+                        t = k / 40.0
+                        a_, b_, c_, d_ = (1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3
+                        pts.append((a_ * p[0][0] + b_ * p[1][0] + c_ * p[2][0] + d_ * p[3][0],
+                                    a_ * p[0][1] + b_ * p[1][1] + c_ * p[2][1] + d_ * p[3][1]))
+                    d.line(pts, fill=255, width=4, joint="curve")
+
+            _ink_shape(page, scribble, INK_BLUE)
+            page.distractor(kind, box)
+        elif kind == "hatching":
+            x, y, w, h = m, page.y, 120.0, 40.0
+
+            def hatch(d, x=x, y=y, w=w, h=h):
+                for k in range(-int(h), int(w), 6):
+                    a = (x + max(k, 0), y + max(-k, 0))
+                    b2 = (x + min(k + h, w), y + min(h, w - k))
+                    d.line([P(*a), P(*b2)], fill=255, width=2)
+
+            _ink_shape(page, hatch)
+            page.distractor(kind, [x, y, x + w, y + h])
+            page.y += h + 12.0
+        elif kind == "fraction_in_text":
+            text = {"en": "Fill the tank to 3/4 and open the valve 1/2 turn.",
+                    "fr": "Remplir le réservoir aux 3/4 et ouvrir la vanne d'1/2 tour."}[lang]
+            ln = page.text(m, page.y, text, size=10.0)
+            for frac in ("3/4", "1/2"):
+                i = text.index(frac)
+                x0 = ln["box"][0] + page.text_width(text[:i], "sans", 10.0)
+                page.distractor(kind, [x0, ln["box"][1], x0 + page.text_width(frac, "sans", 10.0), ln["box"][3]])
+            page.y += 18.0
+        elif kind == "counter_without_N":
+            text = f"- {st.randint(2, 9)} -"
+            ln = page.text((page.w_pt - page.text_width(text, "sans", 8.0)) / 2.0, page.h_pt - m + 16.0, text,
+                           size=8.0, role="footer")
+            page.distractor(kind, ln["box"])
+        elif kind == "punched_hole":
+            for yy in (page.h_pt * 0.3, page.h_pt * 0.7):
+                x = 14.0
+                _ink_shape(page, lambda d, yy=yy, x=x: d.ellipse([*P(x, yy), *P(x + 16, yy + 16)], fill=255),
+                           (60, 60, 60))
+                page.distractor(kind, [x, yy, x + 16.0, yy + 16.0])
+        else:  # pragma: no cover - closed list
+            raise ScanGenError(f"unknown distractor {kind!r}")
+
+
+DISTRACTORS = ("side_text_90", "rule_or_underline", "solid_black_cell", "logo_block", "bullet_or_small_cell",
+               "coloured_logo", "ink_signature", "hatching", "fraction_in_text", "counter_without_N",
+               "punched_hole")
+
+
+# -- R18 figure and caption, R19 dense identifiers -------------------------------------
+
+
+def r18_figure(page: DesignPage, st: Stream, lang: str, *, caption: str) -> dict:
+    """R18: a seeded picture with no text inside (block diagram or bar plot),
+    with a caption line below it, or above it."""
+    m, P = page.margin, page.px
+    w, h = 300.0, 150.0
+    cap = None
+    if caption == "above":
+        cap = _caption_line(page, st, lang, "figure")
+    x, y = m + 40.0, page.y
+    if st.bernoulli(0.5):  # block diagram: rectangles and arrows
+        def draw(d):
+            n = 3
+            bw = (w - 40.0 * (n - 1)) / n
+            for k in range(n):
+                bx = x + k * (bw + 40.0)
+                d.rectangle([*P(bx, y + 50), *P(bx + bw, y + 100)], outline=255, width=3)
+                if k < n - 1:
+                    ax0, ax1, ay = bx + bw + 4, bx + bw + 36, y + 75
+                    d.line([P(ax0, ay), P(ax1, ay)], fill=255, width=3)
+                    d.polygon([P(ax1, ay), P(ax1 - 8, ay - 5), P(ax1 - 8, ay + 5)], fill=255)
+    else:  # bar plot without labels
+        heights = [st.uniform(0.2, 1.0) for _ in range(6)]
+
+        def draw(d):
+            d.line([P(x, y), P(x, y + h), P(x + w, y + h)], fill=255, width=3)
+            for k, hh in enumerate(heights):
+                bx = x + 20.0 + k * 45.0
+                d.rectangle([*P(bx, y + h - hh * (h - 10.0)), *P(bx + 30.0, y + h)], fill=255)
+    _ink_shape(page, draw)
+    page.y = y + h + 10.0
+    if caption == "below":
+        cap = _caption_line(page, st, lang, "figure")
+    page.y += 10.0
+    return page.picture([x, y, x + w, y + h], cap, caption)
+
+
+def _ident_line(page: DesignPage, st: Stream, lang: str, *, size: float = 10.0) -> dict:
+    """R19: one line dense in identifiers (code, revision, date, quantity)."""
+    code, conf = make_identifier(st, st.bernoulli(0.5))
+    rev = st.choice("ABCDEFGH") if st.bernoulli(0.5) else f"{st.randint(1, 20):02d}"
+    date = make_date(st, lang, st.choice(("dmy", "iso", "long")))
+    value, unit = f"{st.randint(2, 400)}.{st.randint(0, 9)}", st.choice(UNITS)
+    qty = (value.replace(".", ",") if lang == "fr" else value) + " " + unit
+    parts = {"en": ("Ref. ", " rev. ", " issued ", ", set to ", "."), "fr": ("Réf. ", " ind. ", " émis le ", ", réglé à ", ".")}[lang]
+    text = f"{parts[0]}{code}{parts[1]}{rev}{parts[2]}{date.printed}{parts[3]}{qty}{parts[4]}"
+    ln = page.text(page.margin, page.y, text, size=size)
+    i = len(parts[0])
+    page.identifier(ln, i, code, "identifier", code, conf)
+    i += len(code) + len(parts[1])
+    page.identifier(ln, i, rev, "revision", rev)
+    i += len(rev) + len(parts[2])
+    page.identifier(ln, i, date.printed, "date", date.iso)
+    i += len(date.printed) + len(parts[3])
+    page.identifier(ln, i, qty, "number_with_unit", f"{value} {unit}")
+    page.y += size * 1.6
+    return ln
+
+
+def r19_identifiers(b: DocBuilder, page: DesignPage, st: Stream, *, stamp: str | None) -> None:
+    lang = b.lang
+    for _ in range(8):
+        _ident_line(page, st, lang)
+    page.y += 6.0
+    heads = (TABLE_HEADERS[lang][1], TABLE_HEADERS[lang][7], TABLE_HEADERS[lang][8], TABLE_HEADERS[lang][4])
+    cells = [{"row": 0, "col": c, "text": h} for c, h in enumerate(heads)]
+    rows = []
+    for r in range(1, 7):
+        code, conf = make_identifier(st, False)
+        rev = st.choice("ABCDEFGH")
+        date = make_date(st, lang, "dmy")
+        qty = f"{st.randint(2, 99)} {st.choice(UNITS)}"
+        rows.append((code, conf, rev, date, qty))
+        cells += [{"row": r, "col": 0, "text": code}, {"row": r, "col": 1, "text": rev},
+                  {"row": r, "col": 2, "text": date.printed}, {"row": r, "col": 3, "text": qty}]
+    tab = page.table(page.margin, page.y, [120.0, 50.0, 90.0, 80.0], 7, cells, row_h=ROW_H, size=8.0)
+    by_text = {}
+    for c in tab["cells"]:
+        for k in c["line_keys"]:
+            by_text[(c["row"], c["col"])] = next(ln for ln in page.lines if ln["_key"] == k)
+    for r, (code, conf, rev, date, qty) in enumerate(rows, start=1):
+        page.identifier(by_text[(r, 0)], 0, code, "identifier", code, conf)
+        page.identifier(by_text[(r, 1)], 0, rev, "revision", rev)
+        page.identifier(by_text[(r, 2)], 0, date.printed, "date", date.iso)
+        page.identifier(by_text[(r, 3)], 0, qty, "number_with_unit", qty)
+    if stamp == "R07":
+        r07_stamp(b, page, 20.0)
+    elif stamp == "R09":
+        r09_coloured(b, page)
+    elif stamp == "R10":
+        r10_dark(b, page, bordered=False)
+
+
+# -- R16 revision family --------------------------------------------------------------
+
+FAMILY_MEMBERS = {"A": 1, "B": 2, "C": 1}  # the printed status index: IN FORCE, SUPERSEDED, IN FORCE
+
+
+def r16_family(b: DocBuilder, member: str) -> None:
+    """R16: three documents, one identifier, revisions A < B < C by date. The
+    family is drawn from ``content:family`` keyed by the seed alone, so S02, S03
+    and S04 built with one seed are one family (the set files give them one seed)."""
+    st = Stream(b.seed, "content:family")
+    base = _draw_fields(st, b.lang)
+    issues = sorted((make_date(st, b.lang, base.date_format) for _ in range(6)), key=lambda d: d.iso)
+    k = "ABC".index(member)
+    b._fields = dataclasses.replace(
+        base, revision=member, status_index=FAMILY_MEMBERS[member], issue=issues[2 * k],
+        approval=issues[2 * k + 1], withdrawal=None)
+    b.family = {"family_id": f"syn-family-s{b.seed}", "member": member, "members": ["A", "B", "C"]}
+
+
+def r16_withdrawn_stamp(b: DocBuilder, page: DesignPage) -> dict:
+    st = b.st(f"r16:{page.tag}")
+    word = STATUSES[b.lang][3]
+    return page.stamp(word, (page.w_pt * 0.62, page.h_pt * 0.30), st.uniform(20.0, 35.0), size=26.0, ink=INK_RED,
+                      alpha=230, bordered=True, recipe="revision_family", layer="colour")
+
+
 # -- documents (§7) ------------------------------------------------------------------
 
 
@@ -1878,6 +2363,188 @@ def doc_s01(b: DocBuilder) -> None:
     for _ in range(2):
         page = b.new_page(recipes=("R02",))
         _body_paragraphs(page, b.st(f"body:{page.tag}"), b.lang, n_par=7)
+
+
+def _family_doc(b: DocBuilder, member: str, n_body: int, *, withdrawn: bool = False) -> None:
+    r16_family(b, member)
+    b.band = True
+    pages = [b.new_page(recipes=("R16", "R01", "R02"))]
+    r01_cover(b, pages[0])
+    for _ in range(n_body):
+        page = b.new_page(recipes=("R16", "R02"))
+        _body_paragraphs(page, b.st(f"body:{page.tag}"), b.lang, n_par=6)
+        pages.append(page)
+    if withdrawn:  # A: WITHDRAWN stamped on every page, while its cover still prints IN FORCE
+        for page in pages:
+            r16_withdrawn_stamp(b, page)
+
+
+def doc_s02(b: DocBuilder) -> None:
+    _family_doc(b, "A", 3, withdrawn=True)
+
+
+def doc_s03(b: DocBuilder) -> None:
+    _family_doc(b, "B", 2)
+
+
+def doc_s04(b: DocBuilder) -> None:
+    _family_doc(b, "C", 2)
+
+
+_B_COLS, _B_WIDTHS = (0, 1, 8, 9, 13), (40.0, 95.0, 75.0, 65.0, 70.0)
+_B_OTHER = (10, 1, 8, 12, 13)  # N2a: the same grid as _B_COLS, another table (Zone and Check columns)
+
+
+def doc_s05(b: DocBuilder) -> None:
+    """S05: R04 and R04b; R05 over pages 2-4 with its header repeated; R05c's
+    negatives: page 5 opens a captioned table with other widths, and page 6 starts
+    with a headless table on page 5's grid that is another table (N2a)."""
+    lang = b.lang
+    pages = [b.new_page(recipes=r) for r in (("R04", "R04b"), ("R05",), ("R05",), ("R05", "R05c"),
+                                             ("R05c",), ("R05c",))]
+    st = b.st("tables")
+    p1 = pages[0]
+    _caption_line(p1, st, lang)
+    r04_merged(p1, st, lang, logical_table_id="lt1")
+    _caption_line(p1, st, lang)
+    r04_merged(p1, st, lang, uncovered=(5, 3), logical_table_id="lt2")
+    _caption_line(pages[1], st, lang)
+    t1, nxt = table_part(pages[1], st, lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=1,
+                         logical_table_id="lt3")
+    t2, nxt = table_part(pages[2], st, lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=nxt,
+                         logical_table_id="lt3")
+    t3, nxt = table_part(pages[3], st, lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=nxt,
+                         max_rows=10, logical_table_id="lt3")
+    link_tables(t1, t2)
+    link_tables(t2, t3)
+    _body_paragraphs(pages[3], st, lang, n_par=3)
+    _caption_line(pages[4], st, lang)
+    table_part(pages[4], st, lang, cols=_B_COLS, widths=_B_WIDTHS, header=True, start=1, logical_table_id="lt4")
+    table_part(pages[5], st, lang, cols=_B_OTHER, widths=_B_WIDTHS, header=False, start=1, max_rows=12,
+               logical_table_id="lt5")
+    _body_paragraphs(pages[5], st, lang, n_par=3)
+
+
+def doc_s06(b: DocBuilder) -> None:
+    """S06: R05b (continued without a repeated header), R05d (a paragraph across
+    the page break), R03b (a landscape table turned 90 degrees in the pixels)."""
+    lang = b.lang
+    pages = [b.new_page(recipes=r) for r in (("R05b",), ("R05b", "R05d"), ("R05d",))]
+    st = b.st("tables")
+    _caption_line(pages[0], st, lang)
+    a, nxt = table_part(pages[0], st, lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=1,
+                        logical_table_id="lt1")
+    c, _ = table_part(pages[1], st, lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=False, start=nxt,
+                      max_rows=14, logical_table_id="lt1")
+    link_tables(a, c)
+    _body_paragraphs(pages[1], st, lang, n_par=2)
+    r05d_paragraph(pages[1], pages[2], st, lang)
+    _body_paragraphs(pages[2], st, lang, n_par=3)
+    r03_table_page(b, recipe="R03b", turn=b.st("r03b").choice((90, 270)))
+
+
+def doc_s08(b: DocBuilder) -> None:
+    """S08: R06 (every tick style, one touching label) and R15's distractors."""
+    lang = b.lang
+    p1, p2, p3 = (b.new_page(recipes=r) for r in (("R06",), ("R15",), ("R06", "R15")))
+    st = b.st("forms")
+    r06_checkboxes(p1, st, lang)
+    _body_paragraphs(p1, st, lang, n_par=2)
+    r15_distractors(p2, st, lang, which=("side_text_90", "rule_or_underline", "solid_black_cell", "logo_block",
+                                         "bullet_or_small_cell", "fraction_in_text", "counter_without_N"))
+    _body_paragraphs(p2, st, lang, n_par=2)
+    r15_distractors(p3, st, lang, which=("coloured_logo", "ink_signature", "hatching", "punched_hole"))
+    r06_checkboxes(p3, st, lang, n=4, touching=False)
+    _body_paragraphs(p3, st, lang, n_par=2)
+
+
+S09_SWEEP = (6.0, 10.0, 15.0, 20.0, 30.0, 52.0)  # design ΔL*; grey 110 at full alpha gives 53.6
+
+
+def doc_s09(b: DocBuilder) -> None:
+    """S09: R07's ΔL* sweep, bordered, one stamp per page over body text."""
+    for target in S09_SWEEP:
+        page = b.new_page(recipes=("R07",))
+        _body_paragraphs(page, b.st(f"body:{page.tag}"), b.lang, n_par=6)
+        r07_stamp(b, page, target)
+
+
+def doc_s11(b: DocBuilder) -> None:
+    """S11: R11 (a whole line, one word), R12 (boxes over blank paper), R13."""
+    lang = b.lang
+    p1, p2, p3 = (b.new_page(recipes=(r,)) for r in ("R11", "R12", "R13"))
+    st = b.st("marks")
+    r11_strikes(p1, st, lang)
+    r12_redactions(p2, st, lang)
+    _body_paragraphs(p2, st, lang, n_par=3)
+    _body_paragraphs(p3, st, lang, n_par=2)
+    r13_signatures(p3, st, lang)
+
+
+def doc_s12(b: DocBuilder) -> None:
+    """S12: R14 on a main sequence of 5 and an annex restarting at 1: page 3
+    removed, page 2 duplicated, pages 4 and 5 swapped, page 1's counter unreadable."""
+    b.band = True
+    for k in range(6):
+        page = b.new_page(recipes=("R14", "R02"))
+        if k == 5:
+            page.text(page.margin, page.y, {"en": "Annex", "fr": "Annexe"}[b.lang], family="sans_bold", size=14.0,
+                      role="title")
+            page.y += 24.0
+        _body_paragraphs(page, b.st(f"body:{page.tag}"), b.lang, n_par=5)
+    b.seq_of[5] = "annex"
+    b.ops = [{"op": "remove", "sequence_id": "main", "n": 3},
+             {"op": "duplicate", "sequence_id": "main", "n": 2},
+             {"op": "swap", "sequence_id": "main", "n": [4, 5]},
+             {"op": "unreadable", "sequence_id": "main", "n": 1}]
+
+
+def doc_s14(b: DocBuilder) -> None:
+    """S14: R18 (caption below, caption above); R19 under a stamp; R19 on a hard page."""
+    lang = b.lang
+    p1, p2, p3 = (b.new_page(recipes=r) for r in (("R18",), ("R19",), ("R19",)))
+    st = b.st("figures")
+    r18_figure(p1, st, lang, caption="below")
+    r18_figure(p1, st, lang, caption="above")
+    r19_identifiers(b, p2, b.st("ids:2"), stamp=b.st("ids:stamp").choice(("R07", "R09", "R10")))
+    r19_identifiers(b, p3, b.st("ids:3"), stamp=None)
+    p3.preset_override = "hard"
+
+
+S15_STROKES, S15_TARGETS = (2, 3, 5), (10.0, 15.0, 20.0, 30.0)
+
+
+def doc_s15(b: DocBuilder) -> None:
+    """S15: R08b, stroke {2, 3, 5} px x design ΔL* {10, 15, 20, 30}, one mark per
+    page, over body text and a table (the measured ΔL* is recorded per mark)."""
+    for stroke in S15_STROKES:
+        for target in S15_TARGETS:
+            page = b.new_page(recipes=("R08b",))
+            st = b.st(f"body:{page.tag}")
+            _body_paragraphs(page, st, b.lang, n_par=2)
+            table_part(page, st, b.lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=1, max_rows=8)
+            _body_paragraphs(page, st, b.lang, n_par=2)
+            r08b_outline(b, page, stroke=stroke, target=target)
+
+
+def doc_s16(b: DocBuilder) -> None:
+    """S16, the composite for S2's G3 run: band; R04 with spans and one uncovered
+    position, continued by R05 onto page 2; R05d across the 2/3 break; R18; R06."""
+    b.band = True
+    lang = b.lang
+    pages = [b.new_page(recipes=r) for r in (("R02", "R04", "R04b", "R05"), ("R02", "R05", "R05d"),
+                                             ("R02", "R05d", "R18"), ("R02", "R06"))]
+    st = b.st("composite")
+    _body_paragraphs(pages[0], st, lang, n_par=2)
+    _caption_line(pages[0], st, lang)
+    a = r04_merged(pages[0], st, lang, uncovered=(4, 2), n_body=None, logical_table_id="lt1")
+    n_a = a["n_rows"] - 2
+    c = r04_merged(pages[1], st, lang, n_body=8, logical_table_id="lt1", start=n_a + 1)
+    link_tables(a, c)
+    r05d_paragraph(pages[1], pages[2], st, lang)
+    r18_figure(pages[2], st, lang, caption="below")
+    r06_checkboxes(pages[3], st, lang, n=8, touching=False)
+    _body_paragraphs(pages[3], st, lang, n_par=3)
 
 
 def doc_s07(b: DocBuilder) -> None:
@@ -1933,17 +2600,17 @@ def _r(name, build, recipes, preset, pages, storage="upright", twin_of=None) -> 
 
 SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("S01", doc_s01, ("R01", "R02"), "clean", 3),
-    _r("S02", None, ("R16", "R01", "R02"), "office", 4),
-    _r("S03", None, ("R16",), "office", 3),
-    _r("S04", None, ("R16",), "clean", 3),
-    _r("S05", None, ("R04", "R04b", "R05", "R05c"), "office", 6),
-    _r("S06", None, ("R05b", "R05d", "R03b"), "office", 4),
+    _r("S02", doc_s02, ("R16", "R01", "R02"), "office", 4),
+    _r("S03", doc_s03, ("R16",), "office", 3),
+    _r("S04", doc_s04, ("R16",), "clean", 3),
+    _r("S05", doc_s05, ("R04", "R04b", "R05", "R05c"), "office", 6),
+    _r("S06", doc_s06, ("R05b", "R05d", "R03b"), "office", 4),
     _r("S07", doc_s07, ("R03a", "R03c", "R03d", "R03e"), "hard", 8),
-    _r("S08", None, ("R06", "R15"), "fax", 3),
-    _r("S09", None, ("R07",), "office", 6),
+    _r("S08", doc_s08, ("R06", "R15"), "fax", 3),
+    _r("S09", doc_s09, ("R07",), "office", 6),
     _r("S10", doc_s10, ("R08", "R09", "R10", "R10b"), "office", 4),
-    _r("S11", None, ("R11", "R12", "R13"), "hard", 3),
-    _r("S12", None, ("R14",), "office", 6),
+    _r("S11", doc_s11, ("R11", "R12", "R13"), "hard", 3),
+    _r("S12", doc_s12, ("R14",), "office", 6),
     _r("S13a", None, ("R17",), "office", 2),
     _r("S13ap", None, ("R17",), "office", 1),
     _r("S13b", None, ("R17",), "office", 1),
@@ -1952,9 +2619,9 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("S13cp", None, ("R17",), "office", 1),
     _r("S13d", None, ("R17",), "office", 1),
     _r("S13e", None, ("R17",), "office", 2),
-    _r("S14", None, ("R18", "R19"), "office", 3),
-    _r("S15", None, ("R08b",), "office", 12),
-    _r("S16", None, ("R02", "R04", "R04b", "R05", "R05d", "R18", "R06"), "clean", 4),
+    _r("S14", doc_s14, ("R18", "R19"), "office", 3),
+    _r("S15", doc_s15, ("R08b",), "office", 12),
+    _r("S16", doc_s16, ("R02", "R04", "R04b", "R05", "R05d", "R18", "R06"), "clean", 4),
 ] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
   + [_r(f"{d}s", None, (), p, n, "sideways90", d) for d, p, n in
@@ -2016,6 +2683,11 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> tu
         for g in sp.truth["paragraphs"]:
             g["line_ids"] = [ids[k] for k in g["line_keys"]]
             g["spans_pages"] = sorted({_file_page_of(i) for i in g["line_ids"]})
+        for t in sp.truth["tables"]:
+            for edge in ("continues_from", "continues_to"):
+                if isinstance(t[edge], str):
+                    t[edge] = {"table_id": ids[t[edge]], "file_page": _file_page_of(ids[t[edge]])}
+    sequences, missing = b.sequences()
     doc_id = f"syn_{recipe}_{preset}_s{seed}"
     pdf = build_pdf([PdfPage(sp.mediabox, [sp.image], sp.content, sp.rotate, sp.cropbox, sp.uses_courier)
                      for sp in scans], title=f"SYNTHETIC scan {doc_id}")
@@ -2032,7 +2704,7 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> tu
         "document": {"doc_id": doc_id, "language": lang, "family": b.family,
                      "identifier": f.identifier if f else None, "revision": f.revision if f else None,
                      "status_printed": STATUSES[lang][f.status_index] if f else None},
-        "sequences": b.sequences(), "missing_pages": [],
+        "sequences": sequences, "missing_pages": missing,
         "pages": [_strip_private(sp.truth) for sp in scans],
     }
     return pdf, gt
