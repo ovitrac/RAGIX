@@ -74,6 +74,16 @@ explorer = ["pymupdf==1.27.2.2"]
 pdf-clean = ["pikepdf==10.13.0.post1", "ragix[explorer]", "numpy>=1.24.0"]
 # Optional raster validation for the structured region envelope; no renderer import.
 regions = ["Pillow>=12.0.0"]
+# scan: the perception stage (perceive_docling, WP-SCAN S1). A declaration only: an extra
+# carries no hashes and no index, and resolved from PyPI alone it pulls the default torch wheel
+# (the CUDA build on x86-64, several GB). Install from requirements-scan.txt, every file
+# hash-pinned, with `pip install --no-deps --require-hashes -r requirements-scan.txt`.
+# The versions here equal that file's (a test reads both). Not part of `all`.
+scan = [
+    "docling-slim[format-pdf,convert-core,models-local]==2.150.1",
+    "opencv-python-headless==4.14.0.94",
+    "pypdfium2==5.15.2",
+]
 all = ["ragix[mcp,web,retrieval,vault,ci,wasm,ast,reports,koas,docs,sealed,translate,saqqara]"]
 
 [project.scripts]

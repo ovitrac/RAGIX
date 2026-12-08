@@ -3,9 +3,10 @@ perceive_docling — determinism: two runs, two places, and a document after ano
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08
 
-S1 draft §6, FREEZE_S1 §1; P-S1.9, P-S1.10, and the runner's part of P-S1.8 (the directory does
+S1 draft §6, FREEZE_S1 §1; P-S1.9, P-S1.10, and P-S1.8 in two parts: the runner's (the directory does
 not reach the bytes; the file name is the kernel's ``<source_sha256>.pdf``, so two source names
-give one copy name). CPU, 4 threads. Live tests need the scan environment
+give one copy name) and the kernel's (two names, two workspaces, the same files and manifest core).
+P-S1.7 and P-S1.17 on the kernel's workspace. CPU, 4 threads. Live tests need the scan environment
 (``RAGIX_SCAN_PYTHON``, ``RAGIX_SCAN_MODELS``). Synthetic documents only.
 """
 
@@ -146,3 +147,63 @@ def test_p_s1_9_two_runs_give_the_same_bytes(runs):
 @requires_scan_env
 def test_p_s1_10_a_document_after_another_gives_the_same_bytes(runs):
     assert runs[0] == runs[2]
+
+
+# ------------------------------------------------------------------ through the kernel (P-S1.8, P-S1.7)
+
+from ragix_kernels.base import KernelInput  # noqa: E402
+from ragix_kernels.perceive.kernels.perceive_docling import ASSETS, WORK, PerceiveDoclingKernel  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def kernel_runs(tmp_path_factory):
+    """One scan under two names in two workspaces, each perceived by the kernel end to end."""
+    x = scanned_pdf(((0, 0), (90, 0)))
+    out = []
+    for label, name in (("k_one", "scan.pdf"), ("k_two", "renamed copy of the scan.pdf")):
+        base = tmp_path_factory.mktemp(label)
+        (base / "src").mkdir()
+        (base / "src" / name).write_bytes(x)
+        (base / "ws").mkdir()
+        config = {**OPTIONS, "source": {"path": str(base / "src")}, "models": {"path": SCAN_MODELS},
+                  "runtime": {"python": SCAN_PYTHON}}
+        out.append((base / "ws", PerceiveDoclingKernel().run(KernelInput(workspace=base / "ws", config=config))))
+    return out
+
+
+def _tree(workspace: Path) -> dict:
+    assets = workspace / ASSETS
+    return {p.relative_to(assets).as_posix(): p.read_bytes() for p in sorted(assets.rglob("*")) if p.is_file()}
+
+
+@requires_scan_env
+def test_p_s1_8_two_names_give_one_document_and_the_same_bytes(kernel_runs):
+    (one, first), (two, second) = kernel_runs
+    assert first.success and second.success, (first.errors, second.errors)
+    assert [d["status"] for d in first.data["documents"]] == ["perceived"]
+    assert first.data["documents"][0]["source_sha256"] == second.data["documents"][0]["source_sha256"]
+    a, b = _tree(one), _tree(two)
+    assert set(a) == set(b), "the same file names under assets/perception/"
+    for name in a:
+        if name.startswith("manifests/"):
+            assert M.core_bytes(json.loads(a[name])) == M.core_bytes(json.loads(b[name])), name
+        else:
+            assert a[name] == b[name], name
+
+
+@requires_scan_env
+def test_p_s1_7_p_s1_17_the_workspace_keeps_only_named_files(kernel_runs):
+    import getpass
+
+    user = getpass.getuser()
+    for workspace, output in kernel_runs:
+        assert not (workspace / WORK).exists(), "the work directory outlives the run"
+        for path in workspace.rglob("*"):
+            assert user not in path.name, path.relative_to(workspace)
+        for name, data in _tree(workspace).items():
+            if name.startswith("manifests/"):
+                manifest = json.loads(data)
+                assert manifest["run"]["private_dirs_after"] == [] and manifest["run"]["runner_exit"] == 0
+                assert user not in M.core_bytes(manifest).decode("utf-8")
+            else:
+                assert hashlib.sha256(data).hexdigest() == Path(name).name.split(".")[0], name
