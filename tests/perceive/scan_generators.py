@@ -1355,6 +1355,7 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
                         mediabox=(mw, mh), crop=cropbox, rotate=rotate, display=(dw, dh), dpi=dpi,
                         k_raster=k_total, k_pixels=k_recipe, content_rotation=content_rotation, angle_offset=angle_offset,
                         degradations=degradations, ids=ids, ops=ops, stored=stored)
+    truth["storage"] = storage  # a page field (FREEZE_S4 :101); the storage turn is not one of the steps
     content = [("image", k, (mw, 0, 0, mh * (rows[k + 1] - rows[k]) / H_img, 0, mh * (H_img - rows[k + 1]) / H_img))
                for k in range(len(pdf_images))]
     return ScanPage(pdf_images, (mw, mh), rotate, cropbox, truth, content)
@@ -2534,19 +2535,20 @@ def doc_s14(b: DocBuilder) -> None:
 
 
 S15_STROKES, S15_TARGETS = (2, 3, 5), (10.0, 15.0, 20.0, 30.0)
+S15_EXTRA = ((2, 38.0),)  # GC28: one 2 px page at design ΔL* 38 fills the 2 px x >= 30 measured cell
 
 
 def doc_s15(b: DocBuilder) -> None:
-    """S15: R08b, stroke {2, 3, 5} px x design ΔL* {10, 15, 20, 30}, one mark per
-    page, over body text and a table (the measured ΔL* is recorded per mark)."""
-    for stroke in S15_STROKES:
-        for target in S15_TARGETS:
-            page = b.new_page(recipes=("R08b",))
-            st = b.st(f"body:{page.tag}")
-            _body_paragraphs(page, st, b.lang, n_par=2)
-            table_part(page, st, b.lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=1, max_rows=8)
-            _body_paragraphs(page, st, b.lang, n_par=2)
-            r08b_outline(b, page, stroke=stroke, target=target)
+    """S15: R08b, stroke {2, 3, 5} px x design ΔL* {10, 15, 20, 30}, plus one 2 px
+    page at design ΔL* 38 (GC28); one mark per page, over body text and a table.
+    Every analysis bins the marks by the measured ΔL* recorded per mark."""
+    for stroke, target in [(s_, t) for s_ in S15_STROKES for t in S15_TARGETS] + list(S15_EXTRA):
+        page = b.new_page(recipes=("R08b",))
+        st = b.st(f"body:{page.tag}")
+        _body_paragraphs(page, st, b.lang, n_par=2)
+        table_part(page, st, b.lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=1, max_rows=8)
+        _body_paragraphs(page, st, b.lang, n_par=2)
+        r08b_outline(b, page, stroke=stroke, target=target)
 
 
 def doc_s16(b: DocBuilder) -> None:
@@ -2974,6 +2976,7 @@ def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, i
     truth = _page_truth(page, file_page=file_page, D=I, UC=I, P=P, raster=raster, mediabox=(mw, mh), crop=None,
                         rotate=0, display=(mw, mh), dpi=dpi, k_raster=0, k_pixels=0, content_rotation=0,
                         angle_offset=0.0, degradations=steps, ids=ids, ops=[], stored=None)
+    truth["storage"] = "upright"
     if not images:  # b': no stored image at all
         truth.update(scan_dpi=None, raster_px=None, affine_design_to_scanpx=None, content_rotation_raster=None)
     return ScanPage(images, (mw, mh), 0, None, truth, content)
@@ -3090,7 +3093,7 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("S13d", doc_s13d, ("R17",), "office", 1),
     _r("S13e", doc_s13e, ("R17",), "office", 2),
     _r("S14", doc_s14, ("R18", "R19"), "office", 3),
-    _r("S15", doc_s15, ("R08b",), "office", 12),
+    _r("S15", doc_s15, ("R08b",), "office", 13),
     _r("S16", doc_s16, ("R02", "R04", "R04b", "R05", "R05d", "R18", "R06"), "clean", 4),
 ] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]

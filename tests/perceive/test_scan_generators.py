@@ -109,7 +109,7 @@ def test_g2_registry_declares_every_document_of_section_7():
     names |= {f"S13{c}" for c in ("a", "ap", "b", "bp", "c", "cp", "d", "e")}
     names |= {"S01r", "S05r", "S08r", "S09r", "S12r", "S01s", "S05s", "S08s", "S09s"}
     assert set(G.SCAN_RECIPES) == names
-    assert sum(r.pages for r in G.SCAN_RECIPES.values()) == 124
+    assert sum(r.pages for r in G.SCAN_RECIPES.values()) == 125  # S15 has 13 pages (GC28)
     for r in G.SCAN_RECIPES.values():
         assert r.preset in G.SCAN_PRESETS and r.storage in G.STORAGES
 
@@ -368,7 +368,7 @@ def test_display_frame_matches_an_independent_renderer(scan_doc, tmp_path, recip
 # What an (a) page and its (b) twin may differ in (§3.5), plus the fields that
 # follow from them: frame_check.rotation_expected = rotate; mediabox_pt and
 # raster_px are the swapped stored sizes; degradations gains the storage step.
-_TWIN_MAY_DIFFER = {"rotate", "content_rotation_raster", "affine_design_to_scanpx", "bbox_unrotated_pt",
+_TWIN_MAY_DIFFER = {"storage", "rotate", "content_rotation_raster", "affine_design_to_scanpx", "bbox_unrotated_pt",
                     "frame_check", "mediabox_pt", "raster_px", "degradations"}
 
 

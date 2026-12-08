@@ -57,6 +57,17 @@ def test_every_written_document_builds_at_its_preset(scan_doc, recipe):
 
 
 @pytest.mark.parametrize("recipe", WRITTEN)
+def test_storage_is_a_page_field(scan_doc, recipe):
+    """FREEZE_S4 :101 lists ``storage`` among the page fields given to all."""
+    gt = scan_doc(recipe, "clean", SEED).gt
+    assert {p["storage"] for p in gt["pages"]} == {gt["generator"]["storage"]}
+    for twin in ("r", "s"):
+        if f"{recipe}{twin}" in G.SCAN_RECIPES:
+            tw = scan_doc(f"{recipe}{twin}", "clean", SEED).gt
+            assert {p["storage"] for p in tw["pages"]} == {G.SCAN_RECIPES[f"{recipe}{twin}"].storage}
+
+
+@pytest.mark.parametrize("recipe", WRITTEN)
 def test_p_s4_5_closure_on_every_written_document(scan_doc, recipe):
     """Every dark pixel of the clean stored raster lies in an element's box."""
     np = pytest.importorskip("numpy")
@@ -263,7 +274,8 @@ def test_p_s4_19_r07_sweep_measured_matches_design_when_clean(scan_doc):
 def test_p_s4_27_outline_fields_and_measured_contrast(scan_doc):
     gt = scan_doc("S15", "office", SEED).gt
     marks = [mk for p in gt["pages"] for mk in p["marks"]]
-    assert [mk["stroke_px"] for mk in marks] == [s for s in G.S15_STROKES for _ in G.S15_TARGETS]
+    assert [mk["stroke_px"] for mk in marks] == [s for s in G.S15_STROKES for _ in G.S15_TARGETS] + [2]
+    assert marks[-1]["contrast_dL_design"] == pytest.approx(38.0, abs=0.5)  # GC28's extra page
     for mk in marks:
         assert mk["glyph_style"] == "outline" and 0.0 < mk["fill_ratio"] < 1.0
         assert mk["contrast_dL_measured"] is not None, mk["id"]  # 2 px strokes included (e = 0)
