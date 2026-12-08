@@ -39,6 +39,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -54,7 +55,7 @@ REFUSALS = ("missing-dependency", "schema-invalid", "unknown-recipe", "unknown-p
             "config-breach", "frame-undeclared", "perception-frame-mismatch", "region-frame-undeclared",
             "raster-undeclared", "config-mismatch")
 METRIC_FAMILIES = ("cer", "id", "table", "marks", "checkbox", "pages", "orientation", "route", "coverage")
-IMPLEMENTED = ("cer", "id")
+IMPLEMENTED = ("cer", "id", "table")
 Z95 = 1.959963984540054
 #: §5.3's confusion diagnosis: each class mapped to one representative.
 CONFUSION_CLASSES = {"O": "0", "I": "1", "l": "1", "S": "5", "B": "8", "Z": "2"}
@@ -174,6 +175,9 @@ def _edge_distance(poly, x: float, y: float) -> float:
 
 def _holds(poly, x: float, y: float, grow: float = 1.0) -> bool:
     """The polygon grown by ``grow`` pt holds (x, y)."""
+    x0, y0, x1, y1 = _bbox(poly)
+    if x < x0 - grow or x > x1 + grow or y < y0 - grow or y > y1 + grow:
+        return False
     return _inside(poly, x, y) or _edge_distance(poly, x, y) <= grow
 
 
@@ -205,7 +209,8 @@ def _order(words: list[dict], angle_deg: float) -> list[dict]:
     direction (cos a, -sin a): angle counter-clockwise, y down."""
     a = math.radians(angle_deg)
     ux, uy = math.cos(a), -math.sin(a)
-    return sorted(words, key=lambda w: _centre(w["polygon_scan_pt"])[0] * ux + _centre(w["polygon_scan_pt"])[1] * uy)
+    return sorted(words, key=lambda w: (_centre(w["polygon_scan_pt"])[0] * ux + _centre(w["polygon_scan_pt"])[1] * uy,
+                                        _item_key(w)))
 
 
 # ------------------------------------------------------------- §5.2 assignment
@@ -257,6 +262,171 @@ def cer_of(words: list[dict], lines: list[dict], mode: str = "strict") -> float 
     return q6(e / c) if c else None
 
 
+# ---------------------------------------- §5.2 for block items (pending a GC row)
+#
+# Coord's ruling of 2026-12-08, before its GC row: an item whose box, grown by 1 pt, holds the
+# centres of two or more true lines is a block; any other item is a §5.2 word. Each line held by
+# a block goes to that block (a tie to the largest intersection); a word item landing on a line a
+# block owns is spurious and counted as ``overlap``. A block's hypothesis is aligned against its
+# lines joined by one space; each edit goes to the line owning the reference character, the
+# joining spaces' edits are ``junction`` edits (outside the CER), and an insertion goes to the
+# line of the next owned reference character, or to the last line. ``score`` does not use this
+# yet: docling-json's cer stays withheld until the row.
+
+
+def _aligned_edits(hyp: str, ref: str, owner: list[str | None]) -> tuple[dict[str, int], int, dict[str, str]]:
+    """Unit-cost alignment of ``hyp`` against ``ref``: edits per owning line, junction edits, and
+    each line's slice of ``hyp`` (the characters aligned to it, insertions included). An insertion
+    goes to the line of the next owned reference character, or to the last line. Backtrace ties:
+    the diagonal, then a deletion, then an insertion (fixed, so the result is a function of the
+    strings alone)."""
+    n, m = len(ref), len(hyp)
+    rows = [list(range(m + 1))]
+    for i in range(1, n + 1):
+        prev, row, ri = rows[-1], [i], ref[i - 1]
+        for j in range(1, m + 1):
+            row.append(min(prev[j - 1] + (ri != hyp[j - 1]), prev[j] + 1, row[j - 1] + 1))
+        rows.append(row)
+    nxt: list[str | None] = [None] * (n + 1)
+    nxt[n] = next((o for o in reversed(owner) if o is not None), None)
+    for i in range(n - 1, -1, -1):
+        nxt[i] = owner[i] if owner[i] is not None else nxt[i + 1]
+    per: dict[str, int] = {}
+    chars: dict[str, list[str]] = {}
+    junction, i, j = 0, n, m
+    while i > 0 or j > 0:
+        ch = None
+        if i > 0 and j > 0 and rows[i][j] == rows[i - 1][j - 1] + (ref[i - 1] != hyp[j - 1]):
+            cost, target, ch = int(ref[i - 1] != hyp[j - 1]), owner[i - 1], hyp[j - 1]
+            i, j = i - 1, j - 1
+        elif i > 0 and rows[i][j] == rows[i - 1][j] + 1:
+            cost, target = 1, owner[i - 1]
+            i -= 1
+        else:
+            cost, target, ch = 1, nxt[i], hyp[j - 1]
+            j -= 1
+        if target is None:
+            junction += cost
+        else:
+            per[target] = per.get(target, 0) + cost
+            if ch is not None:
+                chars.setdefault(target, []).append(ch)
+    return per, junction, {lid: "".join(reversed(cs)) for lid, cs in chars.items()}
+
+
+def _line_order(lines: list[dict]) -> list[dict]:
+    """Reading order inside a block: centres projected on the baseline normal, then along it,
+    then the line id (truth order, never the engine's)."""
+    a = math.radians(lines[0]["angle_deg"]) if lines else 0.0
+    ux, uy, nx, ny = math.cos(a), -math.sin(a), math.sin(a), math.cos(a)
+
+    def key(ln):
+        cx, cy = _centre(ln["polygon_scan_pt"])
+        return (cx * nx + cy * ny, cx * ux + cy * uy, ln["id"])
+    return sorted(lines, key=key)
+
+
+#: The fewest held line centres that make an item a block. ``hybrid-fallback`` is the rule
+#: (GC38, INTERFACES v1.0.34): two or more, or exactly one when the item's own centre lands on
+#: no line. The others are kept for the record of G2_prep/S4_docling_granularity/: ``pure``
+#: (every item a block), ``hybrid`` (two or more), ``hybrid1`` (one or more).
+BLOCK_RULES = {"pure": 0, "hybrid": 2, "hybrid1": 1, "hybrid-fallback": 2, "words": 1 << 30}
+CER_RULE = "hybrid-fallback"
+#: The rule per adapter (S4's proposal to Coord, 2026-12-08, after G2_prep/S4_gc38_check/): a
+#: block engine's items follow GC38; a word engine's items are words, §5.2 as written.
+ADAPTER_RULE = {"docling-json": CER_RULE, "tesseract-tsv": "words", "marks1": "words"}
+ITEM_STATS = ("blocks", "fallback", "junction_edits", "overlap", "spurious_items")
+
+
+def _item_key(item: dict) -> bytes:
+    return canonical({"polygon": item["polygon_scan_pt"], "text": item["text"]})
+
+
+def _block_rank(line: dict, item: dict) -> tuple:
+    """GC38's line competition, free of the items' order: the largest intersection with the
+    line, then the smaller block box, then the item's canonical bytes."""
+    x0, y0, x1, y1 = _bbox(item["polygon_scan_pt"])
+    return (-_clip_area(line["polygon_scan_pt"], (x0, y0, x1, y1)), (x1 - x0) * (y1 - y0), _item_key(item))
+
+
+def item_cer(items: list[dict], lines: list[dict], rule: str = CER_RULE,
+             modes: Iterable[str] = ("strict", "relaxed")) -> tuple[dict[str, tuple[dict, dict]], dict]:
+    """§5.2 with GC38's per-item rule. Returns ({mode: ({line id: (edits, chars)}, {line id:
+    hypothesis, normalised})}, stats). A word item is assigned by §5.2 (``assign_words``: its
+    centre in a line grown by 1 pt, a tie to the largest intersection, then the first line in
+    truth order, never the engine's). A word item on a line a block owns is spurious
+    (``overlap``). The result does not depend on the order of ``items`` (P-S4.12)."""
+    centre = {ln["id"]: _centre(ln["polygon_scan_pt"]) for ln in lines}
+    held = [[ln for ln in lines if _holds(it["polygon_scan_pt"], *centre[ln["id"]])] for it in items]
+    fallback = [rule == "hybrid-fallback" and len(h) == 1
+                and not any(_holds(ln["polygon_scan_pt"], *_centre(it["polygon_scan_pt"])) for ln in lines)
+                for it, h in zip(items, held)]
+    is_block = [len(h) >= BLOCK_RULES[rule] or f for h, f in zip(held, fallback)]
+    owned: dict[int, list[dict]] = {}
+    owner_of: dict[str, int] = {}
+    for ln in lines:
+        cands = [k for k in range(len(items)) if is_block[k] and any(x is ln for x in held[k])]
+        if cands:
+            k = min(cands, key=lambda c: _block_rank(ln, items[c]))
+            owner_of[ln["id"]] = k
+            owned.setdefault(k, []).append(ln)
+    word_items = [it for k, it in enumerate(items) if not is_block[k]]
+    by_line, spurious = assign_words(word_items, lines)
+    overlap = 0
+    for lid, ws in by_line.items():
+        if lid in owner_of and ws:
+            overlap += len(ws)
+            spurious = spurious + ws
+            by_line[lid] = []
+    spurious = spurious + [it for k, it in enumerate(items) if is_block[k] and k not in owned]
+    angle = {ln["id"]: ln["angle_deg"] for ln in lines}
+    out: dict[str, tuple[dict, dict]] = {}
+    junction = 0
+    for mode in modes:
+        norm = NORMALISERS[mode]
+        counts: dict[str, tuple[int, int]] = {}
+        hyps: dict[str, str] = {}
+        for ln in lines:
+            if ln["id"] not in owner_of:
+                hyp = norm(" ".join(w["text"] for w in _order(by_line.get(ln["id"], []), angle[ln["id"]])))
+                ref = norm(ln["text"])
+                counts[ln["id"]], hyps[ln["id"]] = (levenshtein(hyp, ref), len(ref)), hyp
+        junc_mode = 0
+        for k, block_lines in owned.items():
+            refs, owner = [], []
+            for ln in _line_order(block_lines):
+                r = norm(ln["text"])
+                if refs:
+                    owner.append(None)
+                refs.append(r)
+                owner.extend([ln["id"]] * len(r))
+            per, junc, slices = _aligned_edits(norm(items[k]["text"]), " ".join(refs), owner)
+            junc_mode += junc
+            for ln in block_lines:
+                counts[ln["id"]] = (per.get(ln["id"], 0), len(norm(ln["text"])))
+                hyps[ln["id"]] = slices.get(ln["id"], "")
+        out[mode] = (counts, hyps)
+        if mode == "strict":
+            junction = junc_mode
+    index = {id(it): k for k, it in enumerate(items)}
+    why = Counter(f"holds {min(len(held[index[id(w)]]), 2)}{'+' if len(held[index[id(w)]]) >= 2 else ''}"
+                  for w in spurious)
+    stats = {"blocks": len(owned), "fallback": sum(1 for k in owned if fallback[k]), "junction_edits": junction,
+             "overlap": overlap, "spurious_items": len(spurious),
+             "spurious_chars": sum(len(norm_strict(w["text"])) for w in spurious),
+             "spurious_by_held_lines": dict(why)}
+    return out, stats
+
+
+def item_cer_counts(items: list[dict], lines: list[dict], mode: str = "strict",
+                    rule: str = CER_RULE) -> tuple[dict[str, tuple[int, int]], dict]:
+    """Per-line (edits, chars) under one of ``BLOCK_RULES``, one normalisation."""
+    out, stats = item_cer(items, lines, rule, (mode,))
+    if mode != "strict":
+        stats["junction_edits"] = None
+    return out[mode][0], stats
+
+
 # ------------------------------------------------------------- §5.3 matching
 
 
@@ -283,6 +453,88 @@ def token_find(value: str, text: str) -> int:
 
 def _confusion_key(text: str) -> str:
     return "".join(CONFUSION_CLASSES.get(ch, ch) for ch in text)
+
+
+# --------------------------------------------------------------- §5.4 tables
+
+
+def _iou_box(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def match_tables(gt_tables: list[dict], pred_tables: list[dict]) -> list[tuple[int, int]]:
+    """§5.4: greedy pairing by decreasing IoU of the boxes, IoU ≥ 0.5, each table once."""
+    cand = sorted(((_iou_box(g["bbox_scan_pt"], p["bbox"]), i, j) for i, g in enumerate(gt_tables)
+                   for j, p in enumerate(pred_tables)), key=lambda x: (-x[0], x[1], x[2]))
+    used_g, used_p, pairs = set(), set(), []
+    for iou, i, j in cand:
+        if iou < 0.5:
+            break
+        if i not in used_g and j not in used_p:
+            used_g.add(i)
+            used_p.add(j)
+            pairs.append((i, j))
+    return pairs
+
+
+def _span(c: dict) -> bool:
+    return c["rowspan"] > 1 or c["colspan"] > 1
+
+
+def table_cell_counts(gt_table: dict, pred_table: dict) -> tuple[int, int, int]:
+    """§5.4 on one matched pair: (struct, struct+text, span) matches, after the (row, col)
+    offset within ±2 that maximises the structural matches (ties: the smallest shift, then
+    the lowest offset). Each truth cell is matched at most once."""
+    gt_cells = {(c["row"], c["col"], c["rowspan"], c["colspan"]): c for c in gt_table["cells"]}
+    best = None
+    for dr in range(-2, 3):
+        for dc in range(-2, 3):
+            hits = len({(c["row"] + dr, c["col"] + dc, c["rowspan"], c["colspan"]) for c in pred_table["cells"]}
+                       & gt_cells.keys())
+            rank = (hits, -(abs(dr) + abs(dc)), -dr, -dc)
+            if best is None or rank > best[0]:
+                best = (rank, dr, dc)
+    _, dr, dc = best
+    used, struct, text, span = set(), 0, 0, 0
+    for c in pred_table["cells"]:
+        key = (c["row"] + dr, c["col"] + dc, c["rowspan"], c["colspan"])
+        if key in gt_cells and key not in used:
+            used.add(key)
+            struct += 1
+            text += norm_strict(c["text"]) == norm_strict(gt_cells[key]["text"])
+            span += _span(c)
+    return struct, text, span
+
+
+def table_page_counts(gt_tables: list[dict], pred_tables: list[dict]) -> list[int]:
+    """[struct, text, span, pred cells, gt cells, pred span cells, gt span cells, gt tables,
+    pred tables, matched tables] for one page; unmatched tables count all their cells."""
+    pairs = match_tables(gt_tables, pred_tables)
+    s = t = sp = 0
+    for i, j in pairs:
+        a, b, c = table_cell_counts(gt_tables[i], pred_tables[j])
+        s, t, sp = s + a, t + b, sp + c
+    pc = sum(len(x["cells"]) for x in pred_tables)
+    gc = sum(len(x["cells"]) for x in gt_tables)
+    ps = sum(_span(c) for x in pred_tables for c in x["cells"])
+    gs = sum(_span(c) for x in gt_tables for c in x["cells"])
+    return [s, t, sp, pc, gc, ps, gs, len(gt_tables), len(pred_tables), len(pairs)]
+
+
+def _f1(m: int, n_pred: int, n_gt: int) -> dict:
+    p, r = rate(m, n_pred), rate(m, n_gt)
+    pv, rv = p["value"] or 0.0, r["value"] or 0.0
+    return {"precision": p, "recall": r, "f1": q6(2 * pv * rv / (pv + rv)) if pv + rv > 0 else 0.0}
+
+
+def table_block(cells: list[int]) -> dict:
+    s, t, sp, pc, gc, ps, gs, gt_n, pred_n, matched = cells
+    return {"struct": _f1(s, pc, gc), "struct_text": _f1(t, pc, gc), "span": _f1(sp, ps, gs),
+            "tables": {"truth": gt_n, "predicted": pred_n, "matched": matched}}
 
 
 # ------------------------------------------------------------------- strata
@@ -386,7 +638,9 @@ OCR_DIRECT_1 = {"argv": ["tesseract", "<png>", "stdout", "--dpi", "300", "-l", "
 #: S1's file names in a perception run folder (ragix_kernels/perceive/kernels/perceive_docling.py:59).
 PERCEPTION_SUFFIXES = {"docling": ".json", "confidence": ".confidence.json", "reading2": ".reading2.json",
                        "marks": ".marks.json"}
-ADAPTERS = ("tesseract-tsv",)
+ADAPTERS = ("tesseract-tsv", "docling-json")
+#: Families withheld for an adapter until a ruling, with the reason printed in the report.
+WITHHELD: dict[str, dict[str, str]] = {}
 
 
 def _checked_json(path: Path, sha256: str) -> dict:
@@ -490,7 +744,87 @@ def adapt_tesseract_tsv(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
     return pred
 
 
-ADAPT = {"tesseract-tsv": adapt_tesseract_tsv}
+def _docling_box(bbox: dict, height: float) -> list[float]:
+    """§5.1: Docling's boxes are in the displayed frame; BOTTOMLEFT is flipped in y with the
+    displayed height, TOPLEFT passes through, and no rotation is ever applied."""
+    if bbox["coord_origin"] == "BOTTOMLEFT":
+        return [q6(bbox["l"]), q6(height - bbox["t"]), q6(bbox["r"]), q6(height - bbox["b"])]
+    if bbox["coord_origin"] == "TOPLEFT":
+        return [q6(bbox["l"]), q6(bbox["t"]), q6(bbox["r"]), q6(bbox["b"])]
+    raise Refusal("schema-invalid", f"Docling box origin {bbox['coord_origin']!r}")
+
+
+def _box_polygon(b: list[float]) -> list[list[float]]:
+    return [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
+
+
+#: The raster a docling-json page names (§5.1). Docling renders its own pages and reads neither of
+#: S1's rasters; display-rgb is this version's reading, put to Coord on 2026-12-08.
+DOCLING_RASTER_ROLE = "display-rgb"
+#: What each adapter's per-page ``raster`` names (Coord's ruling of 2026-12-08), printed in the report.
+RASTER_MEANING = {"tesseract-tsv": "the pixels read: S1's display-l render, the ocr-direct/1 raster",
+                  "docling-json": "S1's display-rgb record as the frame reference only: Docling renders its "
+                                  "own pages, and that render is not recorded or hashed"}
+
+
+def adapt_docling_json(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
+    """S1's DoclingDocument → scan-pred/1: text items and table cells as words, tables as
+    tables. The frame is Docling's ``pages[n].size`` with S1's ``rotation_applied``, checked
+    against S1's page entry (FREEZE_S4 :20-25); the pixel sizes are S1's raster record's."""
+    configuration = f"docling/{m['engine']['version']}/options-{m['options_sha256'][:16]}"
+    fingerprint = {"engine": m["engine"], "models": m["models"], "ocr": m["ocr"],
+                   "options_sha256": m["options_sha256"], "render": RASTER_MEANING["docling-json"]}
+    pred = _pred_head(m, "docling-json", configuration, fingerprint)
+    if m["status"] == "refused" or "docling" not in files:
+        pred["abstentions"].append({"file_page": None, "family": "cer",
+                                    "reason": "document-refused" if m["status"] == "refused" else "no-docling"})
+        return pred
+    d = _checked_json(*files["docling"])
+    tol = _frame_tol()
+    words: dict[int, list[dict]] = {}
+    tables: dict[int, list[dict]] = {}
+    sizes = {int(k): (v["size"]["width"], v["size"]["height"]) for k, v in d["pages"].items()}
+    for item in d["texts"]:
+        for prov in item["prov"]:
+            n = prov["page_no"]
+            if item["text"].strip() and n in sizes:
+                words.setdefault(n, []).append({"text": item["text"], "confidence": None,
+                                                "polygon_scan_pt": _box_polygon(_docling_box(prov["bbox"], sizes[n][1]))})
+    for table in d["tables"]:
+        for prov in table["prov"][:1]:
+            n = prov["page_no"]
+            if n not in sizes:
+                continue
+            cells = []
+            for c in table["data"]["table_cells"]:
+                cells.append({"row": c["start_row_offset_idx"], "col": c["start_col_offset_idx"],
+                              "rowspan": c["row_span"], "colspan": c["col_span"], "text": c["text"]})
+                if c["text"].strip() and c.get("bbox"):
+                    words.setdefault(n, []).append({"text": c["text"], "confidence": None, "polygon_scan_pt":
+                                                    _box_polygon(_docling_box(c["bbox"], sizes[n][1]))})
+            tables.setdefault(n, []).append({"bbox": _docling_box(prov["bbox"], sizes[n][1]), "cells": cells})
+    for entry in m["pages"]:
+        n = entry["page"]
+        record = next((r for r in entry.get("rasters", []) if r["role"] == DOCLING_RASTER_ROLE), None)
+        if n not in sizes:
+            pred["abstentions"].append({"file_page": n, "family": "cer", "reason": "docling-page-missing"})
+            continue
+        w, h = sizes[n]
+        if record is None or entry["rotation_applied"] is None \
+                or abs(w - entry["width_pt"]) > tol or abs(h - entry["height_pt"]) > tol:
+            pred["abstentions"].append({"file_page": n, "family": "cer", "reason": "perception-frame-mismatch"})
+            continue
+        pred["pages"].append({"file_page": n,
+                              "frame": {"origin": "top-left", "unit": "pt", "width_pt": w, "height_pt": h,
+                                        "rotation_applied": entry["rotation_applied"], "width_px": record["width_px"],
+                                        "height_px": record["height_px"], "raster_dpi": record["raster_dpi"]},
+                              "raster": {"role": record["role"], "mode": record["mode"],
+                                         "pixel_sha256": record["pixel_sha256"]},
+                              "words": words.get(n, []), "tables": tables.get(n, []), "marks": []})
+    return pred
+
+
+ADAPT = {"tesseract-tsv": adapt_tesseract_tsv, "docling-json": adapt_docling_json}
 
 
 # ------------------------------------------------------------------- scoring
@@ -532,6 +866,11 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
         if len(ps) > 1:
             raise Refusal("config-mismatch", f"{len(ps)} predictions for one input ({sha[:16]})")
     gt_pdfs = {gt["source"]["pdf_sha256"] for _, gt in gts}
+    withheld = {fam: f"{adapter}: {why}" for adapter in configs
+                for fam, why in WITHHELD.get(adapter, {}).items() if fam in metrics}
+    do_cer, do_id = "cer" in metrics and "cer" not in withheld, "id" in metrics and "id" not in withheld
+    tables = _Tally()
+    item_stats: Counter = Counter()
 
     refusals = {r: 0 for r in REFUSALS}
     refused_pages, docs_scored, pages_total, pages_scored, pages_unread, pages_abstained = [], 0, 0, 0, 0, 0
@@ -565,12 +904,22 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
                 continue
             pages_scored += 1
             strata = _strata(gt, page)
-            hyp, spurious = hypotheses(pp["words"], page["lines"])
-            spurious_chars += sum(len(norm_strict(w["text"])) for w in spurious)
-            for ln in page["lines"]:
+            if "table" in metrics:
+                counts = table_page_counts(page["tables"], pp["tables"])
+                tables.add("all", "all", *counts)
+                for name, values in strata.items():
+                    for v in values:
+                        tables.add(name, v, *counts)
+            if not (do_cer or do_id):
+                continue
+            per_mode, stats = item_cer(pp["words"], page["lines"], ADAPTER_RULE[pred["engine"]["adapter"]])
+            spurious_chars += stats["spurious_chars"]
+            item_stats.update({k: stats[k] for k in ITEM_STATS})
+            hyp = per_mode["strict"][1]
+            for ln in (page["lines"] if do_cer else ()):
                 occ = _occlusion(ln)
                 for mode, tally in cer.items():
-                    e, c = cer_counts(hyp, [ln], mode)
+                    e, c = per_mode[mode][0][ln["id"]]
                     tally.add("all", "all", e, c, 1)
                     tally.add("occlusion", occ, e, c, 1)
                     tally.add("role", ln["role"], e, c, 1)
@@ -580,7 +929,7 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
                             if occ == "clear":
                                 tally.add(f"clear/{name}", v, e, c, 1)
             marks = {m["id"]: m for m in page["marks"]}
-            for it in page["identifiers"]:
+            for it in (page["identifiers"] if do_id else ()):
                 if it["line"] is not None:
                     host = norm_strict(hyp.get(it["line"], ""))
                     where = "line"
@@ -612,10 +961,20 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
         "pages": {"scored": rate(pages_scored, pages_total), "not_in_prediction": pages_unread,
                   "abstained": pages_abstained},
         "configurations": {a: sorted(n)[0] for a, n in sorted(configs.items())},
+        "rasters": {a: RASTER_MEANING.get(a) for a in sorted(configs)},
         "metrics": {},
         "metrics_not_run": [m for m in metrics if m not in IMPLEMENTED],
+        "metrics_withheld": withheld,
     }
-    if "cer" in metrics:
+    if "table" in metrics:
+        out["metrics"]["table"] = {
+            "definition": "§5.4: greedy IoU ≥ 0.5 table pairing, (row, col) offset within ±2, micro over cells",
+            "all": table_block(tables.data.get("all", {}).get("all", [0] * 10)),
+            "strata": {name: {v: table_block(c) for v, c in sorted(cells.items())}
+                       for name, cells in sorted(tables.data.items()) if name != "all"},
+            "continuation": "not scored: scan-pred/1 carries no continuation edge",
+        }
+    if do_cer:
         block = {}
         for mode, tally in cer.items():
             strata = {}
@@ -628,10 +987,12 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
             "definition": "§5.2: sum of edits / sum of reference characters, per stratum",
             "headline": {mode: block[mode].get("occlusion", {}).get("clear") for mode in NORMALISERS},
             "strata": block,
+            "rule": {a: ADAPTER_RULE[a] for a in sorted(configs)},
+            "items": {k: item_stats[k] for k in ITEM_STATS},
             "spurious_char_rate": {"chars": spurious_chars, "ref_chars": chars_all,
                                    "value": q6(spurious_chars / chars_all) if chars_all else None},
         }
-    if "id" in metrics:
+    if do_id:
         out["metrics"]["id"] = {
             "definition": "§5.3, text-only reading: the strict value between token boundaries in its host's hypothesis",
             "em": rate(*em),
@@ -679,7 +1040,19 @@ def render_md(report: dict) -> str:
            f"(abstained {report['pages']['abstained']}, not in the prediction {report['pages']['not_in_prediction']})",
            f"- configurations: {', '.join(f'{a} = {c}' for a, c in report['configurations'].items()) or '—'}",
            f"- refusals: {', '.join(f'{r} {n}' for r, n in report['refusals'].items()) or 'none'}",
-           f"- metrics not run: {', '.join(report['metrics_not_run']) or 'none'}", ""]
+           *(f"- raster ({a}): {m}" for a, m in report["rasters"].items()),
+           f"- metrics not run: {', '.join(report['metrics_not_run']) or 'none'}",
+           f"- metrics withheld: {'; '.join(f'{k} ({v})' for k, v in report['metrics_withheld'].items()) or 'none'}",
+           ""]
+    tab = report["metrics"].get("table")
+    if tab:
+        out += ["## Table cells (§5.4)", "", "| stratum | value | tables matched | F1-struct | F1-struct+text | F1-span |",
+                "|---|---|---|---|---|---|"]
+        for name, v, b in [("all", "all", tab["all"])] + [(n, v, b) for n, cells in tab["strata"].items()
+                                                          for v, b in cells.items()]:
+            out.append(f"| {name} | {v} | {b['tables']['matched']}/{b['tables']['truth']} | {_fmt(b['struct']['f1'])} | "
+                       f"{_fmt(b['struct_text']['f1'])} | {_fmt(b['span']['f1'])} |")
+        out += ["", f"Continuation: {tab['continuation']}", ""]
     cer = report["metrics"].get("cer")
     if cer:
         out += ["## CER (§5.2)", "", "| stratum | value | strict | relaxed | chars |", "|---|---|---|---|---|"]
@@ -688,7 +1061,9 @@ def render_md(report: dict) -> str:
                 rel = cer["strata"]["relaxed"][name][v]
                 out.append(f"| {name} | {v} | {_fmt(cell['cer'])} | {_fmt(rel['cer'])} | {cell['chars']} |")
         sp = cer["spurious_char_rate"]
-        out += ["", f"Spurious-character rate: {_fmt(sp['value'])} ({sp['chars']}/{sp['ref_chars']})", ""]
+        out += ["", f"Spurious-character rate: {_fmt(sp['value'])} ({sp['chars']}/{sp['ref_chars']})",
+                f"Items (rule {', '.join(f'{a}: {r}' for a, r in cer['rule'].items())}): "
+                + ", ".join(f"{k} {v}" for k, v in cer["items"].items()), ""]
     ident = report["metrics"].get("id")
     if ident:
         em = ident["em"]
