@@ -7,13 +7,17 @@ Interface: S4 draft §11 and FREEZE_S4 §1-§2. Every synthetic input and report
 labelled SYNTHETIC (§6). This version implements:
 
     scan_eval.py generate --set FILE --out DIR [--font-dir DIR]
+    scan_eval.py adapt    --from tesseract-tsv --inputs PERCEPTION_DIR --out PRED_DIR
     scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id] [--gate FILE]
     scan_eval.py selftest
 
 The metric families cer (§5.2) and id (§5.3, the text-only reading) are
 implemented; any other family asked for is listed under ``metrics_not_run`` in
-the report, never silently dropped. The subcommands baseline, adapt and private
-are not in this version.
+the report, never silently dropped. ``adapt`` reads S1's perception folder
+(manifests and content-addressed artefacts); its tesseract-tsv adapter turns
+S1's reading2/1 sidecar, which runs ocr-direct/1 (§5.8), into scan-pred/1. The
+adapters docling-json and marks1, and the subcommands baseline and private, are
+not in this version.
 
 Exit codes: 0 done; 1 a --gate threshold failed; 2 refusal (whole run).
 Per-page refusals are counted in the report and the run continues; a refused
@@ -372,6 +376,123 @@ def check_output_path(path: Path) -> None:
         raise Refusal("path-rule", f"output folder inside the work tree and not git-ignored: {rel}")
 
 
+# ----------------------------------------------------------------- adapters
+
+#: §5.8: S4's definition of ocr-direct/1. S1's reading2/1 copies the argv verbatim (GC1); the
+#: tesseract-tsv adapter checks that copy, and anything else is not ocr-direct/1 (config-breach).
+OCR_DIRECT_1 = {"argv": ["tesseract", "<png>", "stdout", "--dpi", "300", "-l", "fra+eng", "--psm", "1", "tsv"],
+                "env": {"OMP_THREAD_LIMIT": "1", "TESSDATA_PREFIX": None},
+                "raster": {"role": "display-l", "mode": "L", "raster_dpi": 300, "frame": "display", "crop": "cropbox"}}
+#: S1's file names in a perception run folder (ragix_kernels/perceive/kernels/perceive_docling.py:59).
+PERCEPTION_SUFFIXES = {"docling": ".json", "confidence": ".confidence.json", "reading2": ".reading2.json",
+                       "marks": ".marks.json"}
+ADAPTERS = ("tesseract-tsv",)
+
+
+def _checked_json(path: Path, sha256: str) -> dict:
+    """A content-addressed artefact: its bytes must hash to the name the manifest gives."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise Refusal("schema-invalid", f"artefact missing: {path.name}") from exc
+    if hashlib.sha256(raw).hexdigest() != sha256:
+        raise Refusal("schema-invalid", f"{path.name}: its bytes do not hash to the manifest's sha256")
+    return json.loads(raw.decode("utf-8"))
+
+
+def perception_runs(folder: Path) -> list[tuple[dict, dict[str, Path]]]:
+    """S1's ``assets/perception/`` folder: each manifest, with its written artefacts by role."""
+    mdir = folder / "manifests"
+    if not mdir.is_dir():
+        raise Refusal("schema-invalid", "the perception folder has no manifests/")
+    out = []
+    for mpath in sorted(mdir.glob("*.json")):
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        if m.get("schema") != "perception-manifest/1":
+            raise Refusal("schema-invalid", f"{mpath.name}: not a perception-manifest/1")
+        files = {a["role"]: (folder / (a["sha256"] + PERCEPTION_SUFFIXES[a["role"]]), a["sha256"])
+                 for a in m["artefacts"] if a["status"] == "written" and a["role"] in PERCEPTION_SUFFIXES}
+        out.append((m, files))
+    return out
+
+
+def _pred_head(m: dict, adapter: str, configuration: str, fingerprint: dict) -> dict:
+    return {"schema": "scan-pred/1", "synthetic": True, "source": {"pdf_sha256": m["source"]["sha256"]},
+            "engine": {"adapter": adapter, "configuration": configuration, "fingerprint": fingerprint},
+            "pages": [], "counters": [], "missing_pages": [], "abstentions": []}
+
+
+def _reference_mismatch(frame: dict, page: dict, record: dict | None, tol: float) -> bool:
+    """FREEZE_S4 :20-25: a declared frame against S1's page entry and its raster record:
+    sizes within ``tol`` pt; rotation, pixel sizes, dpi and pixel_sha256 exact."""
+    if record is None:
+        return True
+    return (frame["rotation_applied"] != page["rotation_applied"]
+            or abs(frame["width_pt"] - page["width_pt"]) > tol or abs(frame["height_pt"] - page["height_pt"]) > tol
+            or [frame[k] for k in ("width_px", "height_px", "raster_dpi", "pixel_sha256")]
+            != [record[k] for k in ("width_px", "height_px", "raster_dpi", "pixel_sha256")])
+
+
+def adapt_tesseract_tsv(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
+    """S1's reading2/1 sidecar (ocr-direct/1) → scan-pred/1.
+
+    Words: level-5 rows with non-empty text (§5.8 step 3); boxes from the raster's top-left pixels
+    to pt with the measured scale per axis, W_pt/W_px and H_pt/H_px, never 72/300. A page whose
+    frame differs from S1's own page entry is dropped with the abstention
+    ``perception-frame-mismatch`` (a refusal, counted by score); a page Tesseract did not read
+    (``refused``, ``failed``) is dropped with an abstention naming why.
+    """
+    if m["status"] == "refused" or "reading2" not in files:
+        why = "document-refused" if m["status"] == "refused" else "no-reading2"
+        pred = _pred_head(m, "tesseract-tsv", "ocr-direct/1", {})
+        pred["abstentions"].append({"file_page": None, "family": "cer", "reason": why})
+        return pred
+    r2 = _checked_json(*files["reading2"])
+    if r2.get("schema") != "reading2/1" or r2["source_sha256"] != m["source"]["sha256"]:
+        raise Refusal("schema-invalid", "the reading2 sidecar is not reading2/1 of this source")
+    raster = {k: r2["raster"].get(k) for k in OCR_DIRECT_1["raster"]}
+    if r2["argv"] != OCR_DIRECT_1["argv"] or r2["env"] != OCR_DIRECT_1["env"] or raster != OCR_DIRECT_1["raster"]:
+        raise Refusal("config-breach", "the reading2 sidecar does not run ocr-direct/1 as §5.8 defines it")
+    tol = _frame_tol()
+    fingerprint = {"argv": r2["argv"], "env": r2["env"], "engine_version": r2["engine_version"],
+                   "tessdata": r2["tessdata"],
+                   "renderer": {k: r2["raster"][k] for k in ("renderer", "renderer_version", "pdfium")},
+                   "options_sha256": r2["options_sha256"]}
+    pred = _pred_head(m, "tesseract-tsv", "ocr-direct/1", fingerprint)
+    entries = {p["page"]: p for p in m["pages"]}
+    for rp in r2["pages"]:
+        n = rp["page"]
+        if rp["status"] != "read":
+            pred["abstentions"].append({"file_page": n, "family": "cer",
+                                        "reason": f"reading2-page-{rp['status']}: {rp.get('reason')}"})
+            continue
+        f, entry = rp["frame"], entries.get(n)
+        record = next((r for r in (entry or {}).get("rasters", []) if r["role"] == "display-l"), None)
+        if entry is None or _reference_mismatch(f, entry, record, tol):
+            pred["abstentions"].append({"file_page": n, "family": "cer", "reason": "perception-frame-mismatch"})
+            continue
+        sx, sy = f["width_pt"] / f["width_px"], f["height_pt"] / f["height_px"]
+        words = []
+        for w in rp["words"]:
+            if not w["text"].strip():
+                continue
+            x0, y0, x1, y1 = w["bbox"]
+            words.append({"text": w["text"], "confidence": w["conf"] if w["conf"] >= 0 else None,
+                          "polygon_scan_pt": [[q6(x0 * sx), q6(y0 * sy)], [q6(x1 * sx), q6(y0 * sy)],
+                                              [q6(x1 * sx), q6(y1 * sy)], [q6(x0 * sx), q6(y1 * sy)]]})
+        pred["pages"].append({"file_page": n,
+                              "frame": {"origin": "top-left", "unit": "pt", "width_pt": f["width_pt"],
+                                        "height_pt": f["height_pt"], "rotation_applied": f["rotation_applied"],
+                                        "width_px": f["width_px"], "height_px": f["height_px"],
+                                        "raster_dpi": f["raster_dpi"]},
+                              "raster": {"role": "display-l", "mode": "L", "pixel_sha256": f["pixel_sha256"]},
+                              "words": words, "tables": [], "marks": []})
+    return pred
+
+
+ADAPT = {"tesseract-tsv": adapt_tesseract_tsv}
+
+
 # ------------------------------------------------------------------- scoring
 
 
@@ -413,7 +534,7 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
     gt_pdfs = {gt["source"]["pdf_sha256"] for _, gt in gts}
 
     refusals = {r: 0 for r in REFUSALS}
-    refused_pages, docs_scored, pages_total, pages_scored, pages_unread = [], 0, 0, 0, 0
+    refused_pages, docs_scored, pages_total, pages_scored, pages_unread, pages_abstained = [], 0, 0, 0, 0, 0
     cer = {m: _Tally() for m in NORMALISERS}
     spurious_chars = 0
     em, em_strata = [0, 0], _Tally()
@@ -425,12 +546,18 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
             continue
         docs_scored += 1
         pred_pages = {p["file_page"]: p for p in pred["pages"]}
+        page_abstentions = {a["file_page"]: a["reason"] for a in pred["abstentions"] if a.get("file_page")}
         for page in gt["pages"]:
             pp = pred_pages.get(page["file_page"])
-            if pp is None:
-                pages_unread += 1
+            why = page_abstentions.get(page["file_page"]) if pp is None else _page_refusal(page, pp, tol)
+            if pp is None and why not in REFUSALS:
+                # An adapter drops a page it refused (a closed reason, counted below) or one the
+                # engine did not read (an abstention, counted apart); any other is not in the prediction.
+                if why is None:
+                    pages_unread += 1
+                else:
+                    pages_abstained += 1
                 continue
-            why = _page_refusal(page, pp, tol)
             if why:
                 refusals[why] += 1
                 refused_pages.append({"doc_id": gt["document"]["doc_id"], "file_page": page["file_page"],
@@ -482,7 +609,8 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
         "refused_pages": refused_pages,
         "documents": {"scored": rate(docs_scored, len(gts)),
                       "predictions_without_truth": sum(1 for s in by_pdf if s not in gt_pdfs)},
-        "pages": {"scored": rate(pages_scored, pages_total), "not_in_prediction": pages_unread},
+        "pages": {"scored": rate(pages_scored, pages_total), "not_in_prediction": pages_unread,
+                  "abstained": pages_abstained},
         "configurations": {a: sorted(n)[0] for a, n in sorted(configs.items())},
         "metrics": {},
         "metrics_not_run": [m for m in metrics if m not in IMPLEMENTED],
@@ -547,7 +675,8 @@ def render_md(report: dict) -> str:
     head = "SYNTHETIC — scan_eval report" if report["synthetic"] else "scan_eval report"
     out = [f"# {head}", "", f"- tool: {report['tool']['name']} {report['tool']['version']}",
            f"- documents scored: {report['documents']['scored']['k']}/{report['documents']['scored']['n']}",
-           f"- pages scored: {report['pages']['scored']['k']}/{report['pages']['scored']['n']}",
+           f"- pages scored: {report['pages']['scored']['k']}/{report['pages']['scored']['n']} "
+           f"(abstained {report['pages']['abstained']}, not in the prediction {report['pages']['not_in_prediction']})",
            f"- configurations: {', '.join(f'{a} = {c}' for a, c in report['configurations'].items()) or '—'}",
            f"- refusals: {', '.join(f'{r} {n}' for r, n in report['refusals'].items()) or 'none'}",
            f"- metrics not run: {', '.join(report['metrics_not_run']) or 'none'}", ""]
@@ -650,6 +779,24 @@ def cmd_score(args) -> int:
     return 1 if gate_failed else 0
 
 
+def cmd_adapt(args) -> int:
+    out = Path(args.out)
+    check_output_path(out)
+    validator = _schema_validator("scan_pred_v1.schema.json")
+    runs = perception_runs(Path(args.inputs))
+    preds = [ADAPT[args.source](m, files) for m, files in runs]
+    for pred in preds:
+        err = next(iter(validator.iter_errors(pred)), None)
+        if err is not None:  # the adapter's own output: a defect here is scan_eval's, said plainly
+            raise RuntimeError(f"adapter output fails scan-pred/1: {err.message[:200]}")
+    out.mkdir(parents=True, exist_ok=True)
+    for pred in preds:
+        (out / f"{pred['source']['pdf_sha256']}.pred.json").write_bytes(canonical(pred))
+    print(f"SYNTHETIC: {len(preds)} predictions ({args.source}), "
+          f"{sum(len(p['pages']) for p in preds)} pages, {sum(len(p['abstentions']) for p in preds)} abstentions")
+    return 0
+
+
 def _selftest_cases() -> list[tuple[str, bool]]:
     """P-S4.12-14 on hand-built inputs with known answers."""
 
@@ -704,10 +851,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--report", required=True)
     s.add_argument("--metrics")
     s.add_argument("--gate")
+    a = sub.add_parser("adapt", help="an engine's output (S1's perception folder) → scan-pred/1")
+    a.add_argument("--from", dest="source", required=True, choices=ADAPTERS)
+    a.add_argument("--inputs", required=True)
+    a.add_argument("--out", required=True)
     sub.add_parser("selftest", help="known answers, order independence, self-score")
     args = ap.parse_args(argv)
     try:
-        return {"generate": cmd_generate, "score": cmd_score, "selftest": cmd_selftest}[args.cmd](args)
+        return {"generate": cmd_generate, "adapt": cmd_adapt, "score": cmd_score, "selftest": cmd_selftest}[args.cmd](args)
     except Refusal as exc:
         print(f"scan_eval: refused, {exc}", file=sys.stderr)
         return 2
