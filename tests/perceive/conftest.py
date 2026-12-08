@@ -11,7 +11,6 @@ substituted. Baseline tests (Tesseract, the G2 set) are opt-in with
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 from pathlib import Path
@@ -34,11 +33,17 @@ def scan_fonts() -> G.FontSet:
 
 @pytest.fixture(scope="session")
 def scan_doc(scan_fonts, tmp_path_factory):
-    """``scan_doc(recipe, preset, seed)`` -> GeneratedDoc, generated once per session."""
+    """``scan_doc(doc_id)`` or ``scan_doc(recipe, preset, seed, storage="upright")``
+    -> GeneratedDoc, generated once per session (S4 draft §11)."""
     root = tmp_path_factory.mktemp("scan_docs")
     cache: dict[tuple[str, str, int], G.GeneratedDoc] = {}
 
-    def make(recipe: str, preset: str, seed: int) -> G.GeneratedDoc:
+    def make(recipe: str, preset: str | None = None, seed: int | None = None,
+             storage: str = "upright") -> G.GeneratedDoc:
+        if preset is None and seed is None:
+            recipe, preset, seed = G.parse_doc_id(recipe)
+        else:
+            recipe = G.twin_key(recipe, storage)
         key = (recipe, preset, seed)
         if key not in cache:
             cache[key] = G.generate(recipe, preset, seed, root, fonts=scan_fonts)
@@ -49,10 +54,12 @@ def scan_doc(scan_fonts, tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def scan_set_g2():
-    path = GROUND_TRUTH / "set_g2.json"
-    if not path.is_file():
-        pytest.skip("set_g2.json is not written yet")
-    return json.loads(path.read_text(encoding="utf-8"))
+    """Both G2 splits, parsed, each document labelled with its ``split``:
+    ``{"calibration": set, "test": set, "documents": calibration + test}``."""
+    sets = {"calibration": G.load_set(GROUND_TRUTH / "set_g2.json"),
+            "test": G.load_set(GROUND_TRUTH / "set_g2_test.json")}
+    sets["documents"] = sets["calibration"]["documents"] + sets["test"]["documents"]
+    return sets
 
 
 @pytest.fixture(scope="session")
