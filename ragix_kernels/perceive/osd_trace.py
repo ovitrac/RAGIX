@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import inspect
 import subprocess
-import threading
+from threading import Lock, local
 from typing import Any, Callable, Mapping
 
 #: The versions whose code the wraps were read against. Any other refuses (fail closed).
@@ -80,8 +80,8 @@ class Trace:
     """Per document: for each page, its non-zero regions and one call record per OSD call."""
 
     def __init__(self) -> None:
-        self._local = threading.local()
-        self._lock = threading.Lock()
+        self._local = local()
+        self._lock = Lock()
         self._installed: dict[str, Any] = {}
         self.reset()
 

@@ -122,7 +122,8 @@ class PerceiveDoclingKernel(Kernel):
         options_sha = M.options_sha256(options)
         sources, root = self._sources(settings)
 
-        workspace = Path(input.workspace)
+        # Absolute: the runner starts in the work directory, and is given paths under it.
+        workspace = Path(input.workspace).expanduser().resolve()
         work = workspace / WORK
         if work.exists():
             shutil.rmtree(work)
@@ -160,7 +161,7 @@ class PerceiveDoclingKernel(Kernel):
 
     @staticmethod
     def _sources(settings: Mapping[str, Any]) -> tuple[List[Path], Path]:
-        root = Path(settings["source_path"]).expanduser()
+        root = Path(settings["source_path"]).expanduser().absolute()  # an error names an absolute path, redacted
         if root.is_file():
             return [root], root.parent
         if root.is_dir():
@@ -209,6 +210,10 @@ class PerceiveDoclingKernel(Kernel):
             return [self._refused(d, options, refusal, started=now, finished=now, exit_=None, left=[])
                     for d in documents]
         python = str(Path(settings["python"]).expanduser()) if settings["python"] else sys.executable
+        if os.sep in python:
+            # A path, not a command looked up in PATH: absolute, as the runner starts in the work
+            # directory; not resolved, as a venv's interpreter is a link to its base interpreter.
+            python = str(Path(python).absolute())
         models = str(Path(settings["models_path"]).expanduser().resolve())
         outcomes: List[Dict[str, Any]] = []
         pending = list(documents)
