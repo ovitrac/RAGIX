@@ -1531,8 +1531,7 @@ def _page_truth(page: DesignPage, *, file_page, D, UC, P, raster, mediabox, crop
                          "mean_lab": meas.pop("mean_lab"), "chroma": meas.pop("chroma")}
         rec.update(meas)
         if mk["kind"] == "stamp":
-            for f in ("layer", "glyph_style", "glyph_weight", "stroke_px", "fill_ratio", "extent_rel_diag",
-                      "stamp_variant"):
+            for f in ("layer", "glyph_style", "glyph_weight", "stroke_px", "fill_ratio", "extent_rel_diag"):
                 if f in mk:
                     v = mk[f]
                     rec[f] = (q6(v) if f == "fill_ratio" else q2(v)) if isinstance(v, float) else v
@@ -3125,6 +3124,70 @@ def _file_page_of(element_id: str) -> int:
     return int(element_id[1:element_id.index("-")])
 
 
+# The committed set files (FREEZE_S4 §1). A document's split label is read from
+# the set that lists it (GC34 (11)), so one doc_id has one truth however it is
+# generated; a document no set lists has split null.
+GROUND_TRUTH_DIR = Path(__file__).resolve().parent / "ground_truth"
+SET_FILES = ("set_g2.json", "set_g2_test.json", "set_g4_stamps.json")
+SPLITS = ("calibration", "test")
+_SPLIT_INDEX: dict[tuple[str, str, int], str] | None = None
+
+
+def load_set(path: str | os.PathLike) -> dict:
+    """A set file, parsed, every document labelled with its ``split``."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    for d in data["documents"]:
+        d.setdefault("split", data.get("split"))
+        if d["split"] not in SPLITS:
+            raise ScanGenError(f"{Path(path).name}: {d.get('name')!r} has no split in {SPLITS}")
+    return data
+
+
+def _split_index() -> dict[tuple[str, str, int], str]:
+    global _SPLIT_INDEX
+    if _SPLIT_INDEX is None:
+        index: dict[tuple[str, str, int], str] = {}
+        for name in SET_FILES:
+            path = GROUND_TRUTH_DIR / name
+            if not path.is_file():
+                continue
+            for d in load_set(path)["documents"]:
+                key = (d["recipe"], d["preset"], d["seed"])
+                if index.get(key, d["split"]) != d["split"]:
+                    raise ScanGenError(f"{key} is listed in both splits")
+                index[key] = d["split"]
+        _SPLIT_INDEX = index
+    return _SPLIT_INDEX
+
+
+def split_of(recipe: str, preset: str, seed: int) -> str | None:
+    """``calibration`` or ``test`` for a document a committed set lists, else None."""
+    return _split_index().get((recipe, preset, seed))
+
+
+_DOC_ID = re.compile(r"^syn_(?P<recipe>[A-Za-z0-9]+)_(?P<preset>[a-z0-9_]+)_s(?P<seed>[0-9]+)$")
+_TWIN_SUFFIX = {"rot90key": "r", "sideways90": "s"}
+
+
+def parse_doc_id(doc_id: str) -> tuple[str, str, int]:
+    """``syn_{recipe}_{preset}_s{seed}`` (FREEZE_S4 :8) -> (recipe, preset, seed)."""
+    m = _DOC_ID.match(doc_id)
+    if not m:
+        raise ScanGenError(f"not a synthetic doc_id: {doc_id!r}")
+    return m["recipe"], m["preset"], int(m["seed"])
+
+
+def twin_key(recipe: str, storage: str) -> str:
+    """The registry key of ``recipe`` stored as ``storage`` (S01 + rot90key -> S01r)."""
+    if storage == "upright":
+        return recipe
+    key = recipe + _TWIN_SUFFIX.get(storage, "?")
+    spec = SCAN_RECIPES.get(key)
+    if spec is None or spec.storage != storage or spec.twin_of != recipe:
+        raise ScanGenError(f"no {storage} twin of {recipe!r} in the registry")
+    return key
+
+
 def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet,
                    invisible_layer: bool = True) -> tuple[bytes, dict]:
     """The PDF bytes and the ground truth of one document, nothing written.
@@ -3191,7 +3254,8 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet,
         "frames": {"scoring": "scan", "units": "pt", "origin": "top-left", "quantum_pt": 0.01},
         "document": {"doc_id": doc_id, "language": lang, "family": b.family,
                      "identifier": f.identifier if f else None, "revision": f.revision if f else None,
-                     "status_printed": STATUSES[lang][f.status_index] if f else None},
+                     "status_printed": STATUSES[lang][f.status_index] if f else None,
+                     "split": split_of(recipe, preset, seed)},
         "sequences": sequences, "missing_pages": missing,
         "pages": [_strip_private(sp.truth) for sp in scans],
     }
@@ -3215,6 +3279,69 @@ def generate(recipe: str, preset: str, seed: int, out_dir: Path, *, fonts: FontS
         "origin": f"SYNTHETIC: tests/perceive/scan_generators.py:{recipe}", "synthetic": True,
         "recipe": recipe, "preset": preset, "seed": seed, "storage": SCAN_RECIPES[recipe].storage,
         "pages": gt["source"]["pages_in_file"], "language": gt["document"]["language"],
-        "toolchain": gt["toolchain"],
+        "split": gt["document"]["split"], "toolchain": gt["toolchain"],
     }
     return GeneratedDoc(doc_id, pdf_path, gt_path, manifest, gt)
+
+
+def generate_set(path: str | os.PathLike, out_dir: Path, *, fonts: FontSet) -> list[GeneratedDoc]:
+    """Every document of a set file, in the file's order."""
+    return [generate(d["recipe"], d["preset"], d["seed"], out_dir, fonts=fonts)
+            for d in load_set(path)["documents"]]
+
+
+def toolchain_key(toolchain: dict) -> str:
+    """The SHA-256 of a toolchain fingerprint's canonical JSON: the key of
+    ``expected_sha256.json`` (hashes compare only under equal fingerprints)."""
+    return hashlib.sha256(canonical_json(toolchain)).hexdigest()
+
+
+EXPECTED_SHA256 = GROUND_TRUTH_DIR / "expected_sha256.json"
+EXPECTED_SETS = ("set_g2.json", "set_g2_test.json")
+
+
+def document_hashes(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> dict[str, str]:
+    """The SHA-256 of the PDF and of the ground truth's canonical bytes, as
+    ``generate`` would write them, computed in memory."""
+    pdf, gt = build_document(recipe, preset, seed, fonts=fonts)
+    return {"pdf_sha256": hashlib.sha256(pdf).hexdigest(),
+            "gt_sha256": hashlib.sha256(canonical_json(gt)).hexdigest()}
+
+
+def record_expected(*, fonts: FontSet | None = None, path: Path = EXPECTED_SHA256) -> str:
+    """Write this toolchain's entry of ``expected_sha256.json`` from the G2 set
+    files; other toolchains' entries are kept. Returns the toolchain key. A
+    generator change shows as a reviewed diff of this file (S4 draft §4).
+
+    PYTHONPATH=. python -B -c "from tests.perceive import scan_generators as G; G.record_expected()"
+    """
+    fonts = fonts or find_fonts()
+    toolchain = toolchain_fingerprint(fonts)
+    key = toolchain_key(toolchain)
+    docs = {}
+    for name in EXPECTED_SETS:
+        for d in load_set(GROUND_TRUTH_DIR / name)["documents"]:
+            docs[d["doc_id"]] = document_hashes(d["recipe"], d["preset"], d["seed"], fonts=fonts)
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    toolchains = data.get("toolchains", {})
+    toolchains[key] = {"toolchain": toolchain, "documents": docs}
+    head = {"schema": "scan-expected-sha256/1", "synthetic": True, "label": LABEL,
+            "author": "Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08",
+            "description": ("SYNTHETIC. Per toolchain fingerprint (key: SHA-256 of its canonical JSON), the "
+                            "SHA-256 of each G2 document's PDF and ground truth (FREEZE_S4 §1). Hashes are "
+                            "compared only under an equal fingerprint. Written by record_expected()."),
+            "sets": list(EXPECTED_SETS)}
+    out = ["{"] + [f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}," for k, v in head.items()]
+    out.append('  "toolchains": {')
+    blocks = []
+    for k in sorted(toolchains):
+        entry = toolchains[k]
+        rows = ",\n".join(f"        {json.dumps(d)}: {json.dumps(h, sort_keys=True)}"
+                          for d, h in entry["documents"].items())
+        blocks.append(f"    {json.dumps(k)}: {{\n"
+                      f"      \"toolchain\": {json.dumps(entry['toolchain'], sort_keys=True)},\n"
+                      f"      \"documents\": {{\n{rows}\n      }}\n    }}")
+    out.append(",\n".join(blocks))
+    out += ["  }", "}"]
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return key

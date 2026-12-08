@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ragix:perceive:scan-pred:1",
+  "title": "scan-pred/1: one engine's reading of one scanned PDF, as scan_eval scores it (WP-SCAN, lane S4)",
+  "description": "Engine-independent prediction (FREEZE_S4 :18; S4 draft §5.1). Written by scan_eval's adapters (tesseract-tsv, docling-json, marks1). Every box is in the scan frame: pt, top-left origin, after the CropBox and /Rotate, as S1's display frame. A page that does not declare its frame or its raster is valid here: scan_eval refuses that page alone (frame-undeclared, raster-undeclared; counted, the run continues). Only a file that fails this schema is the whole-run refusal schema-invalid. Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "synthetic", "source", "engine", "pages", "counters", "missing_pages", "abstentions"],
+  "properties": {
+    "schema": {"const": "scan-pred/1"},
+    "synthetic": {"description": "True when the input is a synthetic scan (SYNTHETIC labelling, S4 draft §6).",
+                  "type": "boolean"},
+    "doc_id": {"description": "The truth's doc_id for a synthetic input; absent or null otherwise.",
+               "type": ["string", "null"]},
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pdf_sha256"],
+      "properties": {"pdf_sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter", "configuration"],
+      "properties": {
+        "adapter": {"enum": ["tesseract-tsv", "docling-json", "marks1"]},
+        "configuration": {"description": "The named configuration, e.g. ocr-direct/1 or ocr-direct/1@pdfium<N> (FREEZE_S4 :30-37). One --pred folder holds one configuration per engine (config-mismatch).",
+                          "type": "string", "minLength": 1},
+        "fingerprint": {"description": "What the configuration's fingerprint names (argv, versions, data hashes); open.",
+                        "type": "object"}
+      }
+    },
+    "pages": {"type": "array", "items": {"$ref": "#/$defs/page"}},
+    "counters": {
+      "description": "Page counters read, document-wide.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file_page", "n", "N"],
+        "properties": {
+          "file_page": {"type": "integer", "minimum": 1},
+          "n": {"type": ["integer", "null"], "minimum": 1},
+          "N": {"type": ["integer", "null"], "minimum": 1}
+        }
+      }
+    },
+    "missing_pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["n"],
+        "properties": {
+          "sequence_id": {"type": ["string", "null"]},
+          "n": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
+    "abstentions": {
+      "description": "What the engine declined to decide (an undecided candidate, an unresolved orientation). Scored as abstentions, never as misses.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["family", "reason"],
+        "properties": {
+          "file_page": {"type": ["integer", "null"], "minimum": 1},
+          "family": {"enum": ["cer", "id", "table", "marks", "checkbox", "pages", "orientation", "route", "coverage"]},
+          "reason": {"type": "string", "minLength": 1},
+          "bbox": {"$ref": "#/$defs/box"},
+          "polygon": {"$ref": "#/$defs/polygon"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "box": {"description": "[left, top, right, bottom], pt, scan frame", "type": "array", "items": {"type": "number"},
+            "minItems": 4, "maxItems": 4},
+    "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+    "polygon": {"type": "array", "items": {"$ref": "#/$defs/point"}, "minItems": 3},
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file_page", "words", "tables", "marks"],
+      "properties": {
+        "file_page": {"type": "integer", "minimum": 1},
+        "frame": {
+          "description": "The frame the boxes were read in, checked against the reference (FREEZE_S4 :20-25): width_pt and height_pt within FRAME_TOL_PT = 0.01 pt; rotation_applied, width_px, height_px and raster_dpi exactly. A mismatch refuses the page (perception-frame-mismatch).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["origin", "unit", "width_pt", "height_pt", "rotation_applied", "width_px", "height_px",
+                       "raster_dpi"],
+          "properties": {
+            "origin": {"const": "top-left"},
+            "unit": {"const": "pt"},
+            "width_pt": {"type": "number", "exclusiveMinimum": 0},
+            "height_pt": {"type": "number", "exclusiveMinimum": 0},
+            "rotation_applied": {"enum": [0, 90, 180, 270]},
+            "width_px": {"type": "integer", "minimum": 1},
+            "height_px": {"type": "integer", "minimum": 1},
+            "raster_dpi": {"type": "integer", "minimum": 1}
+          }
+        },
+        "raster": {
+          "description": "The raster the page was read from (INTERFACES X6); pixel_sha256 by R-10, with S1's function.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["role", "mode", "pixel_sha256"],
+          "properties": {
+            "role": {"enum": ["display-l", "display-rgb"]},
+            "mode": {"enum": ["L", "RGB"]},
+            "pixel_sha256": {"$ref": "#/$defs/sha256"}
+          }
+        },
+        "words": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "polygon_scan_pt"],
+            "properties": {
+              "text": {"type": "string", "minLength": 1},
+              "polygon_scan_pt": {"$ref": "#/$defs/polygon"},
+              "confidence": {"description": "On the engine's own scale; null if the engine gives none.",
+                             "type": ["number", "null"]}
+            }
+          }
+        },
+        "tables": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["bbox", "cells"],
+            "properties": {
+              "bbox": {"$ref": "#/$defs/box"},
+              "cells": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["row", "col", "rowspan", "colspan", "text"],
+                  "properties": {
+                    "row": {"type": "integer", "minimum": 0},
+                    "col": {"type": "integer", "minimum": 0},
+                    "rowspan": {"type": "integer", "minimum": 1},
+                    "colspan": {"type": "integer", "minimum": 1},
+                    "text": {"type": "string"}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "marks": {"type": "array", "items": {"$ref": "#/$defs/mark"}}
+      }
+    },
+    "mark": {
+      "description": "A mark under marks/1's field names (S3 v0.6 §2.1). kind, bbox, polygon and angle_deg are what scan_eval scores; the marks1 adapter copies the other marks/1 fields as given. Coordinates: bbox, polygon and segment only.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "bbox", "polygon", "angle_deg"],
+      "properties": {
+        "kind": {"enum": ["stamp", "strike_through", "redaction_box", "checkbox", "signature_zone", "page_counter"]},
+        "bbox": {"$ref": "#/$defs/box"},
+        "polygon": {"$ref": "#/$defs/polygon"},
+        "angle_deg": {"type": "number", "exclusiveMinimum": -90, "maximum": 90},
+        "mark_id": {"$ref": "#/$defs/sha256"},
+        "layer": {"enum": ["light", "colour", "dark"]},
+        "colour": {"type": "object"},
+        "contrast_dL": {"type": ["number", "null"]},
+        "extent": {"type": ["number", "null"]},
+        "bordered": {"type": ["boolean", "null"]},
+        "text": {"type": ["string", "null"]},
+        "text_source": {"enum": ["layer-crop", "band", null]},
+        "text_engine": {"type": ["string", "null"]},
+        "text_conf": {"type": ["number", "null"]},
+        "detector": {"type": "string"},
+        "detector_version": {"type": "string"},
+        "rule": {"type": "string"},
+        "confidence": {"type": "number"},
+        "signals": {"type": "object"},
+        "state": {"enum": ["selected", "unselected"]},
+        "fill_inner": {"type": ["number", "null"]},
+        "fill_box": {"type": ["number", "null"]},
+        "segment": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+        "ink_above": {"type": ["number", "null"]},
+        "ink_below": {"type": ["number", "null"]},
+        "solidity_oriented": {"type": ["number", "null"]},
+        "knockout_holes": {"type": ["integer", "null"]},
+        "n": {"type": ["integer", "null"]},
+        "N": {"type": ["integer", "null"]},
+        "pattern": {"type": ["string", "null"]},
+        "band": {"enum": ["head", "foot"]},
+        "raw": {"type": ["string", "null"]}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "redaction_box"}}},
+         "then": {"properties": {"text": {"type": "null"}}}},
+        {"if": {"properties": {"kind": {"const": "signature_zone"}}},
+         "then": {"properties": {"text": {"type": "null"}}}}
+      ]
+    }
+  }
+}
