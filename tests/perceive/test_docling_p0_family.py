@@ -208,7 +208,7 @@ def test_p0_5_the_scan_extra_declares_the_requirements_files_versions():
         match = re.fullmatch(r"([A-Za-z0-9_.\-]+)(\[[^\]]*\])?==(\S+)", requirement)
         assert match, f"the extra pins exactly: {requirement!r}"
         declared[match.group(1).lower()] = match.group(3)
-    assert declared == {"docling-slim": "2.150.1", "opencv-python-headless": "4.14.0.94", "pypdfium2": "5.15.2"}
+    assert set(declared) == {"docling-slim", "opencv-python-headless", "pypdfium2"}
     for name, version in declared.items():
         assert pins[name] == version, name
     assert "scan" not in extras["all"][0], "`all` must not pull the scan stack"

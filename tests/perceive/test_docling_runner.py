@@ -389,19 +389,20 @@ def stub(tmp_path, monkeypatch):
     source = tmp_path / "src"
     source.mkdir()
 
-    def run(documents: dict, *, runtime=None, models=True):
+    def run(documents: dict, *, runtime=None, models=True, relative=False):
+        here = Path(".") if relative else tmp_path  # relative: every path is given from tmp_path, the cwd
         plan = {}
         for name, (data, step) in documents.items():
             (source / name).write_bytes(data)
             plan[hashlib.sha256(data).hexdigest()] = step
         (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
         monkeypatch.setenv("PERCEIVE_STUB_PLAN", str(tmp_path / "plan.json"))
-        config = {**STUB_OPTIONS, "source": {"path": str(source)}, "runtime": runtime or {}}
+        config = {**STUB_OPTIONS, "source": {"path": str(here / "src")}, "runtime": runtime or {}}
         if models:
             (tmp_path / "models").mkdir(exist_ok=True)
-            config["models"] = {"path": str(tmp_path / "models")}
-        workspace = tmp_path / "ws"
-        workspace.mkdir(exist_ok=True)
+            config["models"] = {"path": str(here / "models")}
+        workspace = here / "ws"
+        (tmp_path / "ws").mkdir(exist_ok=True)
         return _kernel_run(workspace, config), workspace
 
     return run, options, tmp_path
@@ -456,6 +457,38 @@ def _gone(pid: int) -> bool:
     except (FileNotFoundError, ProcessLookupError):
         return True
     return state in ("Z", "X")
+
+
+def test_relative_paths_reach_the_runner_absolute(stub, monkeypatch):
+    """The runner starts in the work directory: a relative workspace, source or interpreter must not
+    reach it as given, nor a relative path reach a manifest (found by the G2 measurements)."""
+    run, options, tmp_path = stub
+    monkeypatch.chdir(tmp_path)
+    interpreter = tmp_path / "bin" / "python"  # a link, as a venv's interpreter is
+    interpreter.parent.mkdir()
+    interpreter.symlink_to(sys.executable)
+    started, popen = [], K.subprocess.Popen
+
+    def spy(args, **kwargs):
+        started.append(args[0])
+        return popen(args, **kwargs)
+
+    monkeypatch.setattr(K.subprocess, "Popen", spy)
+    a, b = b"%PDF-1.4 a\n", b"%PDF-1.4 b\n"
+    out, workspace = run({"a.pdf": (a, _stub_reply(a, options, {"docling": "{}", "confidence": "{}"})),
+                          "b.pdf": (b, {"exit": 3})}, runtime={"python": "bin/python"}, relative=True)
+    assert out.success, out.errors
+    assert [e["status"] for e in out.data["documents"]] == ["perceived", "refused"]
+    assert started == [str(Path.cwd() / "bin" / "python")], "absolute, and the link is kept"
+    (request,) = _requests(tmp_path)
+    assert Path(request["private_root"]).is_absolute()
+    for document in request["documents"]:
+        assert Path(document["path"]).is_absolute() and Path(document["out_dir"]).is_absolute()
+    refused = _manifest(workspace, out.data["documents"][1])
+    assert refused["refusal"]["signals"]["errors"] == ["exit 3", "stub: ended on purpose"]
+    core = json.dumps(M.core_of(refused))
+    assert "perceive_docling.work" not in core and str(tmp_path) not in core
+    assert not (tmp_path / "ws" / K.WORK).exists()
 
 
 def test_p_s1_19_a_timeout_kills_the_group_and_the_batch_continues(stub):
