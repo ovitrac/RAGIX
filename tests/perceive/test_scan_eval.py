@@ -179,3 +179,121 @@ def test_report_md_is_rendered_from_report_json_and_the_gate_fails(scan_doc, tmp
     assert rep["metrics_not_run"] == ["table"]
     md = (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
     assert md == E.render_md(rep) and md.startswith("# SYNTHETIC")
+
+
+# ------------------------------------------------- adapt --from tesseract-tsv
+
+
+def _perception_folder(root: Path, gt: dict, *, mutate=None) -> Path:
+    """An S1-shaped perception folder for ``gt``: a manifest and a reading2/1 sidecar whose words
+    are the true lines, boxed in whole pixels of a raster sized as pdfium sizes it (ceil of
+    W_pt x 300/72, not the nominal factor)."""
+    import hashlib
+    import math
+
+    pages, r2_pages = [], []
+    for p in gt["pages"]:
+        w_pt, h_pt = p["frame_check"]["size_expected_pt"]
+        w_px, h_px = math.ceil(w_pt * 300 / 72 + 1e-9) + 1, math.ceil(h_pt * 300 / 72 + 1e-9) + 1
+        pix = hashlib.sha256(f"{gt['document']['doc_id']}/{p['file_page']}".encode()).hexdigest()
+        rot = p["frame_check"]["rotation_expected"]
+        pages.append({"page": p["file_page"], "width_pt": w_pt, "height_pt": h_pt, "rotation_applied": rot,
+                      "rasters": [{"role": "display-l", "mode": "L", "width_px": w_px, "height_px": h_px,
+                                   "raster_dpi": 300, "pixel_sha256": pix}]})
+        words = []
+        for ln in p["lines"]:
+            xs = [q[0] for q in ln["polygon_scan_pt"]]
+            ys = [q[1] for q in ln["polygon_scan_pt"]]
+            box = [round(min(xs) * w_px / w_pt), round(min(ys) * h_px / h_pt),
+                   round(max(xs) * w_px / w_pt), round(max(ys) * h_px / h_pt)]
+            words.append({"text": ln["text"], "conf": 90.0, "bbox": box})
+        words.append({"text": " ", "conf": 95.0, "bbox": [1, 1, 2, 2]})  # an empty level-5 row: dropped
+        r2_pages.append({"page": p["file_page"], "status": "read", "tsv_sha256": "0" * 64,
+                         "frame": {"origin": "top-left", "unit": "px", "raster_dpi": 300, "width_px": w_px,
+                                   "height_px": h_px, "width_pt": w_pt, "height_pt": h_pt,
+                                   "rotation_applied": rot, "pixel_sha256": pix},
+                         "orientation_ref": None, "words": words})
+    src = gt["source"]["pdf_sha256"]
+    r2 = {"schema": "reading2/1", "source_sha256": src, "engine": "tesseract", "engine_version": "5.3.4",
+          "psm": 1, "langs": ["fra", "eng"], "argv": list(E.OCR_DIRECT_1["argv"]), "argv_sha256": "0" * 64,
+          "env": dict(E.OCR_DIRECT_1["env"]), "tessdata": {"eng": "a" * 64, "fra": "b" * 64, "osd": "c" * 64},
+          "raster": {**E.OCR_DIRECT_1["raster"], "renderer": "pypdfium2", "renderer_version": "5.13.0",
+                     "pdfium": "153.0.7999.0"},
+          "options_sha256": "0" * 64, "pages": r2_pages}
+    if mutate:
+        mutate(r2)
+    folder = root / "perception"
+    (folder / "manifests").mkdir(parents=True)
+    raw = json.dumps(r2).encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    (folder / f"{sha}.reading2.json").write_bytes(raw)
+    manifest = {"schema": "perception-manifest/1", "status": "ok", "source": {"sha256": src},
+                "artefacts": [{"role": "reading2", "status": "written", "sha256": sha, "bytes": len(raw)}],
+                "pages": pages}
+    (folder / "manifests" / f"{src}.{'0' * 64}.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return folder
+
+
+def _adapt_and_score(tmp_path, gt, **kw) -> tuple[int, int, dict | None]:
+    folder = _perception_folder(tmp_path, gt, **kw)
+    code_a = E.main(["adapt", "--from", "tesseract-tsv", "--inputs", str(folder), "--out", str(tmp_path / "pred")])
+    if code_a:
+        return code_a, -1, None
+    gt_dir = tmp_path / "gt"
+    _write(gt_dir, f"{gt['document']['doc_id']}.gt.json", gt)
+    code = E.main(["score", "--gt", str(gt_dir), "--pred", str(tmp_path / "pred"), "--report", str(tmp_path / "rep")])
+    return code_a, code, json.loads((tmp_path / "rep" / "report.json").read_text(encoding="utf-8"))
+
+
+def test_tesseract_tsv_adapter_round_trip_is_perfect(scan_doc, tmp_path):
+    """P-S4.13 through the adapter, on S07 (a /Rotate 270 and a /Rotate 180 page, a CropBox
+    inset): pixels → pt per axis with the measured scale keeps every word on its line."""
+    _needs_raster()
+    gt = scan_doc("S07", "hard", 7).gt
+    code_a, code, rep = _adapt_and_score(tmp_path, gt)
+    assert (code_a, code) == (0, 0)
+    assert rep["pages"]["scored"]["k"] == rep["pages"]["scored"]["n"] == len(gt["pages"])
+    assert rep["metrics"]["cer"]["strata"]["strict"]["all"]["all"]["cer"] == 0.0
+    assert rep["metrics"]["cer"]["spurious_char_rate"]["chars"] == 0
+    pred = json.loads(next((tmp_path / "pred").glob("*.pred.json")).read_text(encoding="utf-8"))
+    assert pred["engine"]["configuration"] == "ocr-direct/1" and pred["engine"]["adapter"] == "tesseract-tsv"
+
+
+def test_tesseract_tsv_adapter_refuses_what_is_not_ocr_direct_1(scan_doc, tmp_path):
+    _needs_raster()
+    gt = scan_doc("S01", "clean", 2).gt
+
+    def psm6(r2):
+        r2["argv"][r2["argv"].index("--psm") + 1] = "6"
+
+    assert _adapt_and_score(tmp_path / "a", gt, mutate=psm6)[0] == 2  # config-breach
+
+    def no_omp(r2):
+        r2["env"] = {"TESSDATA_PREFIX": None}
+
+    assert _adapt_and_score(tmp_path / "b", gt, mutate=no_omp)[0] == 2  # config-breach
+
+
+def test_tesseract_tsv_adapter_refuses_a_frame_and_counts_an_unread_page(scan_doc, tmp_path):
+    """FREEZE_S4 :20-25: the sidecar's frame against S1's page entry, pixels exact; a page
+    Tesseract refused is an abstention, never a page of misses."""
+    _needs_raster()
+    gt = scan_doc("S01", "clean", 2).gt
+
+    def damage(r2):
+        r2["pages"][0]["frame"]["width_px"] += 1
+        r2["pages"][1].update(status="refused", reason="resolution-guessed", words=[])
+
+    code_a, code, rep = _adapt_and_score(tmp_path, gt, mutate=damage)
+    assert (code_a, code) == (0, 0)
+    assert rep["refusals"] == {"perception-frame-mismatch": 1}
+    assert rep["pages"]["abstained"] == 1 and rep["pages"]["scored"]["k"] == len(gt["pages"]) - 2
+
+
+def test_adapt_refuses_an_artefact_whose_bytes_do_not_match(scan_doc, tmp_path):
+    _needs_raster()
+    gt = scan_doc("S01", "clean", 2).gt
+    folder = _perception_folder(tmp_path, gt)
+    sidecar = next(folder.glob("*.reading2.json"))
+    sidecar.write_bytes(sidecar.read_bytes() + b" ")
+    assert E.main(["adapt", "--from", "tesseract-tsv", "--inputs", str(folder), "--out", str(tmp_path / "p")]) == 2
