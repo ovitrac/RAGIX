@@ -50,9 +50,9 @@ import platform
 import re
 import unicodedata
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Sequence
 
 GENERATOR_NAME = "scan_generators"
 GENERATOR_VERSION = "0.1.0"
@@ -668,6 +668,8 @@ class DesignPage:
         self.rotate_key = 0  # /Rotate
         self.crop_inset: tuple[float, float, float, float] | None = None
         self.text_layer: dict | None = None
+        self.layer: dict | None = None  # R17: the text layer this page carries (see _layer_design)
+        self.tiles = 1  # R17 b: the stored raster cut into this many horizontal strips
         self.counter: dict | None = None
         self.unreadable_counter = False
         self.dpi_override: int | None = None
@@ -717,7 +719,7 @@ class DesignPage:
             "font": {"family": FAMILY_NAMES[family], "size_pt": size,
                      "weight": "bold" if family == "sans_bold" else "regular"},
             "box": [l / self.sx, t / self.sy, r / self.sx, b / self.sy], "angle": 0.0,
-            "struck_by": None, "occluded_by": [],
+            "struck_by": None, "occluded_by": [], "_origin": (x, y),
         }
         self.lines.append(line)
         return line
@@ -1179,7 +1181,7 @@ def _erode(mask, r: int):
 class ScanPage:
     """A design page after the chain: its encoded image and its serialised truth."""
 
-    image: PdfImage
+    images: list[PdfImage]
     mediabox: tuple[float, float]
     rotate: int
     cropbox: tuple[float, float, float, float] | None
@@ -1289,26 +1291,45 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
         T, (cur_w, cur_h) = _turn_ccw(k_store, cur_w, cur_h)
         P = _mul(T, P)
         degradations.append({"step": "storage", "storage": storage, "turn": k_store})
-    # 8 encoding
-    buf = io.BytesIO()
-    if img.mode == "1":
-        data = zlib.compress(img.tobytes(), 9)
-        pdf_img = PdfImage(data, img.width, img.height, "DeviceGray", 1, "FlateDecode")
-        degradations.append({"step": "encoding", "format": "flate", "bits": 1})
-    elif pre.jpeg:
+    # 8 encoding (R17 b: the raster cut into horizontal strips, each encoded alone)
+    H_img = img.height
+    rows = [round_half_up(k * H_img / page.tiles) for k in range(page.tiles + 1)]
+    parts = [img.crop((0, rows[k], img.width, rows[k + 1])) for k in range(page.tiles)] if page.tiles > 1 else [img]
+    quality = None
+    if img.mode != "1" and pre.jpeg:
         quality = pre.jpeg[0] if len(pre.jpeg) == 1 else (
             pre.jpeg[(file_page - 1) % len(pre.jpeg)] if pre.name == "sweep_jpeg" else st.choice(pre.jpeg))
-        img.save(buf, "JPEG", quality=quality, optimize=False, progressive=False, subsampling=2)
-        data = buf.getvalue()
-        pdf_img = PdfImage(data, img.width, img.height, "DeviceRGB" if img.mode == "RGB" else "DeviceGray",
-                           8, "DCTDecode")
+    pdf_images, decoded = [], []
+    for part in parts:
+        if part.mode == "1":
+            pdf_images.append(PdfImage(zlib.compress(part.tobytes(), 9), part.width, part.height, "DeviceGray", 1,
+                                       "FlateDecode"))
+            decoded.append(part)
+        elif quality is not None:
+            buf = io.BytesIO()
+            part.save(buf, "JPEG", quality=quality, optimize=False, progressive=False, subsampling=2)
+            data = buf.getvalue()
+            pdf_images.append(PdfImage(data, part.width, part.height, "DeviceRGB" if part.mode == "RGB" else "DeviceGray",
+                                       8, "DCTDecode"))
+            decoded.append(Image.open(io.BytesIO(data)))
+        else:
+            pdf_images.append(PdfImage(zlib.compress(part.tobytes(), 9), part.width, part.height,
+                                       "DeviceRGB" if part.mode == "RGB" else "DeviceGray", 8, "FlateDecode"))
+            decoded.append(part)
+    if img.mode == "1":
+        degradations.append({"step": "encoding", "format": "flate", "bits": 1})
+    elif quality is not None:
         degradations.append({"step": "encoding", "format": "jpeg", "quality": quality})
     else:
-        data = zlib.compress(img.tobytes(), 9)
-        pdf_img = PdfImage(data, img.width, img.height, "DeviceRGB" if img.mode == "RGB" else "DeviceGray",
-                           8, "FlateDecode")
         degradations.append({"step": "encoding", "format": "flate", "bits": 8})
-    stored = Image.open(io.BytesIO(data)) if pdf_img.filter == "DCTDecode" else img
+    if page.tiles > 1:
+        degradations[-1]["tiles"] = page.tiles
+    if len(decoded) == 1:
+        stored = decoded[0]
+    else:
+        stored = Image.new("RGB" if img.mode == "RGB" else "L", img.size)
+        for k, part in enumerate(decoded):
+            stored.paste(part.convert(stored.mode), (0, rows[k]))
     stored = stored.convert("RGB") if stored.mode == "RGB" else stored.convert("L")
 
     # page boxes and display
@@ -1334,8 +1355,10 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
                         mediabox=(mw, mh), crop=cropbox, rotate=rotate, display=(dw, dh), dpi=dpi,
                         k_raster=k_total, k_pixels=k_recipe, content_rotation=content_rotation, angle_offset=angle_offset,
                         degradations=degradations, ids=ids, ops=ops, stored=stored)
-    content = [("image", 0, (mw, 0, 0, mh, 0, 0))]
-    return ScanPage(pdf_img, (mw, mh), rotate, cropbox, truth, content)
+    truth["storage"] = storage  # a page field (FREEZE_S4 :101); the storage turn is not one of the steps
+    content = [("image", k, (mw, 0, 0, mh * (rows[k + 1] - rows[k]) / H_img, 0, mh * (H_img - rows[k + 1]) / H_img))
+               for k in range(len(pdf_images))]
+    return ScanPage(pdf_images, (mw, mh), rotate, cropbox, truth, content)
 
 
 def _poly_box(poly):
@@ -2512,19 +2535,20 @@ def doc_s14(b: DocBuilder) -> None:
 
 
 S15_STROKES, S15_TARGETS = (2, 3, 5), (10.0, 15.0, 20.0, 30.0)
+S15_EXTRA = ((2, 38.0),)  # GC28: one 2 px page at design ΔL* 38 fills the 2 px x >= 30 measured cell
 
 
 def doc_s15(b: DocBuilder) -> None:
-    """S15: R08b, stroke {2, 3, 5} px x design ΔL* {10, 15, 20, 30}, one mark per
-    page, over body text and a table (the measured ΔL* is recorded per mark)."""
-    for stroke in S15_STROKES:
-        for target in S15_TARGETS:
-            page = b.new_page(recipes=("R08b",))
-            st = b.st(f"body:{page.tag}")
-            _body_paragraphs(page, st, b.lang, n_par=2)
-            table_part(page, st, b.lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=1, max_rows=8)
-            _body_paragraphs(page, st, b.lang, n_par=2)
-            r08b_outline(b, page, stroke=stroke, target=target)
+    """S15: R08b, stroke {2, 3, 5} px x design ΔL* {10, 15, 20, 30}, plus one 2 px
+    page at design ΔL* 38 (GC28); one mark per page, over body text and a table.
+    Every analysis bins the marks by the measured ΔL* recorded per mark."""
+    for stroke, target in [(s_, t) for s_ in S15_STROKES for t in S15_TARGETS] + list(S15_EXTRA):
+        page = b.new_page(recipes=("R08b",))
+        st = b.st(f"body:{page.tag}")
+        _body_paragraphs(page, st, b.lang, n_par=2)
+        table_part(page, st, b.lang, cols=_CONT_COLS, widths=_CONT_WIDTHS, header=True, start=1, max_rows=8)
+        _body_paragraphs(page, st, b.lang, n_par=2)
+        r08b_outline(b, page, stroke=stroke, target=target)
 
 
 def doc_s16(b: DocBuilder) -> None:
@@ -2573,6 +2597,455 @@ def doc_s10(b: DocBuilder) -> None:
             r10_dark(b, page, bordered=True)
 
 
+# -- R17 text layers ---------------------------------------------------------------
+# Layer text is base-14 Courier, WinAnsi, not embedded (§3.4 R17). Every glyph
+# advances 0.6 em, so a layer word's box is exact arithmetic; the vertical extent
+# of a layer box is the font's ascender and descender. Values from the Adobe
+# core-14 AFM, as pypdf 6.17.0 carries them (_codecs/core_font_metrics.py:23-29):
+# WX 600, Ascender 629, Descender -157.
+
+COURIER_ADVANCE_EM = 0.6
+COURIER_ASCENT_EM = 0.629
+COURIER_DESCENT_EM = 0.157
+TAU_LAYER = 0.02  # declared again in set_g2.json (§3.4); a test holds them equal
+LAYER_SUB_RATES = (0.05, 0.15)  # a poor layer's substitution rate, one seeded choice per page
+LAYER_CONFUSION_SHARE = 0.5  # half the substitutions are drawn from the §5.3 map
+LAYER_WORD_DROP = 0.03
+CONFUSION_MAP = {"0": "O", "O": "0", "1": "I", "I": "1", "l": "1", "5": "S", "S": "5", "8": "B", "B": "8",
+                 "2": "Z", "Z": "2"}  # §5.3, one direction per character
+SUB_ALPHABET = "abcdefghijkmnopqrstuvwxyzACDEFGHJKLMNPRTUVWXY34679"
+GARBLE_ALPHABET = "~^#%*=+"
+LAYER_QUALITIES = ("good", "poor", "misaligned", "native")
+
+
+def _family_key(font: dict) -> str:
+    if font["family"] == FAMILY_NAMES["mono"]:
+        return "mono"
+    return "sans_bold" if font["weight"] == "bold" else "sans"
+
+
+def _word_spans(text: str) -> list[tuple[int, int]]:
+    return [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+
+
+def _word_under_mark(page: DesignPage, line: dict, s: int, e: int, mark: dict) -> bool:
+    """Does the stamp's ink touch the word ``line.text[s:e]`` (design frame)?"""
+    fam, size = _family_key(line["font"]), line["font"]["size_pt"]
+    x0 = line["box"][0] + page.text_width(line["text"][:s], fam, size)
+    x1 = line["box"][0] + page.text_width(line["text"][:e], fam, size)
+    m = page.np.asarray(mark["mask"], dtype=page.np.uint8) > 127
+    c0, c1 = int(max(0, math.floor(x0 * page.sx))), int(min(page.wpx, math.ceil(x1 * page.sx)))
+    r0, r1 = int(max(0, math.floor(line["box"][1] * page.sy))), int(min(page.hpx, math.ceil(line["box"][3] * page.sy)))
+    return c1 > c0 and r1 > r0 and bool(m[r0:r1, c0:c1].any())
+
+
+def _corrupt_line(page: DesignPage, line: dict, st: Stream, rate: float, stamps: list[dict],
+                  idents: list[dict]) -> tuple[str, list[dict]]:
+    """A poor layer's text for one true line, and the errors injected into it.
+
+    In order: words under a stamp garbled; each identifier corrupted at one
+    position of the §5.3 map (a recorded confusable position when it has one);
+    seeded substitutions elsewhere; seeded word drops. Positions index the true
+    line's text; substitutions keep the length, so they hold until the drops."""
+    key, text = line["_key"], line["text"]
+    chars, errs = list(text), []
+    words = _word_spans(text)
+    garbled: set[int] = set()
+    for wi, (s, e) in enumerate(words):
+        for mk in stamps:
+            if _word_under_mark(page, line, s, e, mk):
+                for k in range(s, e):
+                    chars[k] = st.choice(GARBLE_ALPHABET)
+                garbled.add(wi)
+                errs.append({"type": "garble", "detail": {"line": key, "word_index": wi, "mark": mk["_key"]}})
+                break
+    in_garbled = {k for wi in garbled for k in range(*words[wi])}
+    protected: set[int] = set()
+    for it in idents:
+        s0, value = it["span"][0], it["value_printed"]
+        span = set(range(s0, s0 + len(value)))
+        protected |= span
+        if span & in_garbled:
+            continue
+        cand = [p for p in it["confusable_positions"] if value[p] in CONFUSION_MAP]
+        cand = cand or [p for p, c in enumerate(value) if c in CONFUSION_MAP]
+        if not cand:
+            continue
+        k = s0 + st.choice(cand)
+        old, chars[k] = chars[k], CONFUSION_MAP[chars[k]]
+        errs.append({"type": "substitution", "detail": {"line": key, "identifier": it["_key"], "position": k,
+                                                        "from": old, "to": chars[k], "map": True}})
+    for k, c in enumerate(chars):
+        if c == " " or k in protected or k in in_garbled:
+            continue
+        hit, use_map = st.uniform() < rate, st.uniform() < LAYER_CONFUSION_SHARE
+        if not hit:
+            continue
+        if use_map and c in CONFUSION_MAP:
+            new, mapped = CONFUSION_MAP[c], True
+        else:
+            new, mapped = st.choice([a for a in SUB_ALPHABET if a != c]), False
+        chars[k] = new
+        errs.append({"type": "substitution", "detail": {"line": key, "position": k, "from": c, "to": new,
+                                                        "map": mapped}})
+    kept = []
+    for wi, (s, e) in enumerate(words):
+        drop = st.uniform() < LAYER_WORD_DROP
+        if drop and wi not in garbled and not (set(range(s, e)) & protected) and len(words) > 1:
+            errs.append({"type": "word_drop", "detail": {"line": key, "word_index": wi, "word": text[s:e]}})
+            continue
+        kept.append("".join(chars[s:e]))
+    return " ".join(kept or ["".join(chars[words[0][0]:words[0][1]])]), errs
+
+
+def _layer_design(b: DocBuilder, page: DesignPage) -> None:
+    """The layer's lines, decided on the design page once every line exists
+    (after ``finalize``). Placement happens at scan time (``_attach_layer``)."""
+    spec = page.layer
+    q = spec["quality"]
+    assert q in LAYER_QUALITIES, q
+    zero = {"substitution_rate": 0.0, "confusion_share": 0.0, "word_drop_rate": 0.0, "merged_pairs": 0,
+            "identifier_corruption": 0, "stamp_word_present": None, "offset_frame": None}
+    stamps = [mk for mk in page.marks if mk["kind"] == "stamp"]
+    lines: list[dict] = []
+    if q in ("good", "native", "misaligned"):
+        for ln in page.lines:
+            errs = ([{"type": "misplace", "detail": {"line": ln["_key"], "frame": "upright-normalised"}}]
+                    if q == "misaligned" else [])
+            lines.append({"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": errs,
+                          "mode": spec["mode"]})
+        if spec.get("copy"):  # b': an exact mode-3 copy over the visible text
+            lines += [{"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": [], "mode": 3}
+                      for ln in page.lines]
+        spec["error_model"] = dict(zero, offset_frame="upright-normalised" if q == "misaligned" else None,
+                                   stamp_word_present=False if stamps else None)
+    else:  # poor
+        st = b.st(f"layer:{page.tag}")
+        rate = st.choice(LAYER_SUB_RATES)
+        idents: dict[str, list[dict]] = {}
+        for it in page.identifiers:
+            if it.get("line"):
+                idents.setdefault(it["line"], []).append(it)
+        pairs = [i for i in range(len(page.lines) - 1)
+                 if page.lines[i]["role"] == page.lines[i + 1]["role"] == "body"
+                 and not (page.lines[i]["struck_by"] or page.lines[i + 1]["struck_by"])
+                 and page.lines[i + 1]["box"][1] > page.lines[i]["box"][1]]
+        merge_at = st.choice(pairs) if pairs else None
+        i = 0
+        while i < len(page.lines):
+            ln = page.lines[i]
+            text, errs = _corrupt_line(page, ln, st, rate, stamps, idents.get(ln["_key"], []))
+            covered = [ln]
+            if i == merge_at:  # the next line's text joins this one, placed over this line's box
+                nxt = page.lines[i + 1]
+                t2, e2 = _corrupt_line(page, nxt, st, rate, stamps, idents.get(nxt["_key"], []))
+                text, errs = text + " " + t2, errs + e2 + [
+                    {"type": "merge", "detail": {"lines": [ln["_key"], nxt["_key"]]}}]
+                covered.append(nxt)
+            for l2 in covered:  # a struck line is written as live text
+                if l2["struck_by"]:
+                    errs.append({"type": "unstruck", "detail": {"line": l2["_key"], "struck_by": l2["struck_by"]}})
+            lines.append({"claims": ln["_key"], "text": text, "place": ln["_key"], "errors": errs,
+                          "mode": spec["mode"]})
+            i += len(covered)
+        spec["error_model"] = dict(zero, substitution_rate=rate, confusion_share=LAYER_CONFUSION_SHARE,
+                                   word_drop_rate=LAYER_WORD_DROP, merged_pairs=1 if merge_at is not None else 0,
+                                   identifier_corruption=1, stamp_word_present=False if stamps else None)
+    spec["lines"] = lines
+
+
+def _courier_line(text: str, x0: float, top: float, x1: float, size: float, page_h: float,
+                  mode: int) -> tuple[bytes, list[float], float]:
+    """One layer line: Courier at ``size``, ``Tz`` fitting it to [x0, x1], its
+    box's top at ``top`` (top-left frame). Returns the operators, the box in the
+    top-left frame recomputed from the numbers as written, and the glyph advance.
+
+    A scan's layer line takes the true line's font size, centred on the line's
+    box: with the box height as size, two body lines 13.5 pt apart drop less
+    than pypdf's 0.8 em line break (``_text_extraction/__init__.py:147``), and
+    pypdf joins them."""
+    n = len(text)
+    s = float(_num(size))
+    tz = float(_num(100.0 * (x1 - x0) / (COURIER_ADVANCE_EM * s * n)))
+    x = float(_num(x0))
+    yb = float(_num(page_h - top - COURIER_ASCENT_EM * s))
+    adv = COURIER_ADVANCE_EM * s * tz / 100.0
+    box = [x, page_h - (yb + COURIER_ASCENT_EM * s), x + n * adv, page_h - (yb - COURIER_DESCENT_EM * s)]
+    ops = (f"BT /F1 {_num(s)} Tf {_num(tz)} Tz {mode} Tr 1 0 0 1 {_num(x)} {_num(yb)} Tm ".encode("ascii")
+           + pdf_text_string(text) + b" Tj ET\n")
+    return ops, box, adv
+
+
+def _strict(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        cur = [i]
+        for j, cb in enumerate(b, start=1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _inside(poly, x: float, y: float) -> bool:
+    n, c = len(poly), False
+    for i in range(n):
+        (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            c = not c
+    return c
+
+
+def _dist_to_edges(poly, x: float, y: float) -> float:
+    best = float("inf")
+    for i in range(len(poly)):
+        (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % len(poly)]
+        dx, dy = x2 - x1, y2 - y1
+        t = 0.0 if dx == dy == 0 else max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)))
+        best = min(best, math.hypot(x - x1 - t * dx, y - y1 - t * dy))
+    return best
+
+
+def _clip_area(poly, box) -> float:
+    """Area of a convex polygon clipped to an axis-aligned box (Sutherland-Hodgman)."""
+    pts = [tuple(p) for p in poly]
+    for axis, bound, keep_ge in ((0, box[0], True), (0, box[2], False), (1, box[1], True), (1, box[3], False)):
+        out = []
+        for i in range(len(pts)):
+            p, q = pts[i], pts[(i + 1) % len(pts)]
+            pin = p[axis] >= bound if keep_ge else p[axis] <= bound
+            qin = q[axis] >= bound if keep_ge else q[axis] <= bound
+            if pin:
+                out.append(p)
+            if pin != qin:
+                t = (bound - p[axis]) / (q[axis] - p[axis])
+                out.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+        pts = out
+        if not pts:
+            return 0.0
+    return abs(sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1]
+                   for i in range(len(pts)))) / 2.0
+
+
+def hypotheses_5_2(words: list[tuple[str, list[float]]], lines: list[dict]) -> list[str]:
+    """§5.2's hypothesis per truth line: each word [(text, box in the scan
+    frame)] goes to the line whose ``polygon_scan_pt``, grown by 1 pt, holds its
+    box's centre (a tie to the largest intersection, then the first line); a
+    line's words are ordered by their centres' projection on its baseline
+    direction (``angle_deg``), ties in the words' order, joined by one space.
+    Spurious words go nowhere."""
+    hyp: dict[int, list[tuple[float, int, str]]] = {}
+    for order, (w, box) in enumerate(words):
+        cx, cy = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+        cands = [i for i, ln in enumerate(lines)
+                 if _inside(ln["polygon_scan_pt"], cx, cy) or _dist_to_edges(ln["polygon_scan_pt"], cx, cy) <= 1.0]
+        if not cands:
+            continue
+        best = max(cands, key=lambda i: (_clip_area(lines[i]["polygon_scan_pt"], box), -i))
+        th = math.radians(lines[best]["angle_deg"])
+        hyp.setdefault(best, []).append((cx * math.cos(th) - cy * math.sin(th), order, w))
+    return [" ".join(w for _p, _o, w in sorted(hyp.get(i, []))) for i in range(len(lines))]
+
+
+def cer_5_2(words: list[tuple[str, list[float]]], lines: list[dict]) -> float | None:
+    """§5.2 CER, strict normalisation, of ``words`` against the truth's
+    ``lines``: Σ Levenshtein / Σ |ref| over every line. A line without words
+    counts |ref|; spurious words do not count. None when the references are empty."""
+    dist = ref_len = 0
+    for ln, h in zip(lines, hypotheses_5_2(words, lines)):
+        ref = _strict(ln["text"])
+        dist += _levenshtein(_strict(h), ref)
+        ref_len += len(ref)
+    return dist / ref_len if ref_len else None
+
+
+def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisible: bool) -> None:
+    """Place the layer designed on ``page`` into the scanned page: the content
+    operators, ``text_layer``, the exact ``rule_inputs`` and ``route_reference``."""
+    spec, truth = page.layer, sp.truth
+    if sp.rotate or sp.cropbox:
+        raise ScanGenError("an R17 layer is placed on /Rotate 0 pages without a CropBox only")
+    mw, mh = sp.mediabox
+    fp = truth["file_page"]
+    by_id = {ln["id"]: ln for ln in truth["lines"]}
+    by_key = {ln["_key"]: ln for ln in page.lines}
+    text_items, layer_out, words, injected = [], [], [], []
+    for k, ll in enumerate(spec["lines"], start=1):
+        tl = by_id[ids[ll["place"]]]
+        exact = by_key[ll["place"]].get("_courier")
+        if exact:  # a native line: written exactly where its truth box was computed
+            x0, y0, x1, size = exact
+        elif spec["quality"] == "misaligned":  # the upright page's frame, normalised onto the stored page
+            x0, y0, x1, y1 = by_key[ll["place"]]["box"]
+            x0, x1 = x0 / page.w_pt * mw, x1 / page.w_pt * mw
+            y0, y1 = y0 / page.h_pt * mh, y1 / page.h_pt * mh
+        else:
+            x0, y0, x1, y1 = tl["bbox_unrotated_pt"]
+        if not exact:  # the line's own size, centred on its box: pypdf breaks lines at 0.8 em of drop
+            size = tl["font"]["size_pt"]
+            y0 = (y0 + y1) / 2.0 - (COURIER_ASCENT_EM + COURIER_DESCENT_EM) * size / 2.0
+        ops, box, adv = _courier_line(ll["text"], x0, y0, x1, size, mh, ll["mode"])
+        lid = f"p{fp}-x{k}"
+        hidden = ll["mode"] == 3 or spec.get("before_image", False)
+        text_items.append((ops, ll["mode"], len(ll["text"]), box, hidden))
+        for s, e in _word_spans(ll["text"]):
+            words.append((ll["text"][s:e], [box[0] + s * adv, box[1], box[0] + e * adv, box[3]]))
+        layer_out.append({"id": lid, "text": ll["text"], "claims_line": ids[ll["claims"]] if ll["claims"] else None,
+                          "bbox_scan_pt": _qbox(box), "render_mode": ll["mode"]})
+        for err in ll["errors"]:
+            detail = {}
+            for f, v in err["detail"].items():
+                if f in ("line", "mark", "identifier", "struck_by"):
+                    v = ids[v]
+                elif f == "lines":
+                    v = [ids[x] for x in v]
+                detail[f] = v
+            injected.append({"layer_line": lid, "type": err["type"], "detail": detail})
+    images = [it for it in sp.content if it[0] == "image"]
+    before = spec.get("before_image", False)
+    content = ([("raw", t[0]) for t in text_items if invisible or not t[4]] + images if before else
+               images + [("raw", t[0]) for t in text_items if invisible or not t[4]])
+    sp.content, sp.uses_courier = content, True
+    # rule inputs, from the numbers as written (P-S4.25 recomputes them from the file)
+    shown = sum(t[2] for t in text_items)
+    hidden3 = sum(t[2] for t in text_items if t[1] == 3)
+    rects = []  # image placements in user space, as written (axis-aligned: b = c = 0)
+    for _, _i, m in images:
+        a, _b, _c, d, e, f = (float(_num(v)) for v in m)
+        rects.append((e, f, e + a, f + d))
+    cover = max((max(0.0, min(r[2], mw) - max(r[0], 0.0)) * max(0.0, min(r[3], mh) - max(r[1], 0.0)) / (mw * mh)
+                 for r in rects), default=0.0)
+
+    def under_image(box):  # a text box (top-left frame) inside a placement drawn after it
+        ux0, uy0, ux1, uy1 = box[0], mh - box[3], box[2], mh - box[1]
+        return any(r[0] <= ux0 and ux1 <= r[2] and r[1] <= uy0 and uy1 <= r[3] for r in rects)
+
+    occluded = before and bool(text_items) and all(under_image(t[3]) for t in text_items)
+    cer = cer_5_2(words, truth["lines"])
+    q = spec["quality"]
+    is_scan = cover > 0.0 and q != "native"
+    faithful = q in ("good", "native") and cer is not None and cer <= TAU_LAYER and not occluded
+    truth["text_layer"] = {
+        "present": True, "render_mode": spec["mode"], "font": "Courier", "occluded_by_image": occluded,
+        "quality": q, "error_model": spec["error_model"], "layer_lines": layer_out, "injected_errors": injected,
+        "layer_cer_design": q6(cer) if cer is not None else None,
+    }
+    truth["rule_inputs"] = {"mode3_char_share": q6(hidden3 / shown) if shown else None,
+                            "max_image_cover": q6(cover), "layer_occluded": occluded}
+    truth["route_reference"] = "perceive" if is_scan and not faithful else "native"
+
+
+def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, ids: dict[str, str]) -> ScanPage:
+    """R17 b' and c': the page's text is drawn by the PDF in visible Courier, not
+    in a raster. Each line keeps its design origin and width (``Tz`` fit) at its
+    own size; its box is the Courier box. c' lays a pale seeded pattern under it."""
+    np, Image = _require_deps()[:2]
+    if page.tables or page.marks or page.distractors or page.pictures:
+        raise ScanGenError("a native R17 page carries lines and identifiers only")
+    mw, mh = page.w_pt, page.h_pt
+    for ln in page.lines:
+        x, y = ln["_origin"]
+        size = ln["font"]["size_pt"]
+        w = page.text_width(ln["text"], _family_key(ln["font"]), size)
+        _ops, box, _adv = _courier_line(ln["text"], x, y, x + w, size, mh, 0)
+        ln["box"], ln["angle"], ln["_courier"] = box, 0.0, (x, y, x + w, size)
+        ln["font"] = {"family": "Courier", "size_pt": size, "weight": "regular"}
+    I = _mat(1, 0, 0, 0, 1, 0)
+    images, content, dpi, raster, P, steps = [], [], None, (mw, mh), I, []
+    if page.layer.get("background"):
+        dpi = 150
+        bw, bh = round_half_up(mw * dpi / 72.0), round_half_up(mh * dpi / 72.0)
+        st = Stream(seed, f"content:{doc_key}:background:{page.tag}")
+        yy, xx = np.mgrid[0:bh, 0:bw]
+        period, phase = st.randint(18, 30), st.randint(0, 17)
+        arr = np.where(((xx + yy + phase) % period) < 4, 240, 248).astype(np.int16)
+        for _ in range(6):
+            cx, cy, r = st.uniform(0, bw), st.uniform(0, bh), st.uniform(40, 160)
+            ring = np.abs(np.hypot(xx - cx, yy - cy) - r) < 3.0
+            arr = np.where(ring, 236, arr)
+        bg = Image.fromarray(arr.astype(np.uint8), "L")
+        images = [PdfImage(zlib.compress(bg.tobytes(), 9), bw, bh, "DeviceGray", 8, "FlateDecode")]
+        content = [("image", 0, (mw, 0, 0, mh, 0, 0))]
+        raster, P = (bw, bh), _mat(bw / mw, 0, 0, 0, bh / mh, 0)
+        steps = [{"step": "encoding", "format": "flate", "bits": 8}]
+    truth = _page_truth(page, file_page=file_page, D=I, UC=I, P=P, raster=raster, mediabox=(mw, mh), crop=None,
+                        rotate=0, display=(mw, mh), dpi=dpi, k_raster=0, k_pixels=0, content_rotation=0,
+                        angle_offset=0.0, degradations=steps, ids=ids, ops=[], stored=None)
+    truth["storage"] = "upright"
+    if not images:  # b': no stored image at all
+        truth.update(scan_dpi=None, raster_px=None, affine_design_to_scanpx=None, content_rotation_raster=None)
+    return ScanPage(images, (mw, mh), 0, None, truth, content)
+
+
+def _r17_page(b: DocBuilder, *, layer: dict | None, recipes: Sequence[str] = ("R17",), stamp: bool = False,
+              strike: bool = False) -> DesignPage:
+    """One R17 page: a title, paragraphs, four identifier lines (R19's form);
+    optionally a struck line and a grey stamp over the text."""
+    page = b.new_page(recipes=recipes)
+    st = b.st(f"r17:{page.tag}")
+    page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
+    page.y += 26.0
+    _body_paragraphs(page, st, b.lang, n_par=2)
+    page.y += 4.0
+    for _ in range(4):
+        _ident_line(page, st, b.lang)
+    lines = _body_paragraphs(page, st, b.lang, n_par=2)
+    if strike:
+        page.strike(next(ln for ln in lines if len(ln["text"].split()) >= 4))
+    if stamp:
+        r07_stamp(b, page, 30.0)
+    page.layer = layer
+    return page
+
+
+def doc_s13a(b: DocBuilder) -> None:
+    """S13a, case a: a poor mode-3 layer over a scan with a stamp and a struck
+    line; then the true text misaligned over a sideways page."""
+    _r17_page(b, layer={"quality": "poor", "mode": 3}, recipes=("R17", "R07", "R11"), stamp=True, strike=True)
+    _r17_page(b, layer={"quality": "misaligned", "mode": 3}).storage_rotation = 90
+
+
+def doc_s13ap(b: DocBuilder) -> None:
+    """S13ap, case a': a good mode-3 layer (the true text) over a scan."""
+    _r17_page(b, layer={"quality": "good", "mode": 3})
+
+
+def doc_s13b(b: DocBuilder) -> None:
+    """S13b, case b: the scan cut into 8 strips, under a poor mode-3 layer."""
+    _r17_page(b, layer={"quality": "poor", "mode": 3}).tiles = 8
+
+
+def doc_s13bp(b: DocBuilder) -> None:
+    """S13bp, case b': visible Courier text and its exact mode-3 copy, no image."""
+    _r17_page(b, layer={"quality": "native", "mode": 0, "copy": True, "native": True})
+
+
+def doc_s13c(b: DocBuilder) -> None:
+    """S13c, case c: a plain scan, no text at all."""
+    _r17_page(b, layer=None)
+
+
+def doc_s13cp(b: DocBuilder) -> None:
+    """S13cp, case c': a pale full-page background image under visible Courier text."""
+    _r17_page(b, layer={"quality": "native", "mode": 0, "native": True, "background": True})
+
+
+def doc_s13d(b: DocBuilder) -> None:
+    """S13d, case d: a poor layer in mode 0, drawn before the full-page image."""
+    _r17_page(b, layer={"quality": "poor", "mode": 0, "before_image": True})
+
+
+def doc_s13e(b: DocBuilder) -> None:
+    """S13e, case e: a poor mode-3 layer on page 1; page 2 a scan without text."""
+    _r17_page(b, layer={"quality": "poor", "mode": 3})
+    _r17_page(b, layer=None)
+
+
 # ------------------------------------------------------------------- registry
 
 
@@ -2611,16 +3084,16 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("S10", doc_s10, ("R08", "R09", "R10", "R10b"), "office", 4),
     _r("S11", doc_s11, ("R11", "R12", "R13"), "hard", 3),
     _r("S12", doc_s12, ("R14",), "office", 6),
-    _r("S13a", None, ("R17",), "office", 2),
-    _r("S13ap", None, ("R17",), "office", 1),
-    _r("S13b", None, ("R17",), "office", 1),
-    _r("S13bp", None, ("R17",), "office", 1),
-    _r("S13c", None, ("R17",), "office", 1),
-    _r("S13cp", None, ("R17",), "office", 1),
-    _r("S13d", None, ("R17",), "office", 1),
-    _r("S13e", None, ("R17",), "office", 2),
+    _r("S13a", doc_s13a, ("R17",), "office", 2),
+    _r("S13ap", doc_s13ap, ("R17",), "office", 1),
+    _r("S13b", doc_s13b, ("R17",), "office", 1),
+    _r("S13bp", doc_s13bp, ("R17",), "office", 1),
+    _r("S13c", doc_s13c, ("R17",), "office", 1),
+    _r("S13cp", doc_s13cp, ("R17",), "office", 1),
+    _r("S13d", doc_s13d, ("R17",), "office", 1),
+    _r("S13e", doc_s13e, ("R17",), "office", 2),
     _r("S14", doc_s14, ("R18", "R19"), "office", 3),
-    _r("S15", doc_s15, ("R08b",), "office", 12),
+    _r("S15", doc_s15, ("R08b",), "office", 13),
     _r("S16", doc_s16, ("R02", "R04", "R04b", "R05", "R05d", "R18", "R06"), "clean", 4),
 ] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
@@ -2652,8 +3125,13 @@ def _file_page_of(element_id: str) -> int:
     return int(element_id[1:element_id.index("-")])
 
 
-def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> tuple[bytes, dict]:
-    """The PDF bytes and the ground truth of one document, nothing written."""
+def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet,
+                   invisible_layer: bool = True) -> tuple[bytes, dict]:
+    """The PDF bytes and the ground truth of one document, nothing written.
+
+    ``invisible_layer=False`` omits R17's invisible text (mode 3, and case d's
+    layer under the image) from the file and changes nothing else: P-S4.23
+    renders both files. The truth always describes the full file."""
     if recipe not in SCAN_RECIPES:
         raise ScanGenError(f"unknown recipe {recipe!r}: the registry is closed")
     spec = SCAN_RECIPES[recipe]
@@ -2669,14 +3147,24 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> tu
     b = DocBuilder(fonts, seed, base, lang)
     SCAN_RECIPES[base].build(b)
     b.finalize()
+    for page in b.pages:
+        if page.layer:
+            _layer_design(b, page)
     if pre.right_angle_page and not any(p.storage_rotation or p.rotate_key for p in b.pages):
         k = Stream(seed, f"degrade:{base}:right_angle").randint(0, len(b.pages) - 1)
         b.pages[k].storage_rotation = 180
     ids: dict[str, str] = {}
     scans = []
     for fp, di in enumerate(b.file_order(), start=1):
-        sp = scan_page(b.pages[di], doc_key=base, seed=seed, file_page=fp, preset=pre, storage=spec.storage,
-                       ids=ids)
+        page = b.pages[di]
+        if page.layer and page.layer.get("native"):
+            if spec.storage != "upright":
+                raise ScanGenError("a native R17 page has no storage twin")
+            sp = _native_page(page, doc_key=base, seed=seed, file_page=fp, ids=ids)
+        else:
+            sp = scan_page(page, doc_key=base, seed=seed, file_page=fp, preset=pre, storage=spec.storage, ids=ids)
+        if page.layer:
+            _attach_layer(sp, page, ids, invisible=invisible_layer)
         sp.truth["design_page"] = di + 1
         scans.append(sp)
     for sp in scans:  # cross-page references, now that every id exists
@@ -2689,7 +3177,7 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> tu
                     t[edge] = {"table_id": ids[t[edge]], "file_page": _file_page_of(ids[t[edge]])}
     sequences, missing = b.sequences()
     doc_id = f"syn_{recipe}_{preset}_s{seed}"
-    pdf = build_pdf([PdfPage(sp.mediabox, [sp.image], sp.content, sp.rotate, sp.cropbox, sp.uses_courier)
+    pdf = build_pdf([PdfPage(sp.mediabox, sp.images, sp.content, sp.rotate, sp.cropbox, sp.uses_courier)
                      for sp in scans], title=f"SYNTHETIC scan {doc_id}")
     f = b.fields if b.cover_printed else None
     gt = {
