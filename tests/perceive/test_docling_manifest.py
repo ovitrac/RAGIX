@@ -128,8 +128,22 @@ def test_written_artefacts_carry_their_schema_or_none():
     for role, schema in (("docling", "DoclingDocument/1.11.0"), ("reading2", "reading2/1"),
                          ("marks", "marks/1")):
         assert artefact_entry(role, "written", sha256=SHA, size=3)["schema"] == schema
-    for role in ("confidence", "raster"):
-        assert "schema" not in artefact_entry(role, "written", sha256=SHA, size=3)
+    assert "schema" not in artefact_entry("confidence", "written", sha256=SHA, size=3)
+    facts = {"raster_role": "display-l", "page": 2, "pixel_sha256": "1" * 64}
+    assert artefact_entry("raster", "written", sha256=SHA, size=3, raster=facts) == {
+        "role": "raster", "status": "written", "sha256": SHA, "bytes": 3,
+        "raster_role": "display-l", "page": 2, "pixel_sha256": "1" * 64}
+
+
+@pytest.mark.parametrize("role,facts", [
+    ("raster", None),
+    ("docling", {"raster_role": "display-l", "page": 1, "pixel_sha256": "1" * 64}),
+    ("raster", {"raster_role": "display-cmyk", "page": 1, "pixel_sha256": "1" * 64}),
+    ("raster", {"raster_role": "display-l", "page": 1}),
+])
+def test_raster_facts_belong_to_a_written_raster_and_are_closed(role, facts):
+    with pytest.raises(ValueError):
+        artefact_entry(role, "written", sha256=SHA, size=3, raster=facts)
 
 
 @pytest.mark.parametrize("status,reason", [("failed", "library-error"), ("failed", "invalid-output"),

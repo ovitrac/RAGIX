@@ -395,10 +395,17 @@ def redact(text: str, known: Iterable[str] = ()) -> str:
 
 
 def artefact_entry(role: str, status: str, *, sha256: str | None = None, size: int | None = None,
-                   reason: str | None = None, detail: str | None = None) -> dict[str, Any]:
+                   reason: str | None = None, detail: str | None = None,
+                   raster: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """One ``artefacts[]`` entry (F9): ``written`` carries ``sha256`` and ``bytes`` (and the role's
-    schema, E3); ``failed`` and ``not-run`` carry a closed ``reason`` and an optional ``detail``."""
+    schema, E3); ``failed`` and ``not-run`` carry a closed ``reason`` and an optional ``detail``.
+
+    A retained raster also carries ``raster_role``, ``page`` and ``pixel_sha256`` beside its file
+    name (FREEZE_S1 §1), given as ``raster``.
+    """
     _one_of(role, "artefact role", ARTEFACT_ROLES)
+    if (raster is not None) != (role == "raster" and status == "written"):
+        raise ValueError("raster facts are given for a written raster, and only for one")
     if status == "written":
         if sha256 is None or not _HEX64.fullmatch(sha256) or size is None or size < 0:
             raise ValueError(f"{role}: a written artefact needs sha256 and bytes")
@@ -407,6 +414,14 @@ def artefact_entry(role: str, status: str, *, sha256: str | None = None, size: i
         entry: dict[str, Any] = {"role": role, "status": status, "sha256": sha256, "bytes": int(size)}
         if role in ARTEFACT_SCHEMAS:
             entry["schema"] = ARTEFACT_SCHEMAS[role]
+        if raster is not None:
+            if set(raster) != {"raster_role", "page", "pixel_sha256"}:
+                raise ValueError(f"raster facts are raster_role, page, pixel_sha256; got {sorted(raster)}")
+            _one_of(raster["raster_role"], "raster_role", RASTER_ROLES)
+            if not _HEX64.fullmatch(str(raster["pixel_sha256"])):
+                raise ValueError("pixel_sha256: not a sha256")
+            entry.update(raster_role=raster["raster_role"], page=int(raster["page"]),
+                         pixel_sha256=raster["pixel_sha256"])
         return entry
     if status not in ARTEFACT_REASONS:
         raise ValueError(f"{role}: artefact status {status!r} is not one of written, failed, not-run")
@@ -530,3 +545,35 @@ def manifest_name(source_sha256: str, options_sha: str) -> str:
         if not _HEX64.fullmatch(value):
             raise ValueError(f"not a sha256: {value!r}")
     return f"manifests/{source_sha256}.{options_sha}.json"
+
+
+# ------------------------------------------------------------------ the runner protocol
+
+#: The kernel and the runner share this module, never each other (the runner is not imported).
+RUNNER_PROTOCOL = "perceive-runner/1"
+REPLY_PREFIX = "PERCEIVE-REPLY "
+REPLY_KEYS = ("source_sha256", "core", "files", "run")
+
+
+def runner_request(*, options: Mapping[str, Any], models_path: str, private_root: str,
+                   documents: Sequence[Mapping[str, str]], tesseract_cmd: str = "tesseract",
+                   retain_rasters: bool = False) -> dict[str, Any]:
+    """The runner's stdin: documents are ``{source_sha256, path, out_dir}``."""
+    for document in documents:
+        if set(document) != {"source_sha256", "path", "out_dir"}:
+            raise ValueError(f"a document is source_sha256, path, out_dir; got {sorted(document)}")
+    return {"protocol": RUNNER_PROTOCOL, "options": dict(options), "models_path": str(models_path),
+            "private_root": str(private_root), "tesseract_cmd": tesseract_cmd,
+            "retain_rasters": bool(retain_rasters), "documents": [dict(d) for d in documents]}
+
+
+def runner_replies(stdout: str) -> list[dict[str, Any]]:
+    """The reply lines of the runner's stdout, in order; anything else on stdout is ignored."""
+    replies = []
+    for line in stdout.splitlines():
+        if line.startswith(REPLY_PREFIX):
+            reply = json.loads(line[len(REPLY_PREFIX):])
+            if set(reply) != set(REPLY_KEYS):
+                raise ValueError(f"a reply is {list(REPLY_KEYS)}; got {sorted(reply)}")
+            replies.append(reply)
+    return replies
