@@ -6,7 +6,8 @@ Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-
 Every fixture is built by code at test time, as in `generators.py`: no Docling JSON is
 committed, and Docling is never imported (K10.17). This module imports what
 `generators.py` imports, the standard library and `saqqara.model`, because the tender
-suite imports K0 and K0 builds every fixture (FREEZE_S2 §3, X15).
+suite imports K0 and K0 builds every fixture (FREEZE_S2 §3, X15). "Workspace run R<n>" cites
+a G2 measurement kept in the workspace (`base/WP_SCAN/G2_prep/`), not in the repository.
 
 `docling_doc` writes the document Docling 2.150.1 writes, schema `DoclingDocument`
 1.11.0 (docling-core 2.107.1), as `export_to_dict()` gives it: `exclude_none`, so a
@@ -661,7 +662,8 @@ def reading2_doc(source_sha256: str, pages: Sequence[Mapping[str, Any]],
 # ------------------------------------------------------------------ marks/1
 
 #: S3's default top-level fields of marks/1, copied byte for byte from S3's canonical example
-#: (`base/WP_SCAN/G2_prep/S3_marks_example/marks_example.json`, sha256 `285f54569cbfea0e`;
+#: (workspace evidence, not in the repository: `base/WP_SCAN/G2_prep/S3_marks_example/marks_example.json`,
+#: sha256 `285f54569cbfea0e`;
 #: `make_example.py` `50526ba7286eb853`, whose `OPTIONS` is the default object; INTERFACES
 #: §7.1 C8-C10). Provisional, as S3 marks it; replaced by S3's library defaults when they land.
 MARKS_DEFAULTS: dict[str, Any] = json.loads(r'''
@@ -1361,7 +1363,7 @@ def docling_text(target: Path) -> Path:
     """Text records (K10.10): `text` ≠ `orig`; a two-part item whose charspans tile `orig`;
     a two-part item whose charspans do not (`charspan-not-tiling`); non-ASCII; an empty `orig`;
     a two-part item whose spans leave out the one space that joins them, as Docling writes
-    them (bench R7), which tiles (GC29 (1)); a two-part item that tiles and whose `text` ≠
+    them (workspace run R7), which tiles (GC29 (1)); a two-part item that tiles and whose `text` ≠
     `orig`, so the item-level facts of a multi-part item are seen on each part (review N38)."""
     doc = docling_doc([A4, A4], texts=[
         {"label": "text", "orig": "Raw  text as read", "text": "Raw text as read"},
@@ -1447,7 +1449,7 @@ def docling_scores(target: Path) -> Path:
 def docling_figures(target: Path) -> Path:
     """Pictures (K10.20): a picture with an image record and a caption; a chart with a
     reference and a footnote; a text inside the picture. The caption is a child of its
-    picture, as Docling writes it (G2_prep R9: every listed caption is one; GC37 P6)."""
+    picture, as Docling writes it (workspace run R9: every listed caption is one; GC37 P6)."""
     doc = docling_doc([A4], texts=[
         {"label": "caption", "orig": "Figure 1 – Block diagram", "parent": ("pictures", 0),
          "bbox": (72.0, 480.0, 300.0, 465.0)},
