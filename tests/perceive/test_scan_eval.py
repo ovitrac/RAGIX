@@ -174,9 +174,9 @@ def test_report_md_is_rendered_from_report_json_and_the_gate_fails(scan_doc, tmp
     gate = tmp_path / "gate.json"
     gate.write_text(json.dumps({"schema": "scan-gate/1", "rules": [
         {"path": "metrics.cer.strata.strict.all.all.cer", "max": -1.0}]}), encoding="utf-8")
-    code, rep = _run(tmp_path, [gt], [_self_pred(gt)], "--gate", str(gate), "--metrics", "cer,id,table")
+    code, rep = _run(tmp_path, [gt], [_self_pred(gt)], "--gate", str(gate), "--metrics", "cer,id,marks")
     assert code == 1 and rep["gate"]["failed"]
-    assert rep["metrics_not_run"] == ["table"]
+    assert rep["metrics_not_run"] == ["marks"]
     md = (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
     assert md == E.render_md(rep) and md.startswith("# SYNTHETIC")
 
@@ -297,3 +297,175 @@ def test_adapt_refuses_an_artefact_whose_bytes_do_not_match(scan_doc, tmp_path):
     sidecar = next(folder.glob("*.reading2.json"))
     sidecar.write_bytes(sidecar.read_bytes() + b" ")
     assert E.main(["adapt", "--from", "tesseract-tsv", "--inputs", str(folder), "--out", str(tmp_path / "p")]) == 2
+
+
+# ------------------------------------------------ GC38: items that may be blocks
+
+
+def _box(x0, y0, x1, y1):
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+
+
+def _line(lid, text, y):
+    return {"id": lid, "text": text, "angle_deg": 0.0, "polygon_scan_pt": _box(50, y, 300, y + 10)}
+
+
+def _item(text, box):
+    return {"text": text, "polygon_scan_pt": _box(*box)}
+
+
+LINES3 = [_line("p1-l1", "infor-", 100), _line("p1-l2", "mation is kept", 112), _line("p1-l3", "Ref JOH-8469", 124)]
+
+
+def test_gc38_equals_5_2_when_every_item_is_a_line(scan_doc):
+    """GC38 (2): with one item per line (texts damaged), a block adapter's counts are §5.2's."""
+    page = next(p for p in scan_doc("S11", "clean", 20).gt["pages"] if len(p["lines"]) > 10)
+    items = [{"text": ln["text"][::-1] if i % 3 else ln["text"], "polygon_scan_pt": ln["polygon_scan_pt"]}
+             for i, ln in enumerate(page["lines"])]
+    hyp, _ = E.hypotheses(items, page["lines"])
+    for mode in ("strict", "relaxed"):
+        counts = E.item_cer_counts(items, page["lines"], mode, E.CER_RULE)[0]
+        assert counts == {ln["id"]: E.cer_counts(hyp, [ln], mode) for ln in page["lines"]}
+
+
+def test_gc38_junction_accounting_is_exact():
+    """Σ line edits + junction edits = d(item, joined reference), a de-hyphenation included."""
+    item = _item("information is kcpt Ref J0H-8469", (48, 98, 302, 136))
+    out, stats = E.item_cer([item], LINES3)
+    counts, hyps = out["strict"]
+    joined = " ".join(E.norm_strict(ln["text"]) for ln in LINES3)
+    assert stats["blocks"] == 1 and stats["junction_edits"] >= 1
+    assert sum(e for e, _ in counts.values()) + stats["junction_edits"] == E.levenshtein(E.norm_strict(item["text"]), joined)
+    assert E.token_find("J0H-8469", hyps["p1-l3"]) >= 0  # the slice of a block line is its host for EM
+
+
+def test_gc38_overlap_and_fallback():
+    block = _item("infor- mation is kept", (48, 98, 302, 124))  # holds l1 and l2
+    word = _item("mation", (60, 112, 100, 122))  # lands on l2, which the block owns
+    tall = _item("Ref JOH-8469", (48, 123, 302, 160))  # holds l3's centre; its own centre on no line
+    out, stats = E.item_cer([block, word, tall], LINES3)
+    assert stats["overlap"] == 1 and stats["fallback"] == 1 and stats["blocks"] == 2
+    assert out["strict"][0]["p1-l3"] == (0, len("Ref JOH-8469"))
+    _, plain = E.item_cer([block, word, tall], LINES3, "hybrid")
+    assert plain["fallback"] == 0 and plain["spurious_items"] == 2  # the tall item and the overlap
+
+
+def test_gc38_is_free_of_the_items_order():
+    """P-S4.12 under GC38: two blocks tied exactly on area and size, and any permutation."""
+    a = _item("infor- mation", (48, 98, 302, 124))
+    b = _item("inform ation", (48, 98, 302, 124))
+    c = _item("Ref", (50, 124, 80, 134))
+    d = _item("JOH-8469", (90, 124, 160, 134))
+    ref = E.item_cer([a, b, c, d], LINES3)
+    for perm in ([d, c, b, a], [b, a, d, c], [c, a, d, b]):
+        assert E.item_cer(perm, LINES3) == ref
+
+
+def test_a_word_adapter_never_makes_a_block():
+    """GC38 (7): items of a word adapter are §5.2 words, whatever their boxes."""
+    huge = _item("everything", (0, 0, 600, 800))
+    items = [huge, _item("Ref", (50, 124, 80, 134)), _item("JOH-8469", (90, 124, 160, 134))]
+    _, stats = E.item_cer(items, LINES3, E.ADAPTER_RULE["tesseract-tsv"])
+    assert stats["blocks"] == 0 and stats["fallback"] == 0
+    hyp, _ = E.hypotheses(items, LINES3)
+    counts = E.item_cer_counts(items, LINES3, "strict", E.ADAPTER_RULE["tesseract-tsv"])[0]
+    assert counts == {ln["id"]: E.cer_counts(hyp, [ln]) for ln in LINES3}
+
+
+# ------------------------------------------------------------- §5.4 tables
+
+
+def _grid(rows, cols, *, shift=0, span=None):
+    cells = [{"row": r + shift, "col": c, "rowspan": 1, "colspan": 1, "text": f"r{r}c{c}"}
+             for r in range(rows) for c in range(cols) if not (span and (r, c) in span[1])]
+    if span:
+        cells.append({"row": span[0][0] + shift, "col": span[0][1], "rowspan": span[0][2], "colspan": span[0][3],
+                      "text": "span"})
+    return cells
+
+
+def test_table_cells_known_answers():
+    merged = ((0, 0, 1, 2), {(0, 0), (0, 1)})
+    gt = {"bbox_scan_pt": [0, 0, 100, 50], "cells": _grid(3, 3, span=merged)}
+    titled = {"bbox": [0, 0, 100, 55], "cells": _grid(3, 3, shift=1, span=merged)
+              + [{"row": 0, "col": 0, "rowspan": 1, "colspan": 3, "text": "Title"}]}
+    assert E.table_cell_counts(gt, titled) == (8, 8, 1)  # a title row is forgiven by the offset
+    counts = E.table_page_counts([gt], [titled])
+    block = E.table_block(counts)
+    assert block["struct"]["recall"]["value"] == 1.0 and block["struct"]["precision"] == E.rate(8, 9)
+    assert block["span"]["precision"] == E.rate(1, 2) and block["span"]["f1"] == 0.666667  # the title row claims a span
+    assert E.table_page_counts([gt], [{"bbox": [200, 200, 300, 250], "cells": titled["cells"]}])[:3] == [0, 0, 0]
+
+
+# ------------------------------------------------- adapt --from docling-json
+
+
+def _docling_folder(root: Path, gt: dict, *, size_delta: float = 0.0) -> Path:
+    import hashlib
+
+    cell_lines = {lid for p in gt["pages"] for t in p["tables"] for c in t["cells"] for lid in c["line_ids"]}
+    pages, d = [], {"pages": {}, "texts": [], "tables": []}
+    for p in gt["pages"]:
+        n, (w, h) = p["file_page"], p["frame_check"]["size_expected_pt"]
+        d["pages"][str(n)] = {"size": {"width": w + size_delta, "height": h}, "page_no": n}
+        pix = hashlib.sha256(f"{gt['document']['doc_id']}/{n}".encode()).hexdigest()
+        pages.append({"page": n, "width_pt": w, "height_pt": h, "rotation_applied": p["frame_check"]["rotation_expected"],
+                      "rasters": [{"role": "display-rgb", "mode": "RGB", "width_px": 2481, "height_px": 3508,
+                                   "raster_dpi": 300, "pixel_sha256": pix}]})
+        for ln in p["lines"]:
+            if ln["id"] in cell_lines:
+                continue
+            x0, y0, x1, y1 = E._bbox(ln["polygon_scan_pt"])
+            d["texts"].append({"text": ln["text"], "label": "text", "prov": [
+                {"page_no": n, "bbox": {"l": x0, "t": h - y0, "r": x1, "b": h - y1, "coord_origin": "BOTTOMLEFT"}}]})
+        for t in p["tables"]:
+            x0, y0, x1, y1 = t["bbox_scan_pt"]
+            d["tables"].append({"prov": [{"page_no": n, "bbox": {"l": x0, "t": h - y0, "r": x1, "b": h - y1,
+                                                                 "coord_origin": "BOTTOMLEFT"}}],
+                                "data": {"table_cells": [
+                                    {"bbox": dict(zip("ltrb", c["bbox_scan_pt"]), coord_origin="TOPLEFT"),
+                                     "row_span": c["rowspan"], "col_span": c["colspan"], "text": c["text"],
+                                     "start_row_offset_idx": c["row"], "start_col_offset_idx": c["col"]}
+                                    for c in t["cells"]]}})
+    folder = root / "perception"
+    (folder / "manifests").mkdir(parents=True)
+    raw = json.dumps(d).encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    (folder / f"{sha}.json").write_bytes(raw)
+    src = gt["source"]["pdf_sha256"]
+    manifest = {"schema": "perception-manifest/1", "status": "ok", "source": {"sha256": src},
+                "engine": {"name": "docling", "version": "2.150.1"}, "models": [], "ocr": {}, "options_sha256": "0" * 64,
+                "artefacts": [{"role": "docling", "status": "written", "sha256": sha, "bytes": len(raw)}],
+                "pages": pages}
+    (folder / "manifests" / f"{src}.{'0' * 64}.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return folder
+
+
+def _adapt_docling_and_score(tmp_path, gt, **kw):
+    folder = _docling_folder(tmp_path, gt, **kw)
+    assert E.main(["adapt", "--from", "docling-json", "--inputs", str(folder), "--out", str(tmp_path / "pred")]) == 0
+    _write(tmp_path / "gt", f"{gt['document']['doc_id']}.gt.json", gt)
+    code = E.main(["score", "--gt", str(tmp_path / "gt"), "--pred", str(tmp_path / "pred"), "--report",
+                   str(tmp_path / "rep"), "--metrics", "cer,id,table"])
+    return code, json.loads((tmp_path / "rep" / "report.json").read_text(encoding="utf-8"))
+
+
+def test_docling_adapter_round_trip(scan_doc, tmp_path):
+    """§5.1: BOTTOMLEFT flipped in y with the displayed height, TOPLEFT cells passed through:
+    a Docling reading equal to the truth scores CER 0 and table F1 1.0, under the block rule."""
+    _needs_raster()
+    gt = scan_doc("S05", "clean", 5).gt
+    code, rep = _adapt_docling_and_score(tmp_path, gt)
+    assert code == 0 and rep["metrics_withheld"] == {}
+    assert rep["metrics"]["cer"]["rule"] == {"docling-json": E.CER_RULE}
+    assert rep["metrics"]["cer"]["strata"]["strict"]["all"]["all"]["cer"] == 0.0
+    tab = rep["metrics"]["table"]["all"]
+    assert tab["tables"]["matched"] == tab["tables"]["truth"] > 0 and tab["struct_text"]["f1"] == 1.0
+    assert "not recorded" in rep["rasters"]["docling-json"]
+
+
+def test_docling_adapter_refuses_a_frame(scan_doc, tmp_path):
+    _needs_raster()
+    gt = scan_doc("S01", "clean", 2).gt
+    code, rep = _adapt_docling_and_score(tmp_path, gt, size_delta=0.5)
+    assert code == 0 and rep["refusals"] == {"perception-frame-mismatch": len(gt["pages"])}
