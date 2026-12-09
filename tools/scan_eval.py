@@ -758,6 +758,34 @@ def _box_polygon(b: list[float]) -> list[list[float]]:
     return [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
 
 
+def _charspans_tile(spans: list, orig: str) -> bool:
+    """K10.10 as amended by GC29 (1), the rule S2's reader applies: in prov order the charspans
+    start at 0, end at len(orig), never overlap or go back, and only whitespace lies between two
+    consecutive spans (Docling leaves the joining space out of both). A malformed span does not tile."""
+    position = 0
+    for index, span in enumerate(spans):
+        if not (isinstance(span, list) and len(span) == 2 and all(type(v) is int for v in span)):
+            return False
+        start, end = span
+        gap = orig[position:start]
+        if (index == 0 and start != 0) or start < position or end < start or (gap and not gap.isspace()):
+            return False
+        position = end
+    return position == len(orig)
+
+
+def _docling_parts(item: dict) -> list[str]:
+    """The text of each of an item's boxes, in prov order: ``orig[charspan]`` when the charspans
+    tile ``orig``, else the whole ``orig`` on the first box and nothing on the others, as S2's
+    reader does (K10.10, GC29 (1)). A text Docling splits over two boxes is never copied whole
+    onto both."""
+    orig = item.get("orig", item["text"])
+    spans = [p.get("charspan") for p in item["prov"]]
+    if _charspans_tile(spans, orig):
+        return [orig[s:e] for s, e in spans]
+    return [orig] + [""] * (len(spans) - 1)
+
+
 #: The raster a docling-json page names (§5.1). Docling renders its own pages and reads neither of
 #: S1's rasters; display-rgb is this version's reading, put to Coord on 2026-12-08.
 DOCLING_RASTER_ROLE = "display-rgb"
@@ -785,10 +813,10 @@ def adapt_docling_json(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
     tables: dict[int, list[dict]] = {}
     sizes = {int(k): (v["size"]["width"], v["size"]["height"]) for k, v in d["pages"].items()}
     for item in d["texts"]:
-        for prov in item["prov"]:
+        for prov, text in zip(item["prov"], _docling_parts(item)):
             n = prov["page_no"]
-            if item["text"].strip() and n in sizes:
-                words.setdefault(n, []).append({"text": item["text"], "confidence": None,
+            if text.strip() and n in sizes:
+                words.setdefault(n, []).append({"text": text, "confidence": None,
                                                 "polygon_scan_pt": _box_polygon(_docling_box(prov["bbox"], sizes[n][1]))})
     for table in d["tables"]:
         for prov in table["prov"][:1]:

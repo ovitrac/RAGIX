@@ -400,7 +400,7 @@ def test_table_cells_known_answers():
 # ------------------------------------------------- adapt --from docling-json
 
 
-def _docling_folder(root: Path, gt: dict, *, size_delta: float = 0.0) -> Path:
+def _docling_folder(root: Path, gt: dict, *, size_delta: float = 0.0, split_items: bool = False) -> Path:
     import hashlib
 
     cell_lines = {lid for p in gt["pages"] for t in p["tables"] for c in t["cells"] for lid in c["line_ids"]}
@@ -412,12 +412,20 @@ def _docling_folder(root: Path, gt: dict, *, size_delta: float = 0.0) -> Path:
         pages.append({"page": n, "width_pt": w, "height_pt": h, "rotation_applied": p["frame_check"]["rotation_expected"],
                       "rasters": [{"role": "display-rgb", "mode": "RGB", "width_px": 2481, "height_px": 3508,
                                    "raster_dpi": 300, "pixel_sha256": pix}]})
-        for ln in p["lines"]:
-            if ln["id"] in cell_lines:
-                continue
-            x0, y0, x1, y1 = E._bbox(ln["polygon_scan_pt"])
-            d["texts"].append({"text": ln["text"], "label": "text", "prov": [
-                {"page_no": n, "bbox": {"l": x0, "t": h - y0, "r": x1, "b": h - y1, "coord_origin": "BOTTOMLEFT"}}]})
+        free = [ln for ln in p["lines"] if ln["id"] not in cell_lines]
+        # split_items: two consecutive lines as one Docling text with two boxes and their charspans
+        groups = [free[k:k + 2] for k in range(0, len(free), 2)] if split_items else [[ln] for ln in free]
+        for group in groups:
+            orig, prov = "", []
+            for ln in group:
+                start = len(orig) + (1 if orig else 0)
+                orig = f"{orig} {ln['text']}" if orig else ln["text"]
+                x0, y0, x1, y1 = E._bbox(ln["polygon_scan_pt"])
+                box = {"page_no": n, "bbox": {"l": x0, "t": h - y0, "r": x1, "b": h - y1, "coord_origin": "BOTTOMLEFT"}}
+                if split_items:
+                    box["charspan"] = [start, len(orig)]
+                prov.append(box)
+            d["texts"].append({"text": orig, "orig": orig, "label": "text", "prov": prov})
         for t in p["tables"]:
             x0, y0, x1, y1 = t["bbox_scan_pt"]
             d["tables"].append({"prov": [{"page_no": n, "bbox": {"l": x0, "t": h - y0, "r": x1, "b": h - y1,
@@ -462,6 +470,33 @@ def test_docling_adapter_round_trip(scan_doc, tmp_path):
     tab = rep["metrics"]["table"]["all"]
     assert tab["tables"]["matched"] == tab["tables"]["truth"] > 0 and tab["struct_text"]["f1"] == 1.0
     assert "not recorded" in rep["rasters"]["docling-json"]
+
+
+def test_docling_adapter_splits_a_text_by_its_charspans(scan_doc, tmp_path):
+    """A text Docling splits over two boxes gives each box its own part (K10.10, GC29 (1)):
+    line pairs merged into two-box items still score CER 0. A whole-text copy on each box
+    would not."""
+    _needs_raster()
+    gt = scan_doc("S05", "clean", 5).gt
+    code, rep = _adapt_docling_and_score(tmp_path, gt, split_items=True)
+    assert code == 0
+    assert rep["metrics"]["cer"]["strata"]["strict"]["all"]["all"]["cer"] == 0.0
+
+
+def test_docling_parts_follow_the_charspans():
+    """K10.10 as amended by GC29 (1), as S2's reader applies it: orig[charspan] per box when the
+    spans tile orig; otherwise the whole orig on the first box and nothing on the others."""
+    orig = "Nominal value: 104.9 Nm Personal protective equipment is worn."
+    item = lambda spans: {"text": orig, "orig": orig, "prov": [{"charspan": s} for s in spans]}  # noqa: E731
+    assert E._docling_parts(item([[0, 23], [24, len(orig)]])) == ["Nominal value: 104.9 Nm",
+                                                                 "Personal protective equipment is worn."]
+    assert E._docling_parts(item([[0, len(orig)]])) == [orig]
+    for bad in ([[0, 23], [20, len(orig)]],  # overlap
+                [[1, 23], [24, len(orig)]],  # does not start at 0
+                [[0, 23], [24, 30]],  # does not end at len(orig)
+                [[0, 22], [24, len(orig)]],  # a non-space character between the spans
+                [None, [24, len(orig)]]):  # malformed
+        assert E._docling_parts(item(bad)) == [orig, ""]
 
 
 def test_docling_adapter_refuses_a_frame(scan_doc, tmp_path):

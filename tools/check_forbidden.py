@@ -388,6 +388,20 @@ def selftest() -> int:
             planted.write_bytes(b"%PDF-1.4\n\x00 binary payload\n")
             check(f"binary[{short}]", scan([rel], root), True)
 
+            # Two known false positives, recorded as expected positives (WP-SCAN
+            # GC36 (2)). Both are plain code that a tier-2 rule matches: a
+            # thread-local object reads as a host name, and a four-part version pin
+            # reads as an address. The ruling changed the content, not the guard,
+            # and no waiver exists. Each check names the rule it expects, so a later
+            # change of rule or scope that silences these texts, or makes them fire
+            # for another reason, fails here instead of passing unnoticed.
+            for text, rule in (("_tls = threading.local()\n", "host-or-machine-name"),
+                               ('PIN = "4.14.0.94"\n', "routable-address")):
+                planted.write_text(text, encoding="utf-8")
+                found = scan([rel], root)
+                check(f"known-false-positive:{rule}[{short}]",
+                      found if found == [f"{rel}:1: rule {rule}"] else [], True)
+
         # ---- a prefix that names a file is proved on that exact path too: the
         # loop above plants `<prefix>planted.py`, which shares the prefix but is
         # not the file the scope was declared for.
