@@ -39,7 +39,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 PROTOCOL = "perceive-runner/1"  # = manifest.RUNNER_PROTOCOL (pinned equal by a test)
 REPLY_PREFIX = "PERCEIVE-REPLY "  # = manifest.REPLY_PREFIX
@@ -114,6 +114,38 @@ def displayed(box: tuple[float, float, float, float], rotate: int) -> tuple[floa
     left, bottom, right, top = box
     width, height = abs(right - left), abs(top - bottom)
     return (height, width) if rotate in (90, 270) else (width, height)
+
+
+def page_ordered(confidence: Any) -> Any:
+    """Docling's confidence report, its pages in page order and its document scores recomputed.
+
+    Docling inserts a page's scores when the page completes (the threaded pipeline), then averages
+    the pages in that order (pinned docling ``pipeline/standard_pdf_pipeline.py:1252-1280``), and the
+    report's ``mean_score`` and ``low_score`` average ``pages.values()`` when dumped
+    (``datamodel/base_models.py:836-860``). A float sum depends on its order: two runs of one document
+    differed by one ulp (P-S1.9, G2: 6 of 32 documents). The pages are re-inserted by number and the
+    four scores the pipeline sets are recomputed with its own formulas, in that order; pages already
+    in order give Docling's values. Changed in place, and returned.
+    """
+    pages = getattr(confidence, "pages", None)
+    if not pages:
+        return confidence
+    import warnings
+
+    import numpy as np
+
+    ordered = sorted(pages.items())
+    pages.clear()
+    pages.update(ordered)
+    values = list(pages.values())
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=RuntimeWarning,
+                                message="Mean of empty slice|All-NaN slice encountered")
+        confidence.layout_score = float(np.nanmean([c.layout_score for c in values]))
+        confidence.parse_score = float(np.nanquantile([c.parse_score for c in values], q=0.1))
+        confidence.table_score = float(np.nanmean([c.table_score for c in values]))
+        confidence.ocr_score = float(np.nanmean([c.ocr_score for c in values]))
+    return confidence
 
 
 def _load_siblings() -> None:
@@ -328,7 +360,7 @@ class Session:
             pages=list(pages), reading2_pages=reading2_pages)
 
     def _reply(self, document: Mapping[str, Any], core: Mapping[str, Any], files: list,
-               timings: Mapping[str, Any], load: float | None) -> dict[str, Any]:
+               timings: Mapping[str, Any], load: float | None, raw: Sequence[str] = ()) -> dict[str, Any]:
         import resource
 
         if self.first_reply:
@@ -338,11 +370,13 @@ class Session:
                 "run": {"timings_s": self.M.strict(dict(timings)),
                         "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                         "loadavg_1min_at_start": load,
-                        "private_dirs_after": private_dirs_after(self.private_root)}}
+                        "private_dirs_after": private_dirs_after(self.private_root),
+                        "errors_raw": [str(line) for line in raw]}}
 
     def refused(self, document: Mapping[str, Any], refusal: Mapping[str, Any],
                 source: Mapping[str, Any] | None = None, out_dir: Path | None = None,
-                timings: Mapping[str, Any] | None = None, load: float | None = None) -> dict[str, Any]:
+                timings: Mapping[str, Any] | None = None, load: float | None = None,
+                raw: Sequence[str] = ()) -> dict[str, Any]:
         if out_dir is not None and out_dir.is_dir():
             for path in sorted(out_dir.rglob("*"), reverse=True):
                 path.unlink() if path.is_file() else path.rmdir()
@@ -351,7 +385,7 @@ class Session:
             source = {"sha256": document["source_sha256"],
                       "bytes": path.stat().st_size if path.is_file() else None,
                       "input_format": "pdf", "pages_in_file": None}
-        return self._reply(document, self._core(source, "refused", refusal), [], timings or {}, load)
+        return self._reply(document, self._core(source, "refused", refusal), [], timings or {}, load, raw)
 
     def perceive(self, document: Mapping[str, Any]) -> dict[str, Any]:
         M, R = self.M, self.R
@@ -426,9 +460,8 @@ class Session:
             result = self.converter.convert(Path(document["path"]), raises_on_error=False,
                                             page_range=(first, self.options["pages"]["last"] or sys.maxsize))
         except Exception as error:  # noqa: BLE001  (any crash of the library refuses the document)
-            return self.refused(document, M.refusal("perception-failed", status="exception",
-                                                    errors=[f"{type(error).__name__}: {error}"]),
-                                source, out_dir, timings, load)
+            refusal, raw = M.failed_exception(error)
+            return self.refused(document, refusal, source, out_dir, timings, load, raw=raw)
         timings["convert"] = time.perf_counter() - begin
         attempts = self.guard.take()
         if attempts:
@@ -436,9 +469,8 @@ class Session:
                                                     count=len(attempts)), source, out_dir, timings, load)
         status = str(getattr(result.status, "value", result.status)).lower()
         if status not in ("success", "partial_success"):
-            errors = [str(getattr(e, "error_message", e)) for e in (result.errors or [])]
-            return self.refused(document, M.refusal("perception-failed", status=status, errors=errors),
-                                source, out_dir, timings, load)
+            refusal, raw = M.failed_docling(status, [getattr(e, "error_message", e) for e in (result.errors or [])])
+            return self.refused(document, refusal, source, out_dir, timings, load, raw=raw)
         try:
             self.trace.check()
         except self.T.TraceUnavailable as error:
@@ -454,7 +486,8 @@ class Session:
         raw = scratch.read_bytes()
         scratch.unlink()
         docling_entry = self._write(out_dir, raw, ".json", files, role="docling")
-        report = result.confidence.model_dump(mode="json") if getattr(result, "confidence", None) else {}
+        confidence = getattr(result, "confidence", None)
+        report = page_ordered(confidence).model_dump(mode="json") if confidence else {}
         confidence_entry = self._write(out_dir, M.canonical_json(M.strict(report)).encode("utf-8"),
                                        ".confidence.json", files, role="confidence")
         scores = getattr(getattr(result, "confidence", None), "pages", None) or {}

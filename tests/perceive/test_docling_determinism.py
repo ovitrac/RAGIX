@@ -207,3 +207,49 @@ def test_p_s1_7_p_s1_17_the_workspace_keeps_only_named_files(kernel_runs):
                 assert user not in M.core_bytes(manifest).decode("utf-8")
             else:
                 assert hashlib.sha256(data).hexdigest() == Path(name).name.split(".")[0], name
+
+
+CONFIDENCE_PROBE = r'''
+import importlib.util, json, sys
+import numpy as np
+from docling.datamodel.base_models import ConfidenceReport, PageConfidenceScores
+
+spec = importlib.util.spec_from_file_location("perceive_runner", sys.argv[1])
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+
+def report(order):
+    r = ConfidenceReport()
+    for n in order:
+        r.pages[n] = PageConfidenceScores(layout_score=n / 10, ocr_score=n / 10, table_score=n / 10,
+                                          parse_score=n / 10)
+    values = list(r.pages.values())  # the pipeline's aggregation, in insertion order
+    r.layout_score = float(np.nanmean([c.layout_score for c in values]))
+    r.parse_score = float(np.nanquantile([c.parse_score for c in values], q=0.1))
+    r.table_score = float(np.nanmean([c.table_score for c in values]))
+    r.ocr_score = float(np.nanmean([c.ocr_score for c in values]))
+    return r
+
+
+def dump(r):
+    return json.dumps(r.model_dump(mode="json"), sort_keys=True)
+
+
+a, b = report([1, 2, 3]), report([3, 2, 1])
+before = [dump(a), dump(b)]
+runner.page_ordered(a)
+runner.page_ordered(b)
+print(json.dumps({"differ_before": before[0] != before[1], "in_order_kept": dump(a) == before[0],
+                  "equal_after": dump(a) == dump(b)}))
+'''
+
+
+@requires_scan_env
+def test_p_s1_9_the_confidence_file_does_not_depend_on_completion_order():
+    """Docling's own report: pages completed 3, 2, 1 dump as pages in order do (runner ``page_ordered``)."""
+    done = subprocess.run([SCAN_PYTHON, "-I", "-c", CONFIDENCE_PROBE, str(RUNNER)], capture_output=True,
+                          text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {
+        "differ_before": True, "in_order_kept": True, "equal_after": True}

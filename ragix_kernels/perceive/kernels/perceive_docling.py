@@ -154,7 +154,7 @@ class PerceiveDoclingKernel(Kernel):
         unread = len(data.get("unread", []))
         return (f"perceive_docling: {len(data.get('documents', []))} document(s), "
                 f"{counts.get('perceived', 0)} perceived, {counts.get('partial', 0)} partial, "
-                f"{counts.get('refused', 0)} refused" + (f", {unread} unreadable" if unread else "")
+                f"{counts.get('refused', 0)} refused" + (f", {unread} unread" if unread else "")
                 + f"; options {data.get('options_sha256', '')[:12]}")
 
     # ---------------------------------------------------------------- sources
@@ -277,19 +277,19 @@ class PerceiveDoclingKernel(Kernel):
                                                   peak_rss_kib=run.get("peak_rss_kib"),
                                                   loadavg_1min_at_start=run.get("loadavg_1min_at_start"),
                                                   runner_exit=exit_,
-                                                  private_dirs_after=run.get("private_dirs_after") or [])})
+                                                  private_dirs_after=run.get("private_dirs_after") or [],
+                                                  errors_raw=run.get("errors_raw") or [])})
         settled = len(replies)
         if settled < len(documents):
             # The document in flight: timed out, or the runner ended without its reply.
             document = documents[settled]
             begun = replies[-1][1] if replies else started
             if timed_out:
-                refusal = M.refusal("perception-timeout", timeout_s=timeout_s)
+                refusal, raw = M.refusal("perception-timeout", timeout_s=timeout_s), []
             else:
-                errors = [f"exit {exit_}"] + self._last_line(stderr_file)
-                refusal = M.refusal("perception-failed", status="runner-exit", errors=errors)
+                refusal, raw = M.failed_runner_exit(exit_, self._last_line(stderr_file))
             outcomes.append(self._refused(document, options, refusal, started=begun, finished=ended,
-                                          exit_=exit_, left=left))
+                                          exit_=exit_, left=left, raw=raw))
             settled += 1
         return outcomes, list(documents[settled:])
 
@@ -382,7 +382,8 @@ class PerceiveDoclingKernel(Kernel):
 
     @staticmethod
     def _refused(document: Mapping[str, str], options: Mapping[str, Any], refusal: Mapping[str, Any], *,
-                 started: str, finished: str, exit_: int | None, left: Sequence[str]) -> Dict[str, Any]:
+                 started: str, finished: str, exit_: int | None, left: Sequence[str],
+                 raw: Sequence[str] = ()) -> Dict[str, Any]:
         """A refusal decided by the kernel, with no reply to take facts from (GC6).
 
         What only the runner reads (versions, model files, Tesseract) is null or empty; the lock's
@@ -396,7 +397,8 @@ class PerceiveDoclingKernel(Kernel):
                                ocr=M.ocr_block(None, options["ocr"]["langs"], {}), options=options,
                                status="refused", refusal_=refusal, artefacts=[], pages=[])
         run = M.run_section(started_utc=started, finished_utc=finished, timings_s={}, peak_rss_kib=None,
-                            loadavg_1min_at_start=None, runner_exit=exit_, private_dirs_after=left)
+                            loadavg_1min_at_start=None, runner_exit=exit_, private_dirs_after=left,
+                            errors_raw=raw)
         return {"document": document, "core": core, "files": [], "run": run}
 
     # ---------------------------------------------------------------- keeping

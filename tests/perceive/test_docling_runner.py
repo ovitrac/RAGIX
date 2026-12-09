@@ -16,13 +16,16 @@ from __future__ import annotations
 import getpass
 import hashlib
 import json
+import math
 import os
 import socket
 import subprocess
 import sys
 import time
+import warnings
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -269,7 +272,8 @@ def test_p_s1_7_the_private_homes_stay_empty_and_no_name_is_the_users(mixed):
 def test_gc4_the_run_section(mixed):
     _, docs = mixed
     run = docs["good"][1]["run"]
-    assert set(run) == {"timings_s", "peak_rss_kib", "loadavg_1min_at_start", "private_dirs_after"}
+    assert set(run) == {"timings_s", "peak_rss_kib", "loadavg_1min_at_start", "private_dirs_after", "errors_raw"}
+    assert run["errors_raw"] == []
     assert {"import", "init", "render", "orientation", "reading2", "convert", "marks", "pipeline"} <= set(run["timings_s"])
     assert "import" not in docs["broken"][1]["run"]["timings_s"], "process timings go with the first reply"
 
@@ -346,8 +350,11 @@ for document in request["documents"]:
         child = subprocess.Popen(["sleep", "120"])
         open(step["hang"], "w").write(str(child.pid))
         time.sleep(120)
+    if "raw" in step:
+        print(step["raw"], flush=True)
+        continue
     if "exit" in step:
-        sys.stderr.write("stub: ended on purpose\n")
+        sys.stderr.write("RuntimeError: stub ended at 0x7f00deadbeef\n")
         sys.exit(step["exit"])
     for name, text in step.get("write", {}).items():
         path = os.path.join(document["out_dir"], name)
@@ -485,7 +492,8 @@ def test_relative_paths_reach_the_runner_absolute(stub, monkeypatch):
     for document in request["documents"]:
         assert Path(document["path"]).is_absolute() and Path(document["out_dir"]).is_absolute()
     refused = _manifest(workspace, out.data["documents"][1])
-    assert refused["refusal"]["signals"]["errors"] == ["exit 3", "stub: ended on purpose"]
+    assert refused["refusal"]["signals"]["errors"] == ["exit 3", "RuntimeError"]
+    assert refused["run"]["errors_raw"] == ["RuntimeError: stub ended at 0x7f00deadbeef"]
     core = json.dumps(M.core_of(refused))
     assert "perceive_docling.work" not in core and str(tmp_path) not in core
     assert not (tmp_path / "ws" / K.WORK).exists()
@@ -526,30 +534,57 @@ def test_a_runner_that_ends_without_a_reply_refuses_that_document_only(stub):
     assert statuses == ["perceived", "refused", "perceived"]
     ended = _manifest(workspace, out.data["documents"][1])
     assert ended["refusal"] == {"reason": "perception-failed",
-                                "signals": {"errors": ["exit 3", "stub: ended on purpose"], "status": "runner-exit"}}
+                                "signals": {"errors": ["exit 3", "RuntimeError"], "status": "runner-exit"}}
+    assert ended["run"]["errors_raw"] == ["RuntimeError: stub ended at 0x7f00deadbeef"], \
+        "the free text is in run, outside every hash (N44 a)"
+    assert _manifest(workspace, out.data["documents"][0])["run"]["errors_raw"] == []
     assert ended["run"]["runner_exit"] == 3
     assert ended["engine"]["version"] is None and ended["components"] == [] and ended["model_files"] == []
 
 
-@pytest.mark.parametrize("spoil", ["bytes", "name", "unlisted", "malformed"])
-def test_a_reply_that_does_not_match_its_files_is_refused(stub, spoil):
+@pytest.mark.parametrize("spoil,text", [
+    ("bytes", "a {role} file does not hash to its name"),
+    ("name", "a {role} file is not named by its sha256"),
+    ("unlisted", "the reply's files are not its written artefacts"),
+    ("malformed", "the reply's files are not its written artefacts"),
+    ("not-a-list", "the reply is malformed: TypeError"),
+    ("core", "the reply's core does not have the manifest's keys"),
+    ("source", "the reply names another source"),
+    ("options", "the reply's options are not the request's"),
+    ("unreadable", "unreadable reply: JSONDecodeError"),
+])
+def test_a_reply_that_does_not_match_its_files_is_refused(stub, spoil, text):
+    """GC33 (r); each invalid-output text is a literal of the core (GC33 (q), review N44 a)."""
     run, options, _ = stub
     a = b"%PDF-1.4 a\n"
     step = _stub_reply(a, options, {"docling": "{}", "confidence": "{}"})
     name = next(iter(step["write"]))
+    role = next(f["role"] for f in step["reply"]["files"] if f["name"] == name)
     if spoil == "bytes":
         step["write"][name] = '{"changed": true}'
     elif spoil == "name":
         step["reply"]["files"][0]["name"] = "../" + name
+        role = step["reply"]["files"][0]["role"]
     elif spoil == "unlisted":
         step["reply"]["files"].pop()
-    else:
+    elif spoil == "malformed":
         step["reply"]["files"][0]["sha256"] = None
+    elif spoil == "not-a-list":
+        step["reply"]["files"] = None
+    elif spoil == "core":
+        del step["reply"]["core"]["schema"]
+    elif spoil == "source":
+        step["reply"]["source_sha256"] = "f" * 64
+    elif spoil == "options":
+        step["reply"]["core"]["options_sha256"] = "0" * 64
+    else:
+        step = {"raw": M.REPLY_PREFIX + "{"}
     out, workspace = run({"a.pdf": (a, step)})
     (entry,) = out.data["documents"]
     manifest = _manifest(workspace, entry)
-    assert manifest["refusal"]["reason"] == "perception-failed"
-    assert manifest["refusal"]["signals"]["status"] == "invalid-output"
+    assert manifest["refusal"] == {"reason": "perception-failed",
+                                   "signals": {"errors": [text.format(role=role)], "status": "invalid-output"}}
+    assert manifest["run"]["errors_raw"] == []
     assert sorted(p.name for p in (workspace / K.ASSETS).iterdir()) == ["manifests"], "nothing unchecked is kept"
 
 
@@ -596,3 +631,46 @@ def test_an_unreadable_source_is_listed_not_perceived(stub):
     (unread,) = out.data["unread"]
     assert unread["name"] == "b.pdf" and "PermissionError" in unread["detail"]
     assert str(tmp_path) not in unread["detail"], "the detail is redacted of paths"
+    assert ", 1 unread;" in out.summary and "unreadable" not in out.summary, "GC33 (v), review N44 c"
+    assert out.data["counts"] == {"perceived": 1, "partial": 0, "refused": 0}, "unread is not counted"
+
+
+
+# ------------------------------------------------------------------ confidence in page order (P-S1.9)
+
+def _confidence(order: list) -> SimpleNamespace:
+    """A report whose pages were inserted in `order`, with the pipeline's scores in that order."""
+    import numpy as np
+
+    pages = {n: SimpleNamespace(layout_score=n / 10, ocr_score=n / 10, table_score=n / 10, parse_score=n / 10)
+             for n in order}
+    values = list(pages.values())
+    return SimpleNamespace(pages=pages, **{k: float(np.nanmean([getattr(c, k) for c in values]))
+                                           for k in ("layout_score", "ocr_score", "table_score")},
+                           parse_score=float(np.nanquantile([c.parse_score for c in values], q=0.1)))
+
+
+def test_confidence_pages_in_completion_order_give_the_page_order_scores():
+    in_order, completed = _confidence([1, 2, 3]), _confidence([3, 2, 1])
+    assert in_order.layout_score != completed.layout_score, "the defect: the mean depends on the order"
+    docling = {k: getattr(in_order, k) for k in ("layout_score", "ocr_score", "table_score", "parse_score")}
+    RUN.page_ordered(in_order), RUN.page_ordered(completed)
+    assert list(completed.pages) == [1, 2, 3]
+    for key, value in docling.items():
+        assert getattr(in_order, key) == value, "pages already in order keep Docling's values"
+        assert getattr(completed, key) == value
+
+
+def test_confidence_all_nan_stays_nan_without_a_warning():
+    report = _confidence([2, 1])
+    for page in report.pages.values():
+        page.table_score = math.nan
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        RUN.page_ordered(report)
+    assert math.isnan(report.table_score)
+
+
+def test_confidence_without_pages_is_left_alone():
+    report = SimpleNamespace(pages={}, layout_score=0.5)
+    assert RUN.page_ordered(report) is report and report.layout_score == 0.5
