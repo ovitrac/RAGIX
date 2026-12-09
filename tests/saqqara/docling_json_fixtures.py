@@ -96,7 +96,11 @@ def _check_keys(kind: str, index: int, spec: Mapping[str, Any], allowed: set[str
 
 
 def _grid(cells: list[dict[str, Any]], rows: int, cols: int) -> list[list[dict[str, Any]]]:
-    """Docling's `TableData.grid`: placeholders, then every cell over the positions it spans."""
+    """Docling's `TableData.grid`: placeholders, then every cell over the positions it spans.
+
+    The grid holds plain cells (`list[list[TableCell]]`, docling-core 2.107.1
+    `items/table/table_data.py:131`), so a rich cell enters it without its `ref`.
+    """
     grid = [[{"row_span": 1, "col_span": 1,
               "start_row_offset_idx": i, "end_row_offset_idx": i + 1,
               "start_col_offset_idx": j, "end_col_offset_idx": j + 1,
@@ -106,7 +110,7 @@ def _grid(cells: list[dict[str, Any]], rows: int, cols: int) -> list[list[dict[s
     for cell in cells:
         for i in range(min(cell["start_row_offset_idx"], rows), min(cell["end_row_offset_idx"], rows)):
             for j in range(min(cell["start_col_offset_idx"], cols), min(cell["end_col_offset_idx"], cols)):
-                grid[i][j] = cell
+                grid[i][j] = {k: v for k, v in cell.items() if k != "ref"}
     return grid
 
 
@@ -488,7 +492,10 @@ def source_pdf(pages: Sequence[Sequence[float]], rotations: Sequence[int] = ()) 
 
 _TESSERACT_VERSION = "5.3.4"
 _TESSDATA = {lang: _synthetic_sha(f"tessdata {lang}") for lang in ("eng", "fra", "osd")}
-_RENDERER = {"renderer": "pypdfium2", "renderer_version": "5.15.2", "pdfium": "159.0.8149.0"}
+#: The reference build's `raster.renderer_info()`, verbatim: `pdfium` is `str(PDFIUM_INFO)`,
+#: origin included (GC20; S1 probe record `probe_result_raster_modes_r10.json:186`).
+_RENDERER = {"renderer": "pypdfium2", "renderer_version": "5.15.2",
+             "pdfium": "159.0.8149.0@sourcebuild-toolchained"}
 _MODEL_LOCK = sorted(
     ({"repo_id": repo, "commit": _synthetic_sha(f"commit {repo}")[:40],
       "files": {"model.safetensors": _synthetic_sha(f"weights {repo}")}}
@@ -920,6 +927,59 @@ def stamp_mark(page: Mapping[str, Any], centre: Sequence[float], *, length: floa
     }
 
 
+#: marks/1 kind -> the detector that types it (S3's detector names, `MARKS_EXAMINING`).
+MARK_DETECTOR = {"stamp": "stamp", "checkbox": "checkbox", "strike_through": "line",
+                 "redaction_box": "redaction", "signature_zone": "signature", "page_counter": "counter"}
+_DARK_INK = {"mean_rgb": [24.0, 24.0, 26.0], "mean_lab": [8.71, 0.42, -1.29], "chroma": 1.36}
+
+
+def axis_mark(page: Mapping[str, Any], kind: str, box: Sequence[float], rule: str,
+              **fields: Any) -> dict[str, Any]:
+    """One axis-aligned mark of `kind` over `box` (l, t, r, b, top-left pt), typed by `rule`.
+
+    Every common field of marks/1 (FREEZE_S3 :15) is written; `fields` are the kind's own
+    (:16). Text is null: S3 reads text on stamps only, and never on redactions or signatures.
+    The confidence is the rule's declared value in S3's defaults.
+    """
+    frame = marks_frame(page)
+    left, top, right, bottom = (_q(v) for v in box)
+    polygon = [[left, top], [right, top], [right, bottom], [left, bottom]]   # clockwise from top-left
+    detector = MARK_DETECTOR[kind]
+    version = MARKS_DEFAULTS["detectors"][detector]
+    colour = fields.pop("colour", _DARK_INK)
+    return {
+        "mark_id": sha256_hex(canonical_json([frame["pixel_sha256"], page["page"], kind, polygon,
+                                              detector, version])),
+        "kind": kind, "bbox": [left, top, right, bottom], "polygon": polygon, "angle_deg": 0.0,
+        "layer": fields.pop("layer", "dark"), "colour": colour, "contrast_dL": 86.5,
+        "extent": round(math.hypot(right - left, bottom - top)
+                        / math.hypot(frame["width_pt"], frame["height_pt"]), 4),
+        "bordered": fields.pop("bordered", None), "text": None, "text_source": None,
+        "text_engine": None, "text_conf": None, "detector": detector, "detector_version": version,
+        "rule": rule, "confidence": MARKS_DEFAULTS["options"][detector]["confidence"][rule],
+        "signals": fields.pop("signals", {}), **fields,
+    }
+
+
+def every_kind_marks(page: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One mark of each marks/1 kind, right of x = 340 pt or in the foot band, so clear of
+    every item placed at `DEFAULT_BOX` (GC15 v1.0.6: page_mark's reverse direction, K10.7)."""
+    return [
+        stamp_mark(page, (460.0, 300.0)),
+        axis_mark(page, "checkbox", (350.0, 400.0, 362.0, 412.0), "C1-inner-fill", bordered=True,
+                  state="selected", fill_inner=0.62, fill_box=0.31),
+        axis_mark(page, "strike_through", (350.0, 450.0, 500.0, 454.0), "L2-ink-above-and-below",
+                  segment=[350.0, 452.0, 500.0, 452.0], ink_above=0.45, ink_below=0.41),
+        axis_mark(page, "redaction_box", (350.0, 500.0, 500.0, 520.0), "R3",
+                  solidity_oriented=0.99, knockout_holes=0),
+        axis_mark(page, "signature_zone", (350.0, 560.0, 520.0, 600.0), "SG1-colour-stroke",
+                  layer="colour", colour={"mean_rgb": [32.0, 48.0, 140.0],
+                                          "mean_lab": [24.1, 22.8, -52.3], "chroma": 57.05}),
+        axis_mark(page, "page_counter", (270.0, 800.0, 325.0, 812.0), "P1-labelled",
+                  n=1, N=1, pattern="Page {n}/{N}", band="foot", raw="Page 1/1"),
+    ]
+
+
 def marks_doc(source_sha256: str, pages: Sequence[Mapping[str, Any]],
               marks: Mapping[int, Sequence[Mapping[str, Any]]] | None = None) -> dict[str, Any]:
     """marks/1 over S1's manifest pages: S3's defaults, a frame per page, the given marks.
@@ -1162,6 +1222,48 @@ GROUP_LABELS = ("unspecified", "list", "ordered_list", "chapter", "section", "sh
                 "form_area", "key_value_area", "comment_section", "inline", "picture_area")
 
 
+#: A text's Docling `formatting`, every field written (FREEZE_S2 :27).
+FORMATTING = {"bold": True, "italic": False, "underline": False, "strikethrough": False,
+              "script": "baseline"}
+
+
+def _declared_keys_as_facts(doc: dict[str, Any]) -> None:
+    """GC21 (INTERFACES v1.0.8): every declared key that the reader keeps as a fact is written
+    at least once on every record kind that declares it, so K10.7 holds in both directions.
+
+    `meta` and `comments` on every item; `annotations` on a picture and a table; `captions`,
+    `references`, `footnotes` on a picture, a table, the code item, the key-value and the form item; a
+    rich cell (`ref`) in table 0, its item a child of the table; a graph cell's `item_ref`.
+    `formatting` and `hyperlink` (FREEZE_S2 :27) on the first `text` item, as the shared text
+    set declares them.
+    """
+    first = {}
+    for item in doc["texts"]:
+        first.setdefault(item["label"], item["self_ref"])
+    text = doc["texts"][int(first["text"].rsplit("/", 1)[1])]
+    text["formatting"] = dict(FORMATTING)
+    text["hyperlink"] = "annex-1"
+    links = {"captions": [_ref(first["caption"])], "references": [_ref(first["reference"])],
+             "footnotes": [_ref(first["footnote"])]}
+    for name in ("texts", "pictures", "tables", "key_value_items", "form_items", "field_regions",
+                 "field_items"):
+        for item in doc[name]:
+            item["meta"] = {"summary": {"text": f"summary of {item['self_ref']}"}}
+            item["comments"] = [{"$ref": first["text"], "range": [0, 1]}]
+    code = next(item for item in doc["texts"] if item["label"] == "code")
+    for item in (doc["pictures"][0], doc["tables"][0], code, doc["key_value_items"][0], doc["form_items"][0]):
+        item.update(json.loads(json.dumps(links)))
+    for item in (doc["pictures"][0], doc["tables"][0]):
+        item["annotations"] = [{"kind": "misc", "content": {"note": "a deprecated list, kept"}}]
+    rich = next(item for item in doc["texts"] if item["orig"] == "RICH")
+    data = doc["tables"][0]["data"]
+    data["table_cells"].append({**_table_cell({"row": 0, "col": 1, "text": "RICH",
+                                               "bbox": topleft(DEFAULT_BOX, A4[1])}),
+                                "ref": _ref(rich["self_ref"])})
+    data["grid"] = _grid(data["table_cells"], data["num_rows"], data["num_cols"])
+    doc["key_value_items"][0]["graph"]["cells"][1]["item_ref"] = _ref(first["field_value"])
+
+
 @_fixture(".json")
 def docling_every_label(target: Path) -> Path:
     """Every DocItemLabel and GroupLabel of DoclingDocument 1.11.0 (K10.7, .8, .12).
@@ -1170,25 +1272,50 @@ def docling_every_label(target: Path) -> Path:
     it; each group label gathers one more text. `ordered_list` is deprecated in docling-core
     2.107.1 (`labels.py:92`), which reads it back as `list` (`items/group.py:37`); it is written
     as given, since the reader still owes it an outcome. Pictures
-    `picture`, `chart`; tables `table`, `document_index`; one key-value and one form item;
-    `field_region` and `field_item` in their own lists; `grading_scale`, which no item
-    class of docling-core 2.107.1 carries, as a text (counted `unmapped-label`).
+    `picture`, `chart`; tables `table`, `document_index`; a key-value and a form item;
+    `field_region` and `field_item` in their own lists; every graph cell placed on page 1, one
+    with `text` ≠ `orig`, so a `graph_cell` record emits each of its facts (GC29 (2));
+    `grading_scale`, which no item
+    class of docling-core 2.107.1 carries, as the last text (counted `unmapped-label`).
+
+    K10.7 in both directions (GC29 R2, GC32, GC35, GC37): one more item of every text label, of
+    each of the four other item kinds, a one-cell table and a picture sit in a `form_area` group
+    of the form item, so their records emit `parent`, `group` and `groups`; the list item sits in its own
+    `list` group there, since docling-core wraps a list item outside a list group in a new one
+    (2.107.1, `document.py:5953`); each such text has `text` ≠ `orig` (a hyphen Docling joins),
+    `formatting` and `hyperlink`; that form item has two cells and a link (`links`); the field
+    region holds a field item. Table 0's rich cell has a box, so its `ref` is emitted. A hand-written
+    marks/1 with one mark of each kind, clear of every item (`every_kind_marks`), so that every
+    declared `page_mark` fact is emitted at G3 (GC15 v1.0.6).
     """
     texts: list[dict[str, Any]] = [
         {"label": label, "orig": label.upper(), **({"group": ("list", "list")} if label == "list_item" else {})}
         for label in _TEXT_LABELS]
     texts += [{"label": "text", "orig": f"member of {g}", "group": (g, g)} for g in GROUP_LABELS]
-    texts.append({"label": "grading_scale", "orig": "GRADING SCALE"})
+    texts.append({"label": "text", "orig": "RICH", "parent": ("tables", 0)})   # a rich cell's item (GC21 g)
+    nested = {"parent": ("form_items", 0), "group": ("form_area", "nested")}
+    texts += [{"label": label, "orig": f"{label} co- operation", "text": f"{label} cooperation", **nested,
+               **({"group": ("list", "nested_list")} if label == "list_item" else {}),
+               "extra": {"formatting": dict(FORMATTING), "hyperlink": "annex-2"}} for label in _TEXT_LABELS]
+    texts.append({"label": "grading_scale", "orig": "GRADING SCALE"})          # last: no class holds it
     doc = docling_doc([A4], texts=texts,
-                      pictures=[{"label": "picture"}, {"label": "chart"}],
-                      tables=[{"num_rows": 1, "num_cols": 1,
+                      pictures=[{"label": "picture"}, {"label": "chart"}, {"label": "picture", **nested}],
+                      tables=[{"num_rows": 1, "num_cols": 2,
                                "cells": [{"row": 0, "col": 0, "text": "cell",
                                           "bbox": topleft(DEFAULT_BOX, A4[1])}]},
-                              {"label": "document_index", "num_rows": 0, "num_cols": 0}],
-                      key_value_items=[{"cells": [{"label": "key", "cell_id": 0, "text": "Ref"},
-                                                  {"label": "value", "cell_id": 1, "text": "A-1"}],
-                                        "links": [("to_value", 0, 1)]}],
-                      form_items=[{"cells": [{"label": "checkbox", "cell_id": 0, "text": ""}]}])
+                              {"label": "document_index", "num_rows": 0, "num_cols": 0},
+                              {"num_rows": 1, "num_cols": 1, **nested,
+                               "cells": [{"row": 0, "col": 0, "text": "nested cell",
+                                          "bbox": topleft(DEFAULT_BOX, A4[1])}]}],
+                      key_value_items=[{"cells": [{"label": "key", "cell_id": 0, "text": "Ref", "page": 1},
+                                                  {"label": "value", "cell_id": 1, "text": "A-1",
+                                                   "orig": "A- 1", "page": 1}],
+                                        "links": [("to_value", 0, 1)]},
+                                       {**nested}],
+                      form_items=[{"cells": [{"label": "checkbox", "cell_id": 0, "text": "", "page": 1}]},
+                                  {"cells": [{"label": "key", "cell_id": 0, "text": "Signed", "page": 1},
+                                             {"label": "value", "cell_id": 1, "text": "yes", "page": 1}],
+                                   "links": [("to_value", 0, 1)], **nested}])
     region = {"self_ref": "#/field_regions/0", "parent": {"$ref": "#/body"},
               "children": [{"$ref": "#/field_items/0"}], "content_layer": "body",
               "label": "field_region", "prov": _prov({}, (0, 0))}
@@ -1196,7 +1323,16 @@ def docling_every_label(target: Path) -> Path:
             "content_layer": "body", "label": "field_item", "prov": _prov({}, (0, 0))}
     doc["field_regions"], doc["field_items"] = [region], [item]
     doc["body"]["children"].append({"$ref": "#/field_regions/0"})
-    return write_perceived_set(target, doc)
+    group = doc["form_items"][1]["parent"]["$ref"]                   # the form_area group of form 0
+    doc["field_regions"].append({**region, "self_ref": "#/field_regions/1", "parent": _ref(group),
+                                 "children": [_ref("#/field_items/1")], "prov": _prov({}, (0, 0))})
+    doc["field_items"].append({**item, "self_ref": "#/field_items/1", "parent": _ref("#/field_regions/1"),
+                               "prov": _prov({}, (0, 0))})
+    doc["groups"][int(group.rsplit("/", 1)[1])]["children"].append(_ref("#/field_regions/1"))
+    _declared_keys_as_facts(doc)
+    page = manifest_page(1, A4)
+    marks = marks_doc(sha256_hex(source_pdf([A4])), [page], {1: every_kind_marks(page)})
+    return write_perceived_set(target, doc, marks=marks)
 
 
 @_fixture(".json")
@@ -1223,17 +1359,26 @@ def docling_geometry(target: Path) -> Path:
 @_fixture(".json")
 def docling_text(target: Path) -> Path:
     """Text records (K10.10): `text` ≠ `orig`; a two-part item whose charspans tile `orig`;
-    a two-part item whose charspans do not (`charspan-not-tiling`); non-ASCII; an empty `orig`."""
+    a two-part item whose charspans do not (`charspan-not-tiling`); non-ASCII; an empty `orig`;
+    a two-part item whose spans leave out the one space that joins them, as Docling writes
+    them (bench R7), which tiles (GC29 (1)); a two-part item that tiles and whose `text` ≠
+    `orig`, so the item-level facts of a multi-part item are seen on each part (review N38)."""
     doc = docling_doc([A4, A4], texts=[
         {"label": "text", "orig": "Raw  text as read", "text": "Raw text as read"},
         {"label": "text", "orig": "continued across pages", "prov": [
             {"page": 1, "bbox": (72.0, 100.0, 300.0, 80.0), "charspan": (0, 10)},
-            {"page": 2, "bbox": (72.0, 760.0, 300.0, 740.0), "charspan": (10, 23)}]},
+            {"page": 2, "bbox": (72.0, 760.0, 300.0, 740.0), "charspan": (10, 22)}]},
         {"label": "text", "orig": "gap between parts", "prov": [
             {"page": 1, "bbox": (72.0, 70.0, 300.0, 50.0), "charspan": (0, 3)},
             {"page": 2, "bbox": (72.0, 730.0, 300.0, 710.0), "charspan": (8, 17)}]},
         {"label": "text", "orig": "Température 20 °C — révision β", "bbox": (72.0, 640.0, 400.0, 620.0)},
         {"label": "formula", "orig": "", "bbox": (72.0, 600.0, 200.0, 580.0)},
+        {"label": "text", "orig": "joined by one space", "prov": [
+            {"page": 1, "bbox": (72.0, 560.0, 300.0, 540.0), "charspan": (0, 9)},
+            {"page": 2, "bbox": (72.0, 700.0, 300.0, 680.0), "charspan": (10, 19)}]},
+        {"label": "text", "orig": "inter- national law", "text": "international law", "prov": [
+            {"page": 1, "bbox": (72.0, 530.0, 300.0, 510.0), "charspan": (0, 6)},
+            {"page": 2, "bbox": (72.0, 670.0, 300.0, 650.0), "charspan": (7, 19)}]},
     ])
     return write_perceived_set(target, doc)
 
@@ -1241,8 +1386,15 @@ def docling_text(target: Path) -> Path:
 @_fixture(".json")
 def docling_tables(target: Path) -> Path:
     """Tables (K10.4, .11, .13): a spanning header with header flags and one uncovered
-    position; a zero-cell table; a table on page 2."""
-    doc = docling_doc([A4, A4], tables=[
+    position; a zero-cell table; a table on page 2. Then two cases seen in scan output
+    (review gc32_gc37, run A): a position covered by two cells, the first spanning it
+    (N40); a 1 × 1 table whose one cell is rich, with no box and text "", its `ref` naming
+    a group under the table that holds a text (N41)."""
+    rich = [(84.0, 600.0, 300.0, 590.0), (84.0, 580.0, 300.0, 570.0)]
+    doc = docling_doc([A4, A4], texts=[
+        {"label": "text", "orig": orig, "page": 2, "bbox": box, "parent": ("tables", 4),
+         "group": ("unspecified", "rich cell")}
+        for orig, box in zip(("Item", "Code"), rich)], tables=[
         {"num_rows": 3, "num_cols": 3, "bbox": (72.0, 720.0, 500.0, 600.0), "cells": [
             {"row": 0, "col": 0, "col_span": 2, "text": "Group", "column_header": True,
              "bbox": topleft((72.0, 720.0, 350.0, 700.0), A4[1])},
@@ -1258,7 +1410,14 @@ def docling_tables(target: Path) -> Path:
         {"num_rows": 2, "num_cols": 2, "bbox": (72.0, 560.0, 300.0, 520.0)},
         {"num_rows": 1, "num_cols": 1, "page": 2, "bbox": (72.0, 720.0, 300.0, 700.0),
          "cells": [{"row": 0, "col": 0, "text": "page two",
-                    "bbox": topleft((72.0, 720.0, 300.0, 700.0), A4[1])}]}])
+                    "bbox": topleft((72.0, 720.0, 300.0, 700.0), A4[1])}]},
+        {"num_rows": 1, "num_cols": 2, "page": 2, "bbox": (72.0, 680.0, 300.0, 660.0), "cells": [
+            {"row": 0, "col": 0, "col_span": 2, "text": "spans both",
+             "bbox": topleft((72.0, 680.0, 300.0, 660.0), A4[1])},
+            {"row": 0, "col": 1, "text": "second", "bbox": topleft((200.0, 680.0, 300.0, 660.0), A4[1])}]},
+        {"num_rows": 1, "num_cols": 1, "page": 2, "bbox": (72.0, 620.0, 320.0, 560.0),
+         "cells": [{"row": 0, "col": 0, "text": "", "bbox": None}]}])
+    doc["tables"][4]["data"]["table_cells"][0]["ref"] = _ref(doc["tables"][4]["children"][0]["$ref"])
     return write_perceived_set(target, doc)
 
 
@@ -1287,9 +1446,11 @@ def docling_scores(target: Path) -> Path:
 @_fixture(".json")
 def docling_figures(target: Path) -> Path:
     """Pictures (K10.20): a picture with an image record and a caption; a chart with a
-    reference and a footnote; a text inside the picture."""
+    reference and a footnote; a text inside the picture. The caption is a child of its
+    picture, as Docling writes it (G2_prep R9: every listed caption is one; GC37 P6)."""
     doc = docling_doc([A4], texts=[
-        {"label": "caption", "orig": "Figure 1 – Block diagram", "bbox": (72.0, 480.0, 300.0, 465.0)},
+        {"label": "caption", "orig": "Figure 1 – Block diagram", "parent": ("pictures", 0),
+         "bbox": (72.0, 480.0, 300.0, 465.0)},
         {"label": "reference", "orig": "See figure 2", "bbox": (72.0, 300.0, 300.0, 285.0)},
         {"label": "footnote", "orig": "Synthetic data", "bbox": (72.0, 100.0, 300.0, 85.0)},
         {"label": "text", "orig": "label inside", "parent": ("pictures", 0),

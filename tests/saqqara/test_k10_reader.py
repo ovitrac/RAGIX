@@ -465,3 +465,2004 @@ def test_invisible_layer_pdf_carries_the_four_cases(built):
     assert [b"/Im0 Do" in c for c in contents] == [True, False, True, True]
     assert contents[3].index(b"Tj") < contents[3].index(b"/Im0 Do")   # case d: text, then the image
     assert contents[2].index(b"/Im0 Do") < contents[2].index(b"Tj")   # case c': image, then text
+
+
+# ------------------------------------------------- reader geometry (FREEZE_S2 §1.4)
+
+from ragix_kernels.saqqara.adapters import docling_json as DJ  # noqa: E402
+
+
+def test_bottomleft_box_is_kept_and_put_on_the_quantum():
+    assert DJ.to_leaf_box((72, 720.004, 300.0049, 700), "BOTTOMLEFT", 841.92, 0.01) == (72.0, 720.0, 300.0, 700.0)
+
+
+def test_topleft_box_is_flipped_by_the_height_of_its_own_frame():
+    # one rectangle, written in both origins, gives one leaf box (K10.5)
+    bl = DJ.to_leaf_box((72, 720, 300, 700), "BOTTOMLEFT", 841.92, 0.01)
+    tl = DJ.to_leaf_box((72, 841.92 - 720, 300, 841.92 - 700), "TOPLEFT", 841.92, 0.01)
+    assert bl == tl == (72.0, 720.0, 300.0, 700.0)
+    assert DJ.to_leaf_box((72, 720, 300, 700), "TOPLEFT", 841.92, 0.01, target="TOPLEFT") == (72.0, 720.0, 300.0, 700.0)
+
+
+def test_pixel_box_is_scaled_per_axis_by_its_frame_then_flipped():
+    frame = {"width_pt": 595.2, "height_pt": 841.92, "width_px": 2481, "height_px": 3508}
+    pt = DJ.scale_px((300, 400, 1250, 500), frame)
+    assert pt == pytest.approx((300 * 595.2 / 2481, 400 * 841.92 / 3508, 1250 * 595.2 / 2481, 500 * 841.92 / 3508))
+    leaf = DJ.to_leaf_box(pt, "TOPLEFT", 841.92, 0.01)
+    assert leaf == (71.97, 745.92, 299.88, 721.92) and DJ.is_leaf_box(leaf)
+    with pytest.raises(DJ.GeometryError):
+        DJ.scale_px((0, 0, 1, 1), {"width_pt": 595.2, "height_pt": 841.92, "width_px": 0, "height_px": 3508})
+
+
+def test_boxes_are_never_clamped_to_the_page():
+    assert DJ.to_leaf_box((72, 850, 300, 830), "BOTTOMLEFT", 841.92, 0.01) == (72.0, 850.0, 300.0, 830.0)
+    assert DJ.to_leaf_box((-2.9, -2, 598.1, 20), "TOPLEFT", 841.92, 0.01) == (-2.9, 843.92, 598.1, 821.92)
+
+
+def test_quantize_writes_no_float_residue_and_no_negative_zero():
+    assert DJ.quantize(841.9200000001, 0.01) == 841.92
+    assert repr(DJ.quantize(0.1 + 0.2, 0.01)) == "0.3"
+    assert repr(DJ.quantize(-0.001, 0.01)) == "0.0"
+    with pytest.raises(DJ.GeometryError):
+        DJ.quantize(1.0, 0)
+
+
+def test_polygon_vertices_follow_the_box_rule():
+    assert DJ.to_leaf_point(300, 92, "TOPLEFT", 841.92, 0.01) == (300.0, 749.92)
+    assert DJ.to_leaf_point(300, 92, "BOTTOMLEFT", 841.92, 0.01) == (300.0, 92.0)
+
+
+def test_leaf_check_wants_top_over_bottom_and_right_of_left():
+    assert DJ.is_leaf_box((72.0, 720.0, 300.0, 700.0))
+    assert not DJ.is_leaf_box((72.0, 700.0, 300.0, 720.0))      # top below bottom
+    assert not DJ.is_leaf_box((300.0, 720.0, 72.0, 700.0))      # right left of left
+    assert not DJ.is_leaf_box((72.0, float("inf"), 300.0, 700.0))
+
+
+def test_unknown_origins_and_malformed_boxes_raise():
+    with pytest.raises(DJ.GeometryError):
+        DJ.to_leaf_box((0, 0, 1, 1), "CENTER", 841.92, 0.01)
+    with pytest.raises(DJ.GeometryError):
+        DJ.to_leaf_box((0, 0, 1), "TOPLEFT", 841.92, 0.01)
+    with pytest.raises(DJ.GeometryError):
+        DJ.to_leaf_box((0, "x", 1, 1), "TOPLEFT", 841.92, 0.01)
+
+
+# --- page marks: the closed fact set and the conversion (GC15 v1.0.6, GC19 v1.0.7) ----------
+
+PAGE_MARK_FACTS_SENT = (   # the tuple sent to Coord and folded into GC15, name by name
+    "mark_id", "kind", "polygon", "angle_deg", "layer", "colour", "contrast_dL", "extent",
+    "bordered", "text", "text_source", "text_engine", "text_conf", "detector",
+    "detector_version", "rule", "confidence", "signals",
+    "state", "fill_inner", "fill_box",
+    "segment", "ink_above", "ink_below",
+    "solidity_oriented", "knockout_holes",
+    "n", "N", "pattern", "band", "raw",
+)
+
+
+def test_page_mark_facts_are_the_closed_union_less_the_box():
+    assert DJ.PAGE_MARK_FACTS == PAGE_MARK_FACTS_SENT
+    assert len(set(DJ.PAGE_MARK_FACTS)) == 31 and "bbox" not in DJ.PAGE_MARK_FACTS
+    assert set(DJ.MARK_FIELDS_BY_KIND) == {"stamp", "strike_through", "redaction_box", "checkbox",
+                                          "signature_zone", "page_counter"}
+
+
+def test_mark_fields_are_checked_per_kind():
+    stamp = {name: None for name in DJ.mark_fields("stamp")} | {"kind": "stamp"}
+    assert DJ.undeclared_mark_fields(stamp) == ()
+    assert DJ.undeclared_mark_fields(stamp | {"state": "selected"}) == ("state",)   # in the union, not a stamp's
+    box = {name: None for name in DJ.mark_fields("checkbox")} | {"kind": "checkbox"}
+    assert DJ.undeclared_mark_fields(box) == ()
+    with pytest.raises(ValueError):
+        DJ.mark_fields("watermark")
+
+
+def test_a_stamp_becomes_a_leaf_box_and_verbatim_facts():
+    page = F.manifest_page(1, (595.2, 841.92))
+    mark = F.stamp_mark(page, (300.0, 92.0))
+    leaf, facts = DJ.page_mark_parts(mark, "top-left", 841.92, 0.01)
+    assert leaf == DJ.to_leaf_box(mark["bbox"], "TOPLEFT", 841.92, 0.01) and DJ.is_leaf_box(leaf)
+    assert tuple(facts) == tuple(f for f in DJ.MARK_FIELDS if f != "bbox")
+    assert facts["polygon"] == [[x, DJ.quantize(841.92 - y, 0.01)] for x, y in mark["polygon"]]
+    for name in set(facts) - {"polygon"}:
+        assert facts[name] == mark[name], name                      # colour, signals: nested, verbatim
+    assert facts["confidence"] == mark["confidence"] and facts["angle_deg"] == mark["angle_deg"]
+
+
+def test_a_strike_segment_is_converted_endpoint_by_endpoint():
+    assert DJ.to_leaf_segment((100, 200, 300, 210), "TOPLEFT", 841.92, 0.01) == (100.0, 641.92, 300.0, 631.92)
+    mark = {name: None for name in DJ.mark_fields("strike_through")} | {
+        "kind": "strike_through", "bbox": [100, 199, 300, 211], "polygon": [[100, 199], [300, 199], [300, 211], [100, 211]],
+        "segment": [100, 200, 300, 210]}
+    leaf, facts = DJ.page_mark_parts(mark, "top-left", 841.92, 0.01)
+    assert leaf == (100.0, 642.92, 300.0, 630.92)
+    assert facts["segment"] == [100.0, 641.92, 300.0, 631.92]       # (x1, y1) -> (x2, y2) order kept
+    assert facts["polygon"][0] == [100.0, 642.92] and "bbox" not in facts
+    same, _ = DJ.page_mark_parts(mark, "bottom-left", 841.92, 0.01)
+    assert same == (100.0, 199.0, 300.0, 211.0)                     # origin changed only, never re-based
+
+
+def test_an_unknown_sidecar_origin_raises():
+    with pytest.raises(DJ.GeometryError):
+        DJ.page_mark_parts({"kind": "stamp", "bbox": [0, 0, 1, 1]}, "centre", 841.92, 0.01)
+
+
+def _docling_boxes(node, height: float) -> list[tuple]:
+    """Every Docling box in the JSON (provenance, cells, graph cells), as leaf boxes."""
+    if isinstance(node, dict):
+        if {"l", "t", "r", "b", "coord_origin"} <= set(node):
+            return [DJ.to_leaf_box((node["l"], node["t"], node["r"], node["b"]), node["coord_origin"], height, 0.01)]
+        return [box for value in node.values() for box in _docling_boxes(value, height)]
+    if isinstance(node, list):
+        return [box for value in node for box in _docling_boxes(value, height)]
+    return []
+
+
+def test_every_label_set_emits_every_declared_page_mark_fact_clear_of_every_item(built):
+    """GC15 v1.0.6: page_mark's reverse direction closes at G3 on `docling_every_label`."""
+    marks, doc = _sidecar(built["docling_every_label"], "marks"), _sidecar(built["docling_every_label"], "docling")
+    (page,) = marks["pages"]
+    height = page["frame"]["height_pt"]
+    items = _docling_boxes(doc, height)
+    assert items and {m["kind"] for m in page["marks"]} == set(DJ.MARK_FIELDS_BY_KIND)
+    emitted: set[str] = set()
+    for mark in page["marks"]:
+        assert DJ.undeclared_mark_fields(mark) == ()
+        assert set(mark) == set(DJ.mark_fields(mark["kind"]))                     # every field written
+        detector = F.MARK_DETECTOR[mark["kind"]]
+        assert mark["confidence"] == F.MARKS_DEFAULTS["options"][detector]["confidence"][mark["rule"]]
+        leaf, facts = DJ.page_mark_parts(mark, page["frame"]["origin"], height, 0.01)
+        emitted |= set(facts)
+        for l, t, r, b in items:                                                    # disjoint from every item
+            assert leaf[2] < l or leaf[0] > r or leaf[3] > t or leaf[1] < b, (mark["kind"], (l, t, r, b))
+    assert emitted == set(DJ.PAGE_MARK_FACTS)
+
+
+# --- loading a perceived set: the whole-document refusals (K10.14, K10.23) ---------------------
+
+import shutil  # noqa: E402
+
+LOADABLE = [n for n in PERCEIVED if n not in ("docling_absent", "docling_rotation_mismatch")]
+
+
+def _source_sha(path: Path) -> str:
+    return hashlib.sha256((path.parent.parent.parent.parent / "source.pdf").read_bytes()).hexdigest()
+
+
+def _copy(built, name: str, tmp_path: Path) -> Path:
+    """A private copy of a built set, for the negative cases; the module's sets stay intact."""
+    root = built[name].parent.parent.parent.parent
+    shutil.copytree(root, tmp_path / root.name)
+    return tmp_path / root.name / built[name].relative_to(root)
+
+
+def _refused(path, sha) -> DJ.PerceptionRefused:
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.load_perceived_set(path, sha)
+    return caught.value
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_every_loadable_set_loads_with_its_hashes(built, name):
+    path = built[name]
+    loaded = DJ.load_perceived_set(path, _source_sha(path))
+    written = {a["role"]: a["sha256"] for a in _load(path)["artefacts"] if a["status"] == "written"}
+    assert loaded.hashes == {role: written.get(role, "") for role in DJ.ARTEFACT_SUFFIX}
+    assert loaded.docling["schema_name"] == "DoclingDocument" and loaded.confidence
+    assert (loaded.marks is None) == (name == "docling_marks_failed")
+
+
+def test_absent_derivative_is_refused_with_its_upstream_signal(built, tmp_path):
+    refusal = _refused(built["docling_absent"], "0" * 64)
+    assert (refusal.reason, refusal.signals) == ("perception-absent", {"upstream": "perception-unavailable"})
+    assert _refused(tmp_path / "none.json", "0" * 64).signals == {"upstream": "no-manifest"}
+    assert _refused(None, "0" * 64).reason == "perception-absent"
+
+
+def test_rotation_mismatch_is_refused_at_any_angle(built):
+    path = built["docling_rotation_mismatch"]
+    refusal = _refused(path, _source_sha(path))
+    assert refusal.reason == "perception-frame-mismatch"
+    assert refusal.signals == {"input": "reading2", "page": 1, "field": "rotation_applied",
+                               "declared": 0, "expected": 180}
+
+
+def test_hashes_bind_the_source_and_every_artefact(built, tmp_path):
+    path = built["docling_full_set"]
+    refusal = _refused(path, "f" * 64)
+    assert (refusal.reason, refusal.signals["input"]) == ("perception-hash-mismatch", "source")
+    copy = _copy(built, "docling_full_set", tmp_path)
+    entry = next(a for a in _load(copy)["artefacts"] if a["role"] == "marks")
+    file = copy.parent.parent / f"{entry['sha256']}.marks.json"
+    file.write_bytes(file.read_bytes().replace(b'"VALID', b'"VALIX'))
+    refusal = _refused(copy, _source_sha(copy))
+    assert (refusal.reason, refusal.signals["input"], refusal.signals["declared"]) == (
+        "perception-hash-mismatch", "marks", entry["sha256"])
+
+
+def test_an_unpinned_docling_schema_is_refused(built, tmp_path):
+    copy = _copy(built, "docling_minimal", tmp_path)
+    doc = _sidecar(copy, "docling") | {"version": "1.10.0"}
+    F._replace_artefact(copy, "docling", F.canonical_json(doc))
+    refusal = _refused(copy, _source_sha(copy))
+    assert (refusal.reason, refusal.signals["declared"]) == ("perception-schema-unsupported", "DoclingDocument/1.10.0")
+
+
+@pytest.mark.parametrize("field,delta,refused", [
+    ("width_pt", 0.01, False), ("width_pt", 0.02, True), ("height_pt", -0.02, True),
+    ("width_px", 1, True), ("raster_dpi", 1, True), ("rotation_applied", 180, True)])
+def test_sidecar_frames_meet_s1_within_the_tolerance_only_for_points(built, tmp_path, field, delta, refused):
+    copy = _copy(built, "docling_full_set", tmp_path)
+    marks = _sidecar(copy, "marks")
+    marks["pages"][1]["frame"][field] += delta
+    F._replace_artefact(copy, "marks", F.canonical_json(marks))
+    if not refused:
+        DJ.load_perceived_set(copy, _source_sha(copy))
+        return
+    refusal = _refused(copy, _source_sha(copy))
+    assert refusal.reason == "perception-frame-mismatch"
+    assert (refusal.signals["input"], refusal.signals["page"], refusal.signals["field"]) == ("marks", 2, field)
+
+
+def test_a_sidecar_must_cover_every_manifest_page_once(built, tmp_path):
+    copy = _copy(built, "docling_full_set", tmp_path)
+    reading2 = _sidecar(copy, "reading2")
+    reading2["pages"] = reading2["pages"][:1]
+    F._replace_artefact(copy, "reading2", F.canonical_json(reading2))
+    refusal = _refused(copy, _source_sha(copy))
+    assert (refusal.reason, refusal.signals["field"], refusal.signals["declared"]) == (
+        "perception-frame-mismatch", "pages", [1])
+
+
+def test_refusal_reasons_are_closed():
+    with pytest.raises(ValueError):
+        DJ.PerceptionRefused("perception-maybe")
+
+
+# --- a mark that marks/1 does not allow (GC22, INTERFACES v1.0.9) ------------------------------
+
+def _marks_by_kind() -> dict[str, dict]:
+    return {m["kind"]: m for m in F.every_kind_marks(F.manifest_page(1, F.A4))}
+
+
+def test_every_fixture_mark_passes_the_check():
+    for mark in _marks_by_kind().values():
+        DJ.check_mark(mark, 1)
+    counter = _marks_by_kind()["page_counter"] | {"N": None}             # N may be null on a counter
+    DJ.check_mark(counter, 1)
+    DJ.check_mark(_marks_by_kind()["stamp"] | {"signals": {}}, 1)        # signals: open, possibly empty
+
+
+@pytest.mark.parametrize("kind,change,reason,field", [
+    ("stamp", {"kind": "watermark"}, "perception-schema-unsupported", "kind"),
+    ("stamp", {"state": "selected"}, "perception-unknown-field", "state"),
+    ("stamp", {"extent": None}, "perception-schema-unsupported", "extent"),
+    ("checkbox", {"N": None}, "perception-unknown-field", "N"),
+    ("page_counter", {"n": None}, "perception-schema-unsupported", "n"),
+    ("stamp", {"text_conf": None}, "perception-schema-unsupported", "text_conf"),       # null together
+    ("redaction_box", {"text": "X", "text_source": "band", "text_engine": "tesseract", "text_conf": 50.0},
+     "perception-schema-unsupported", "text"),
+    ("stamp", {"layer": "neon"}, "perception-schema-unsupported", "layer"),
+    ("stamp", {"text_source": "ocr"}, "perception-schema-unsupported", "text_source"),
+    ("page_counter", {"band": "middle"}, "perception-schema-unsupported", "band"),
+    ("checkbox", {"state": "maybe"}, "perception-schema-unsupported", "state"),
+    ("stamp", {"colour": {"mean_rgb": [0, 0, 0], "mean_lab": [0, 0, 0], "chroma": 0.0, "hex": "#000"}},
+     "perception-unknown-field", "colour.hex"),
+    ("stamp", {"colour": {"mean_rgb": [0, 0, 0], "mean_lab": [0, 0, 0]}}, "perception-schema-unsupported", "colour.chroma"),
+    ("stamp", {"signals": None}, "perception-schema-unsupported", "signals"),
+])
+def test_a_mark_outside_marks1_is_refused(kind, change, reason, field):
+    mark = _marks_by_kind()[kind] | change
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_mark(mark, 1)
+    assert (caught.value.reason, caught.value.signals["input"], caught.value.signals["page"],
+            caught.value.signals["field"]) == (reason, "marks", 1, field)
+
+
+def test_a_missing_mark_field_is_refused():
+    mark = dict(_marks_by_kind()["strike_through"])
+    del mark["ink_below"]
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_mark(mark, 2)
+    assert caught.value.reason == "perception-schema-unsupported"
+    assert caught.value.signals == {"input": "marks", "page": 2, "field": "ink_below", "declared": None}
+
+
+def test_a_bad_mark_or_frame_value_refuses_the_whole_document(built, tmp_path):
+    copy = _copy(built, "docling_every_label", tmp_path)
+    marks = _sidecar(copy, "marks")
+    marks["pages"][0]["marks"][0]["layer"] = "neon"
+    F._replace_artefact(copy, "marks", F.canonical_json(marks))
+    assert _refused(copy, _source_sha(copy)).signals["field"] == "layer"
+    marks["pages"][0]["marks"][0]["layer"] = "dark"
+    marks["pages"][0]["frame"]["origin"] = "centre"
+    F._replace_artefact(copy, "marks", F.canonical_json(marks))
+    refusal = _refused(copy, _source_sha(copy))
+    assert (refusal.reason, refusal.signals["field"]) == ("perception-schema-unsupported", "frame.origin")
+
+
+# --- undecided candidates of marks/1 (S3 v0.6 §2.2; GC31 (1), (2)) ------------------------------
+
+def _undecided(**changes) -> dict:
+    """A valid `undecided[]` entry: a checkbox whose state the rules could not decide."""
+    entry = {"kind": None, "reason": "checkbox-state-undecided", "detector": "checkbox",
+             "detector_version": "0.1.0", "bbox": [100.0, 200.0, 114.0, 214.0],
+             "polygon": [[100.0, 200.0], [114.0, 200.0], [114.0, 214.0], [100.0, 214.0]],
+             "layer": "dark", "signals": {"fill_inner": 0.3, "fill_box": 0.5}}
+    return entry | changes
+
+
+def test_a_valid_undecided_entry_passes_the_check():
+    assert DJ.UNDECIDED_FIELDS == ("kind", "reason", "detector", "detector_version", "bbox",
+                                   "polygon", "layer", "signals")
+    DJ.check_undecided(_undecided(), 1, 0)
+    DJ.check_undecided(_undecided(signals={}), 1, 0)                   # open, possibly empty
+    for reason in DJ.UNDECIDED_VOCABULARY["reason"]:
+        DJ.check_undecided(_undecided(reason=reason), 1, 0)
+    assert DJ.UNDECIDED_VOCABULARY["detector"] == F.MARKS_EXAMINING     # the six `examined` keys
+
+
+@pytest.mark.parametrize("change,reason,field", [
+    ({"mark_id": "m-1"}, "perception-unknown-field", "undecided[2].mark_id"),       # N20: undeclared key
+    ({"state": "selected"}, "perception-unknown-field", "undecided[2].state"),      # a mark's field
+    ({"kind": "checkbox"}, "perception-schema-unsupported", "undecided[2].kind"),   # always null
+    ({"reason": "raster-over-limit"}, "perception-schema-unsupported", "undecided[2].reason"),  # page level
+    ({"reason": "below-min-area"}, "perception-schema-unsupported", "undecided[2].reason"),     # a drop reason
+    ({"detector": "layers"}, "perception-schema-unsupported", "undecided[2].detector"),  # examines no candidate
+    ({"layer": "neon"}, "perception-schema-unsupported", "undecided[2].layer"),
+    ({"detector_version": None}, "perception-schema-unsupported", "undecided[2].detector_version"),
+    ({"bbox": None}, "perception-schema-unsupported", "undecided[2].bbox"),
+    ({"polygon": None}, "perception-schema-unsupported", "undecided[2].polygon"),
+    ({"signals": None}, "perception-schema-unsupported", "undecided[2].signals"),
+])
+def test_an_undecided_entry_outside_s3_v06_is_refused(change, reason, field):
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_undecided(_undecided(**change), 3, 2)
+    assert (caught.value.reason, caught.value.signals["input"], caught.value.signals["page"],
+            caught.value.signals["field"]) == (reason, "marks", 3, field)
+
+
+@pytest.mark.parametrize("name", ["kind", "reason", "signals"])
+def test_a_missing_undecided_field_is_refused(name):
+    entry = _undecided()
+    del entry[name]
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_undecided(entry, 1, 0)
+    assert caught.value.signals == {"input": "marks", "page": 1, "field": f"undecided[0].{name}", "declared": None}
+
+
+def test_an_undecided_entry_that_is_not_an_object_is_refused():
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_undecided(["kind", None], 1, 4)
+    assert (caught.value.reason, caught.value.signals["field"]) == ("perception-schema-unsupported", "undecided[4]")
+
+
+def test_undecided_boxes_are_converted_exactly_as_a_marks():
+    entry = _undecided()
+    out = DJ.undecided_parts(entry, "top-left", 841.92, 0.01)
+    assert tuple(out) == DJ.UNDECIDED_FIELDS
+    assert out["bbox"] == [100.0, 641.92, 114.0, 627.92]
+    assert out["polygon"] == [[100.0, 641.92], [114.0, 641.92], [114.0, 627.92], [100.0, 627.92]]   # order kept
+    for name in set(DJ.UNDECIDED_FIELDS) - {"bbox", "polygon"}:
+        assert out[name] == entry[name], name                            # signals: nested, verbatim
+    mark = {name: None for name in DJ.mark_fields("stamp")} | {"kind": "stamp", "bbox": entry["bbox"],
+                                                              "polygon": entry["polygon"]}
+    leaf, facts = DJ.page_mark_parts(mark, "top-left", 841.92, 0.01)
+    assert out["bbox"] == list(leaf) and out["polygon"] == facts["polygon"]
+    assert DJ.undecided_parts(entry, "bottom-left", 841.92, 0.01)["bbox"] == entry["bbox"]   # origin only
+    with pytest.raises(DJ.GeometryError):
+        DJ.undecided_parts(entry, "centre", 841.92, 0.01)
+
+
+def test_a_bad_undecided_entry_refuses_the_whole_document(built, tmp_path):
+    copy = _copy(built, "docling_every_label", tmp_path)
+    marks = _sidecar(copy, "marks")
+    marks["pages"][0]["undecided"] = [_undecided()]
+    F._replace_artefact(copy, "marks", F.canonical_json(marks))
+    assert DJ.load_perceived_set(copy, _source_sha(copy)).marks["pages"][0]["undecided"] == [_undecided()]
+    marks["pages"][0]["undecided"] = [_undecided(), _undecided(reason="no-pattern")]
+    F._replace_artefact(copy, "marks", F.canonical_json(marks))
+    refusal = _refused(copy, _source_sha(copy))
+    assert (refusal.reason, refusal.signals["field"]) == ("perception-schema-unsupported", "undecided[1].reason")
+
+
+# --- the closed keys of the Docling JSON (draft §3.1 `perception-unknown-field`; GC21) ----------
+
+def _named(spec) -> list[str]:
+    if spec == "v":
+        return []
+    if "m" in spec:
+        return [spec["m"]]
+    if "by" in spec:
+        return list(spec["map"].values())
+    inner = spec.get("l") or spec.get("d")
+    return _named(inner) if inner is not None else [n for part in spec["u"] for n in _named(part)]
+
+
+def _unions(spec) -> list[dict]:
+    if spec == "v" or "m" in spec or "by" in spec:
+        return []
+    if "u" in spec:
+        return [spec] + [u for part in spec["u"] for u in _unions(part)]
+    return _unions(spec.get("l") or spec.get("d"))
+
+
+def test_the_key_table_is_closed_under_its_own_specs():
+    table = DJ.DOCLING_KEYS
+    assert sorted(n for n, m in table.items() if m["extra"] == "open") == ["BaseMeta", "FloatingMeta", "PictureMeta"]
+    for name, model in table.items():
+        assert model["extra"] in ("forbid", "ignore", "open"), name
+        assert set(model["required"]) <= model["keys"].keys(), name
+        for key, spec in model["keys"].items():
+            assert all(n in table for n in _named(spec)), (name, key)
+            assert all("m" in part for union in _unions(spec) for part in union["u"]), (name, key)
+    lists = ("texts", "pictures", "tables", "key_value_items", "form_items", "field_regions", "field_items")
+    assert set(lists) | {"groups", "body", "furniture", "pages"} <= table[DJ.DOCLING_ROOT]["keys"].keys()
+    assert table["TableData"]["keys"]["grid"] == {"l": {"l": {"m": "TableCell"}}}     # computed (R4)
+
+
+@pytest.mark.parametrize("text,spec", [
+    ("RefItem", {"m": "RefItem"}),
+    ("[RefItem]", {"l": {"m": "RefItem"}}),
+    ("{PageItem}", {"d": {"m": "PageItem"}}),
+    ("[[TableCell]]", {"l": {"l": {"m": "TableCell"}}}),
+    ("[RichTableCell|TableCell]", {"l": {"u": [{"m": "RichTableCell"}, {"m": "TableCell"}]}}),
+    ("[@kind:misc=MiscAnnotation,description=DescriptionAnnotation]",
+     {"l": {"by": "kind", "map": {"misc": "MiscAnnotation", "description": "DescriptionAnnotation"}}}),
+])
+def test_a_spec_string_parses_to_its_structure(text, spec):
+    assert DJ.parse_spec(text) == spec
+
+
+@pytest.mark.parametrize("text", ["", "[RefItem", "RefItem]", "[]", "|RefItem"])
+def test_a_malformed_spec_string_raises(text):
+    with pytest.raises(ValueError):
+        DJ.parse_spec(text)
+
+
+@pytest.mark.parametrize("value,spec,model", [
+    ({"label": "list_item", "self_ref": "#/texts/0", "orig": "", "text": ""}, "texts", "ListItem"),
+    ({"label": "section_header", "self_ref": "#/texts/0", "orig": "", "text": ""}, "texts", "SectionHeaderItem"),
+    ({"label": "paragraph", "self_ref": "#/texts/0", "orig": "", "text": ""}, "texts", "TextItem"),
+    ({"label": "list", "self_ref": "#/groups/0"}, "groups", "ListGroup"),
+    ({"label": "inline", "self_ref": "#/groups/0"}, "groups", "InlineGroup"),
+    ({"label": "chapter", "self_ref": "#/groups/0"}, "groups", "GroupItem"),
+])
+def test_a_union_is_resolved_by_its_label(value, spec, model):
+    assert DJ.resolve_model(value, DJ.DOCLING_KEYS[DJ.DOCLING_ROOT]["keys"][spec]["l"]) == model
+
+
+def test_a_table_cell_is_rich_when_it_carries_a_ref():
+    cells = DJ.DOCLING_KEYS["TableData"]["keys"]["table_cells"]["l"]
+    cell = {"text": "", "start_row_offset_idx": 0, "end_row_offset_idx": 1,
+            "start_col_offset_idx": 0, "end_col_offset_idx": 1}
+    assert DJ.resolve_model(cell, cells) == "TableCell"
+    assert DJ.resolve_model(cell | {"ref": {"$ref": "#/texts/0"}}, cells) == "RichTableCell"
+
+
+@pytest.mark.parametrize("name", PERCEIVED)
+def test_every_fixture_docling_json_holds_only_declared_keys(built, name):
+    doc = _sidecar(built[name], "docling")
+    assert (doc is None) == (name == "docling_absent")
+    if doc is not None:
+        DJ.check_docling_keys(doc)
+
+
+def _every_label_doc(built) -> dict:
+    return _sidecar(built["docling_every_label"], "docling")
+
+
+def _rich_grid_cell(doc):
+    return doc["tables"][0]["data"]["grid"][0][1]
+
+
+@pytest.mark.parametrize("where,reason,field", [
+    (lambda d: d, "perception-unknown-field", "producer"),
+    (lambda d: d["body"], "perception-unknown-field", "body.producer"),
+    (lambda d: d["groups"][0], "perception-unknown-field", "groups[0].producer"),
+    (lambda d: d["texts"][0], "perception-unknown-field", "texts[0].producer"),
+    (lambda d: d["texts"][0]["prov"][0]["bbox"], "perception-unknown-field", "texts[0].prov[0].bbox.producer"),
+    (lambda d: d["texts"][0]["comments"][0], "perception-unknown-field", "texts[0].comments[0].producer"),
+    (lambda d: d["tables"][0]["data"]["table_cells"][0], "perception-unknown-field",
+     "tables[0].data.table_cells[0].producer"),
+    (lambda d: d["key_value_items"][0]["graph"]["cells"][0], "perception-unknown-field",
+     "key_value_items[0].graph.cells[0].producer"),
+    (lambda d: d["pictures"][0]["annotations"][0], "perception-unknown-field", "pictures[0].annotations[0].producer"),
+    (lambda d: d["pages"]["1"], "perception-unknown-field", "pages.1.producer"),
+    (lambda d: d["furniture"], "perception-unknown-field", "furniture.producer"),
+])
+def test_an_undeclared_key_is_refused_at_any_level(built, where, reason, field):
+    doc = _every_label_doc(built)
+    where(doc)["producer"] = "x"
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_docling_keys(doc)
+    assert (caught.value.reason, caught.value.signals) == (reason, {"input": "docling", "field": field, "declared": "x"})
+
+
+def test_a_grid_cell_is_a_plain_cell_and_carries_no_ref(built):
+    doc = _every_label_doc(built)
+    _rich_grid_cell(doc)["ref"] = {"$ref": "#/texts/0"}
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_docling_keys(doc)
+    assert caught.value.signals["field"] == "tables[0].data.grid[0][1].ref"
+
+
+def test_the_check_stops_at_the_open_meta_models(built):
+    doc = _every_label_doc(built)
+    doc["texts"][0]["meta"]["producer"] = {"any": ["thing"]}
+    doc["pictures"][0]["meta"] = {"producer": 1}
+    doc["groups"][0]["meta"] = {"producer": 1}
+    DJ.check_docling_keys(doc)
+
+
+def test_a_media_track_source_refuses_the_document(built):
+    doc = _every_label_doc(built)
+    doc["texts"][0]["source"] = []
+    DJ.check_docling_keys(doc)
+    track = [{"kind": "track", "start_time": 0.0, "end_time": 1.0}]
+    doc["texts"][0]["source"] = track
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_docling_keys(doc)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "docling", "field": "texts[0].source", "declared": track})
+
+
+def _drop(holder: dict, key: str) -> None:
+    del holder[key]
+
+
+@pytest.mark.parametrize("change,field,declared", [
+    (lambda d: _drop(d, "name"), "name", None),
+    (lambda d: _drop(d["texts"][0], "self_ref"), "texts[0].self_ref", None),
+    (lambda d: _drop(d["texts"][0], "orig"), "texts[0].orig", None),
+    (lambda d: _drop(d["tables"][0], "data"), "tables[0].data", None),
+    (lambda d: _drop(d["texts"][0]["prov"][0]["bbox"], "l"), "texts[0].prov[0].bbox.l", None),
+    (lambda d: _drop(d["texts"][0]["comments"][0], "$ref"), "texts[0].comments[0].$ref", None),
+    (lambda d: _drop(d["key_value_items"][0]["graph"]["cells"][0], "cell_id"),
+     "key_value_items[0].graph.cells[0].cell_id", None),
+    (lambda d: d["texts"][0].update(prov="x"), "texts[0].prov", "x"),
+    (lambda d: d["texts"][0].update(prov=None), "texts[0].prov", None),
+    (lambda d: d["texts"][0]["prov"][0].update(bbox=[1, 2, 3, 4]), "texts[0].prov[0].bbox", [1, 2, 3, 4]),
+    (lambda d: d["texts"][0].update(meta="x"), "texts[0].meta", "x"),
+    (lambda d: d["pictures"][0].update(source=None), "pictures[0].source", None),
+    (lambda d: d.update(pages=[]), "pages", []),
+    (lambda d: d["pages"].update({"1": 1}), "pages.1", 1),
+    (lambda d: d["tables"][0]["data"]["table_cells"].append("x"), "tables[0].data.table_cells[2]", "x"),
+])
+def test_a_missing_required_key_or_a_wrong_kind_is_refused(built, change, field, declared):
+    doc = _every_label_doc(built)
+    change(doc)
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_docling_keys(doc)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "docling", "field": field, "declared": declared})
+
+
+def test_null_is_kept_where_the_schema_allows_it(built):
+    doc = _every_label_doc(built)
+    doc["texts"][0].update(parent=None, meta=None, formatting=None)
+    doc["pictures"][0]["image"] = None
+    doc["key_value_items"][0]["graph"]["cells"][0].update(item_ref=None, prov=None)
+    doc["origin"] = None
+    DJ.check_docling_keys(doc)
+    nullable = {(n, k) for n, m in DJ.DOCLING_KEYS.items() for k in m.get("nullable", ())}
+    assert ("ProvenanceItem", "bbox") not in nullable and ("TextItem", "prov") not in nullable
+    assert all(DJ.DOCLING_KEYS[n]["keys"][k] != "v" for n, k in nullable)
+
+
+def test_a_models_own_keys_are_checked_before_its_values(built):
+    doc = _every_label_doc(built)
+    doc["texts"][0]["prov"] = "x"
+    doc["texts"][0]["producer"] = 1
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.check_docling_keys(doc)
+    assert caught.value.reason == "perception-unknown-field"
+
+
+def test_an_undeclared_docling_key_refuses_the_whole_document(built, tmp_path):
+    copy = _copy(built, "docling_every_label", tmp_path)
+    doc = _sidecar(copy, "docling")
+    doc["texts"][1]["prov"][0]["producer"] = "x"
+    F._replace_artefact(copy, "docling", F.canonical_json(doc))
+    refusal = _refused(copy, _source_sha(copy))
+    assert (refusal.reason, refusal.signals["field"]) == ("perception-unknown-field", "texts[1].prov[0].producer")
+
+
+# --- traversal and reading order (draft §3.2; K10.8) --------------------------------------------
+
+def _texts(*specs) -> dict:
+    return F.docling_doc([F.A4], texts=[{"label": "text", **s} for s in specs])
+
+
+def test_every_label_set_reaches_every_item_once_in_reading_order(built):
+    doc = _every_label_doc(built)
+    walk = DJ.traverse(doc)
+    refs = [v.ref for v in walk.visits]
+    every = [f"#/{n}/{i}" for n in DJ.ITEM_LISTS for i in range(len(doc.get(n) or ()))]
+    assert sorted(refs) == sorted(every) and len(set(refs)) == len(refs)
+    assert walk.counts == {} and walk.trace == [] and walk.groups_read == len(F.GROUP_LABELS) + 2   # + form_area, list
+    assert refs.index("#/texts/33") == refs.index("#/tables/0") + 1        # the rich cell's text, under its table
+    members = {v.item["orig"]: v.group["label"] for v in walk.visits if v.group and "orig" in v.item}
+    assert {members[f"member of {g}"] for g in F.GROUP_LABELS} == set(F.GROUP_LABELS)
+    assert members["LIST_ITEM"] == "list"
+
+
+def test_reading_order_is_the_order_of_children_not_of_the_lists():
+    walk = DJ.traverse(_texts({"orig": "A", "order": 2}, {"orig": "B", "order": 1}, {"orig": "C", "order": 3}))
+    assert [v.item["orig"] for v in walk.visits] == ["B", "A", "C"]
+    assert {v.root for v in walk.visits} == {"body"}
+
+
+def test_an_unreached_item_is_counted_orphan_with_its_ref():
+    walk = DJ.traverse(_texts({"orig": "A"}, {"orig": "B", "orphan": True}))
+    assert [v.ref for v in walk.visits] == ["#/texts/0"]
+    assert (walk.counts, walk.trace) == ({"orphan-item": 1}, [("orphan-item", "#/texts/1")])
+
+
+def test_the_furniture_root_is_read_after_the_body_and_counted():
+    walk = DJ.traverse(_texts({"orig": "F", "parent": "furniture"}, {"orig": "A"}))
+    assert [(v.item["orig"], v.root) for v in walk.visits] == [("A", "body"), ("F", "furniture")]
+    assert walk.trace == [("furniture-root-used", "#/texts/0")]
+
+
+def test_an_empty_group_is_read_and_counted():
+    doc = _texts({"orig": "A"})
+    doc["groups"].append({"self_ref": "#/groups/0", "parent": {"$ref": "#/body"}, "children": [],
+                          "content_layer": "body", "name": "group", "label": "section"})
+    doc["body"]["children"].append({"$ref": "#/groups/0"})
+    walk = DJ.traverse(doc)
+    assert (walk.groups_read, walk.trace) == (1, [("empty-group", "#/groups/0")])
+
+
+def test_the_group_path_runs_through_items():
+    doc = F.docling_doc([F.A4], pictures=[{"label": "picture", "group": ("picture_area", "g")}],
+                        texts=[{"label": "text", "orig": "inside", "parent": ("pictures", 0)}])
+    walk = {v.ref: v for v in DJ.traverse(doc).visits}
+    inside = walk["#/texts/0"]
+    assert inside.group == {"ref": "#/groups/0", "label": "picture_area"} and inside.groups == ("#/groups/0",)
+    assert inside.parent == "#/pictures/0" and walk["#/pictures/0"].parent is None   # a group is no parent
+
+
+def test_the_parent_is_the_nearest_item_through_groups():
+    doc = F.docling_doc([F.A4], tables=[{"num_rows": 0, "num_cols": 0}],
+                        texts=[{"label": "text", "orig": "T", "parent": ("tables", 0), "group": ("section", "s")},
+                               {"label": "text", "orig": "B"}])
+    walk = {v.item.get("orig", v.ref): v for v in DJ.traverse(doc).visits}
+    assert (walk["T"].parent, walk["T"].group["label"]) == ("#/tables/0", "section")
+    assert walk["B"].parent is None and walk["#/tables/0"].parent is None
+
+
+@pytest.mark.parametrize("pointer,field", [
+    ({"$ref": "#/texts/0"}, "body.children[1]"),        # reached twice
+    ({"$ref": "#/body"}, "body.children[1]"),           # a cycle back to the root
+    ({"$ref": "#/texts/9"}, "body.children[1]"),        # names no item
+    ({"$ref": "texts/0"}, "body.children[1]"),          # not a ref
+    ({"$ref": "#/groups/x"}, "body.children[1]"),
+])
+def test_a_malformed_tree_is_refused(pointer, field):
+    doc = _texts({"orig": "A"})
+    doc["body"]["children"].append(pointer)
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.traverse(doc)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-unknown-field", {"input": "docling", "field": field, "declared": pointer["$ref"]})
+
+
+def test_a_child_reached_twice_inside_an_item_names_its_pointer():
+    doc = F.docling_doc([F.A4], tables=[{"num_rows": 0, "num_cols": 0}],
+                        texts=[{"label": "text", "orig": "A"}])
+    doc["tables"][0]["children"].append({"$ref": "#/texts/0"})
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.traverse(doc)
+    assert caught.value.signals["field"] == "tables[0].children[0]"
+
+
+@pytest.mark.parametrize("parent,reason,field,declared", [
+    ("#/tables/0", "perception-schema-unsupported", "texts[0].parent", "#/tables/0"),
+    ("#/body", "perception-unknown-field", "tables[0].children[0]", "#/texts/0"),
+])
+def test_an_item_listed_by_two_holders_fails_the_first_check_in_walk_order(parent, reason, field, declared):
+    """GC26 (review N31, ruled P): per pointer, the ref's form and target, then reached twice
+    (`perception-unknown-field`: the tree's pointers are wrong), then `self_ref` and `parent`
+    (`perception-schema-unsupported`: the node's own declaration contradicts its place). The
+    body lists the text before the table does: a `parent` naming the table fails at the body's
+    pointer; one naming the body passes there and fails as reached twice at the table's."""
+    doc = F.docling_doc([F.A4], texts=[{"label": "text", "orig": "A"}], tables=[{"num_rows": 0, "num_cols": 0}])
+    assert [c["$ref"] for c in doc["body"]["children"]] == ["#/texts/0", "#/tables/0"]
+    doc["tables"][0]["children"].append({"$ref": "#/texts/0"})
+    doc["texts"][0]["parent"] = {"$ref": parent}
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.traverse(doc)
+    assert (caught.value.reason, caught.value.signals) == (
+        reason, {"input": "docling", "field": field, "declared": declared})
+
+
+def _group_of_one(doc: dict) -> dict:
+    """`doc` with its first text moved into a new `section` group under the body."""
+    doc["groups"].append({"self_ref": "#/groups/0", "parent": {"$ref": "#/body"},
+                          "children": [{"$ref": "#/texts/0"}], "content_layer": "body",
+                          "name": "group", "label": "section"})
+    doc["body"]["children"][0] = {"$ref": "#/groups/0"}
+    doc["texts"][0]["parent"] = {"$ref": "#/groups/0"}
+    return doc
+
+
+@pytest.mark.parametrize("change,field,declared", [
+    (lambda d: d["texts"][0].update(self_ref="#/texts/1"), "texts[0].self_ref", "#/texts/1"),
+    (lambda d: d["texts"][1].update(self_ref=None), "texts[1].self_ref", None),
+    (lambda d: d["texts"][0].update(parent={"$ref": "#/furniture"}), "texts[0].parent", "#/furniture"),
+    (lambda d: d["texts"][1].update(parent=None), "texts[1].parent", None),
+    (lambda d: d["texts"][1].pop("parent"), "texts[1].parent", None),          # absent: review N32
+    (lambda d: _group_of_one(d)["groups"][0].update(self_ref="#/groups/3"), "groups[0].self_ref", "#/groups/3"),
+    (lambda d: _group_of_one(d)["texts"][0].update(parent={"$ref": "#/body"}), "texts[0].parent", "#/body"),
+])
+def test_an_item_with_two_identifiers_is_refused(change, field, declared):
+    doc = _texts({"orig": "A"}, {"orig": "B"})
+    change(doc)
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.traverse(doc)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "docling", "field": field, "declared": declared})
+
+
+def test_a_consistent_group_passes_the_identity_check():
+    walk = DJ.traverse(_group_of_one(_texts({"orig": "A"}, {"orig": "B"})))
+    assert [(v.ref, v.group and v.group["ref"]) for v in walk.visits] == [("#/texts/0", "#/groups/0"), ("#/texts/1", None)]
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_every_loadable_set_is_traversed_without_skips(built, name):
+    walk = DJ.traverse(_sidecar(built[name], "docling"))
+    assert walk.counts == {}, walk.trace
+
+
+# --- labels and record kinds (draft §3.3; K10.7) ------------------------------------------------
+
+def test_every_item_label_of_the_every_label_set_has_one_declared_outcome(built):
+    doc = _every_label_doc(built)
+    labels = {item["label"] for name in DJ.ITEM_LISTS for item in doc.get(name) or ()}
+    assert {label for label in labels if DJ.record_kind(label) is None} == {"grading_scale"}
+    assert set(DJ.RECORD_KIND) == labels - {"grading_scale"}           # no outcome left untested
+    assert set(DJ.GROUP_LABELS) == set(F.GROUP_LABELS) == {g["label"] for g in doc["groups"]}
+
+
+def test_record_kinds_are_the_labels_except_three_declared_cases():
+    renamed = {label: kind for label, kind in DJ.RECORD_KIND.items() if label != kind}
+    assert renamed == {"marker": "marker_text", "chart": "picture", "document_index": "table"}
+    assert not set(DJ.RECORD_KIND.values()) & set(DJ.OTHER_RECORD_KINDS)
+    assert "marker" not in DJ.RECORD_KIND.values()
+    assert DJ.record_kind("grading_scale") is None and DJ.record_kind(None) is None
+
+
+def test_the_label_table_matches_the_pinned_schemas_item_labels():
+    allowed = {label for model in DJ.DOCLING_KEYS.values() if model["extra"] == "forbid"
+               and "self_ref" in model["required"] for label in model.get("match", {}).get("label", ())}
+    assert allowed - set(DJ.GROUP_LABELS) == set(DJ.RECORD_KIND)
+
+
+# --- text records (draft §3.4; FREEZE_S2 :27-:28, K10.10; GC21; GC26; GC29) ----------------------
+
+Q = 0.01
+
+
+def _pset(doc: dict) -> DJ.PerceivedSet:
+    """A loaded set around `doc`, for the record builders: one S1 page entry per Docling page.
+    The records read only `page_box` and `rotation_applied` there, so every entry is A4."""
+    pages = [F.manifest_page(int(n), F.A4) for n in sorted(doc["pages"], key=int)]
+    return DJ.PerceivedSet(manifest={"pages": pages}, docling=doc, confidence={}, reading2=None, marks=None)
+
+
+def _text_records(doc: dict) -> tuple[list, DJ.Traversal]:
+    walk = DJ.traverse(doc)
+    return DJ.text_records(_pset(doc), walk, Q), walk
+
+
+def _loaded(built, name: str) -> DJ.PerceivedSet:
+    return DJ.load_perceived_set(built[name], _source_sha(built[name]))
+
+
+def _text_models() -> dict[str, dict]:
+    """label -> model, for the forbid-extra item models of the pinned schema that hold `orig`."""
+    return {label: model for model in DJ.DOCLING_KEYS.values()
+            if model["extra"] == "forbid" and "orig" in model["keys"]
+            for label in model.get("match", {}).get("label", ())}
+
+
+def test_text_labels_are_the_pinned_item_labels_that_hold_orig():
+    assert set(DJ.TEXT_LABELS) == set(_text_models()) and len(DJ.TEXT_LABELS) == 21
+    assert set(DJ.TEXT_LABELS) <= set(DJ.RECORD_KIND)
+    assert set(DJ.TEXT_FACT_SETS) == {DJ.RECORD_KIND[label] for label in DJ.TEXT_LABELS}
+
+
+def test_every_key_of_a_text_model_is_a_fact_or_has_a_declared_use():
+    derived = {"group", "groups", "charspan"}                     # from the path and the prov
+    for label, model in _text_models().items():
+        facts = set(DJ.TEXT_FACT_SETS[DJ.RECORD_KIND[label]])
+        keys = set(model["keys"])
+        assert keys - facts - set(DJ.TEXT_KEYS_USED) == set(), label
+        assert facts - derived - keys == set(), label
+    assert "level" not in DJ.TEXT_FACT_SETS["title"] and "level" in DJ.TEXT_FACT_SETS["section_header"]
+
+
+@pytest.mark.parametrize("spans,orig,tiles", [
+    ([[0, 5]], "abcde", True),
+    ([[0, 0]], "", True),
+    ([[0, 10], [10, 22]], "continued across pages", True),
+    ([[0, 9], [10, 19]], "joined by one space", True),       # Docling's one-space gap (R7; GC29 (1))
+    ([[0, 3], [5, 8]], "abc\t\nxyz", True),                 # any whitespace
+    ([[0, 3], [4, 7], [8, 11]], "abc def ghi", True),
+    ([[0, 10], [10, 23]], "continued across pages", False),  # past the end
+    ([[0, 3], [8, 17]], "gap between parts", False),         # a gap that is not whitespace
+    ([[0, 3], [5, 8]], "abc x xyz", False),                  # whitespace and more
+    ([[0, 6], [4, 10]], "abcdefghij", False),                # an overlap
+    ([[0, 5], [6, 9], [5, 6]], "abcde fgh", False),          # back
+    ([[1, 5]], " abcd", False),                              # not from 0, even after whitespace
+    ([[0, 4]], "abcd ", False),                              # not to the end, even before whitespace
+    ([[0, 2], [1, 1]], "ab", False),
+])
+def test_charspans_tile_across_whitespace_only(spans, orig, tiles):
+    assert DJ.charspans_tile(spans, orig) is tiles
+
+
+def test_text_records_of_the_text_set(built):
+    pset = _loaded(built, "docling_text")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.text_records(pset, walk, Q)
+    raw = pset.docling["texts"][0]
+    assert raw["orig"] == "Raw  text\xa0as read" and raw["text"] == "Raw text as read"
+    got = [(r.kind, r.locator.self_ref, r.locator.part, r.locator.page, r.text) for r in records]
+    assert got == [
+        ("text", "#/texts/0", 0, 1, raw["orig"]),
+        ("text", "#/texts/1", 0, 1, "continued "),
+        ("text", "#/texts/1", 1, 2, "across pages"),
+        ("text", "#/texts/2", 0, 1, "gap between parts"),       # not tiling: all on part 0
+        ("text", "#/texts/2", 1, 2, None),
+        ("text", "#/texts/3", 0, 1, "Température 20 °C — révision β"),
+        ("formula", "#/texts/4", 0, 1, ""),
+        ("text", "#/texts/5", 0, 1, "joined by"),                # the joining space in no record
+        ("text", "#/texts/5", 1, 2, "one space"),
+        ("text", "#/texts/6", 0, 1, "inter-"),
+        ("text", "#/texts/6", 1, 2, "national law"),
+    ]
+    assert walk.counts == {"charspan-not-tiling": 1, "empty-text": 1}
+    assert walk.trace == [("charspan-not-tiling", "#/texts/2"), ("empty-text", "#/texts/4")]
+    assert records[0].facts["text"] == "Raw text as read"
+    assert all("text" not in r.facts for r in records[1:9])
+    assert [r.facts["charspan"] for r in records[1:5]] == [[0, 10], [10, 22], [0, 3], [8, 17]]
+    assert [r.facts["charspan"] for r in records[7:]] == [[0, 9], [10, 19], [0, 6], [7, 19]]
+    first = records[1].locator
+    assert (first.bbox, first.coord_origin, first.page_box, first.rotation_applied) == (
+        (72.0, 100.0, 300.0, 80.0), "BOTTOMLEFT", "crop", 0)
+
+
+def test_item_level_facts_go_on_every_part_whole(built):
+    """Review N38: on a multi-part item, every fact but `charspan` is the item's and goes on each
+    part whole, Docling's `text` included: it counts its own characters, not `orig`'s, so it
+    cannot be cut by the parts' spans."""
+    pset = _loaded(built, "docling_text")
+    records = [r for r in DJ.text_records(pset, DJ.traverse(pset.docling), Q) if r.locator.self_ref == "#/texts/6"]
+    assert [r.text for r in records] == ["inter-", "national law"]
+    shared = [{k: v for k, v in r.facts.items() if k != "charspan"} for r in records]
+    assert shared[0] == shared[1] and shared[0]["text"] == "international law"
+
+
+def test_parts_and_gaps_rebuild_orig_exactly(built):
+    """K10.10 (GC29 (1)): the parts' texts and the whitespace gaps between their charspans
+    rebuild `orig`; a set that does not tile has the whole `orig` on part 0."""
+    pset = _loaded(built, "docling_text")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.text_records(pset, walk, Q)
+    by_ref: dict[str, list] = {}
+    for r in records:
+        by_ref.setdefault(r.locator.self_ref, []).append(r)
+    not_tiling = {ref for reason, ref in walk.trace if reason == "charspan-not-tiling"}
+    assert not_tiling == {"#/texts/2"}
+    for ref, parts in by_ref.items():
+        item = pset.docling["texts"][int(ref.rsplit("/", 1)[1])]
+        assert [p.locator.part for p in parts] == list(range(len(item["prov"])))
+        if ref in not_tiling:
+            assert [p.text for p in parts] == [item["orig"]] + [None] * (len(parts) - 1)
+            continue
+        spans = [p.facts["charspan"] for p in parts]
+        gaps = [item["orig"][a[1]:b[0]] for a, b in zip(spans, spans[1:])] + [""]
+        assert all(g == "" or g.isspace() for g in gaps)
+        assert "".join(p.text + g for p, g in zip(parts, gaps)) == item["orig"]
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_text_facts_stay_within_their_kinds_set(built, name):
+    pset = _loaded(built, name)
+    for record in DJ.text_records(pset, DJ.traverse(pset.docling), Q):
+        assert set(record.facts) <= set(DJ.TEXT_FACT_SETS[record.kind]), (name, record.kind)
+        assert {"label", "content_layer", "charspan"} <= set(record.facts)
+        assert record.locator.coord_origin == "BOTTOMLEFT" and record.locator.cell_id is None
+
+
+def test_every_label_text_records_carry_their_facts_verbatim(built):
+    pset = _loaded(built, "docling_every_label")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.text_records(pset, walk, Q)
+    assert walk.counts == {}
+    by_label = {}
+    for r in records:
+        by_label.setdefault(r.facts["label"], r)
+    assert set(by_label) == set(DJ.TEXT_LABELS)
+    assert by_label["marker"].kind == "marker_text"
+    texts = pset.docling["texts"]
+    for label, r in by_label.items():
+        item = texts[int(r.locator.self_ref.rsplit("/", 1)[1])]
+        assert r.text == item["orig"] and r.facts["meta"] == item["meta"]
+        assert r.facts["comments"] == [{"$ref": "#/texts/2", "range": [0, 1]}] == item["comments"]
+        for name in DJ.TEXT_FACTS_BY_LABEL.get(label, ()):
+            assert r.facts[name] == item[name], (label, name)
+    assert "level" not in by_label["title"].facts
+    assert by_label["section_header"].facts["level"] == 1
+    assert (by_label["list_item"].facts["enumerated"], by_label["list_item"].facts["marker"]) == (False, "-")
+    assert by_label["list_item"].facts["group"] == {"ref": "#/groups/0", "label": "list"}
+    assert by_label["list_item"].facts["groups"] == ["#/groups/0"]
+    assert by_label["code"].facts["captions"] == [{"$ref": "#/texts/6"}]
+    first_text = by_label["text"]
+    assert first_text.facts["formatting"]["bold"] is True and first_text.facts["hyperlink"] == "annex-1"
+    rich = next(r for r in records if r.text == "RICH")
+    assert rich.facts["parent"] == "#/tables/0"
+
+
+def test_an_optional_fact_is_absent_when_null_or_empty():
+    doc = _texts({"orig": "plain"})
+    item = doc["texts"][0]
+    item.update(formatting=None, hyperlink=None, meta=None, comments=[])
+    records, walk = _text_records(doc)
+    assert set(records[0].facts) == {"label", "content_layer", "charspan"}
+    assert records[0].facts == {"label": "text", "content_layer": "body", "charspan": [0, 5]}
+
+
+def test_an_item_without_provenance_gives_no_record_and_is_counted():
+    records, walk = _text_records(_texts({"orig": "kept"}, {"orig": "no place", "prov": []}))
+    assert [r.locator.self_ref for r in records] == ["#/texts/0"]
+    assert walk.trace == [("item-without-provenance", "#/texts/1")]
+
+
+def test_a_code_image_is_never_read_and_is_counted():
+    doc = F.docling_doc([F.A4], texts=[{"label": "code", "orig": "x = 1"}])
+    doc["texts"][0]["image"] = {"mimetype": "image/png", "dpi": 72, "size": {"width": 1, "height": 1},
+                                "uri": "data:image/png;base64,AAAA"}
+    records, walk = _text_records(doc)
+    assert walk.trace == [("image-not-retained", "#/texts/0")]
+    assert "image" not in records[0].facts and "data:" not in json.dumps(records[0].to_dict())
+
+
+def test_a_box_of_zero_width_or_height_is_kept():
+    records, walk = _text_records(_texts({"orig": "a", "bbox": (72.0, 700.0, 72.0, 700.0)}))
+    assert records[0].locator.bbox == (72.0, 700.0, 72.0, 700.0) and walk.counts == {}
+
+
+def test_the_page_edge_is_compared_on_the_quantum():
+    """GC29 R3: the quantized box against the page size quantized the same way, no tolerance."""
+    doc = _texts({"orig": "edge", "bbox": (0.0, 841.924, 595.2, 800.0)})
+    doc["pages"]["1"]["size"]["height"] = 841.9249
+    records, walk = _text_records(doc)
+    assert records[0].locator.bbox[1] == 841.92 and walk.counts == {}
+    doc["texts"][0]["prov"][0]["bbox"]["t"] = 841.926
+    assert _text_records(doc)[1].trace == [("bbox-outside-page", "#/texts/0")]
+
+
+def test_a_box_outside_its_page_is_kept_and_counted():
+    records, walk = _text_records(_texts({"orig": "edge", "bbox": (-3.004, 850.0, 100.0, 830.0)}))
+    assert records[0].locator.bbox == (-3.0, 850.0, 100.0, 830.0)          # quantized, not clamped
+    assert walk.trace == [("bbox-outside-page", "#/texts/0")]
+
+
+def test_a_topleft_item_box_is_flipped_with_the_page_height():
+    doc = _texts({"orig": "top"})
+    doc["texts"][0]["prov"][0]["bbox"] = {"l": 72.0, "t": 21.92, "r": 300.0, "b": 41.92,
+                                          "coord_origin": "TOPLEFT"}
+    records, walk = _text_records(doc)
+    assert records[0].locator.bbox == (72.0, 820.0, 300.0, 800.0) and walk.counts == {}
+
+
+@pytest.mark.parametrize("change,field", [
+    (lambda p: p.update(page_no=2), "texts[0].prov[0].page_no"),
+    (lambda p: p.update(page_no=0), "texts[0].prov[0].page_no"),
+    (lambda p: p.update(page_no=True), "texts[0].prov[0].page_no"),
+    (lambda p: p["bbox"].update(coord_origin="CENTER"), "texts[0].prov[0].bbox.coord_origin"),
+    (lambda p: p["bbox"].update(t=10.0, b=20.0), "texts[0].prov[0].bbox"),
+    (lambda p: p["bbox"].update(coord_origin="TOPLEFT", t=20.0, b=10.0), "texts[0].prov[0].bbox"),
+    (lambda p: p["bbox"].update(l=300.0, r=72.0), "texts[0].prov[0].bbox"),
+    (lambda p: p["bbox"].update(l="72"), "texts[0].prov[0].bbox"),
+    (lambda p: p.update(charspan=[0]), "texts[0].prov[0].charspan"),
+    (lambda p: p.update(charspan=[0, 2.0]), "texts[0].prov[0].charspan"),
+])
+def test_a_malformed_provenance_refuses_the_document(change, field):
+    doc = _texts({"orig": "ab"})
+    change(doc["texts"][0]["prov"][0])
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _text_records(doc)
+    assert (caught.value.reason, caught.value.signals["field"]) == ("perception-schema-unsupported", field)
+
+
+@pytest.mark.parametrize("value", [None, 0.0, -1.0, "595.2"])
+def test_a_page_without_a_usable_size_refuses_the_document(value):
+    doc = _texts({"orig": "ab"})
+    doc["pages"]["1"]["size"]["width"] = value
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _text_records(doc)
+    assert (caught.value.reason, caught.value.signals["field"]) == ("perception-schema-unsupported",
+                                                                    "pages.1.size.width")
+
+
+def test_text_records_of_the_geometry_set_keep_each_page_frame(built):
+    pset = _loaded(built, "docling_geometry")
+    walk = DJ.traverse(pset.docling)
+    got = [(r.locator.page, r.locator.bbox, r.locator.page_box, r.locator.rotation_applied)
+           for r in DJ.text_records(pset, walk, Q)]
+    assert got == [
+        (1, (72.0, 720.0, 300.0, 700.0), "crop", 0),
+        (1, (72.0, 650.01, 300.0, 630.01), "crop", 0),       # off the grid: quantized
+        (1, (72.0, 850.0, 300.0, 830.0), "crop", 0),         # above the page: kept
+        (2, (72.0, 500.0, 700.0, 480.0), "crop", 0),
+        (3, (72.0, 720.0, 300.0, 700.0), "crop", 90),        # /Rotate applied by Docling, recorded
+    ]
+    assert walk.trace == [("bbox-outside-page", "#/texts/2")]
+
+
+
+# --- graph cells (draft §3.3; GC21 h; GC26; GC29 (2)) -------------------------------------------
+
+def _kv(*cells, links=()) -> dict:
+    return F.docling_doc([F.A4], key_value_items=[{"cells": list(cells), "links": list(links)}])
+
+
+def _cell_records(doc: dict) -> tuple[list, DJ.Traversal]:
+    walk = DJ.traverse(doc)
+    return DJ.graph_cell_records(_pset(doc), walk, Q), walk
+
+
+def test_graph_cell_facts_are_the_keys_a_graph_cell_holds():
+    model = DJ.DOCLING_KEYS["GraphCell"]
+    keys, facts = set(model["keys"]), set(DJ.GRAPH_CELL_FACTS)
+    assert keys - facts - set(DJ.GRAPH_CELL_KEYS_USED) == set()
+    assert facts - {"parent", "charspan"} <= keys
+    assert not {"content_layer", "meta", "comments", "group", "groups"} & facts
+    assert set(DJ.GRAPH_LABELS) == {label for name in ("KeyValueItem", "FormItem")
+                                    for label in DJ.DOCLING_KEYS[name]["match"]["label"]}
+
+
+def test_every_label_graph_cells_emit_every_declared_fact(built):
+    pset = _loaded(built, "docling_every_label")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.graph_cell_records(pset, walk, Q)
+    got = [(r.kind, r.locator.self_ref, r.locator.cell_id, r.locator.part, r.text) for r in records]
+    assert got == [("graph_cell", "#/key_value_items/0", 0, 0, "Ref"),
+                   ("graph_cell", "#/key_value_items/0", 1, 0, "A- 1"),
+                   ("graph_cell", "#/form_items/0", 0, 0, ""),
+                   ("graph_cell", "#/form_items/1", 0, 0, "Signed"),
+                   ("graph_cell", "#/form_items/1", 1, 0, "yes")]
+    assert walk.trace == [("empty-text", "#/form_items/0", {"cell_id": 0})]
+    assert set().union(*(r.facts for r in records)) == set(DJ.GRAPH_CELL_FACTS)
+    assert records[1].facts == {"label": "value", "parent": "#/key_value_items/0", "charspan": [0, 4],
+                                "text": "A-1", "item_ref": {"$ref": "#/texts/19"}}
+    assert records[0].facts == {"label": "key", "parent": "#/key_value_items/0", "charspan": [0, 3]}
+    item_ref = records[1].facts["item_ref"]["$ref"]
+    assert pset.docling["texts"][int(item_ref.rsplit("/", 1)[1])]["label"] == "field_value"
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_graph_cell_facts_stay_within_their_set(built, name):
+    pset = _loaded(built, name)
+    for record in DJ.graph_cell_records(pset, DJ.traverse(pset.docling), Q):
+        assert set(record.facts) <= set(DJ.GRAPH_CELL_FACTS) and record.locator.cell_id is not None
+
+
+def test_a_cell_without_provenance_is_counted_once_with_its_cell_id():
+    records, walk = _cell_records(_kv({"label": "key", "cell_id": 0, "text": "K", "page": 1},
+                                      {"label": "value", "cell_id": 7, "text": "V"}))
+    assert [r.locator.cell_id for r in records] == [0]
+    assert walk.trace == [("item-without-provenance", "#/key_value_items/0", {"cell_id": 7})]
+
+
+def test_a_topleft_cell_box_is_flipped_and_an_outside_one_counted():
+    doc = _kv({"label": "key", "cell_id": 0, "text": "K", "page": 1},
+              {"label": "value", "cell_id": 1, "text": "V", "page": 1, "bbox": (72.0, 850.0, 90.0, 830.0)})
+    doc["key_value_items"][0]["graph"]["cells"][0]["prov"]["bbox"] = {
+        "l": 72.0, "t": 21.92, "r": 90.0, "b": 41.92, "coord_origin": "TOPLEFT"}
+    records, walk = _cell_records(doc)
+    assert [r.locator.bbox for r in records] == [(72.0, 820.0, 90.0, 800.0), (72.0, 850.0, 90.0, 830.0)]
+    assert walk.trace == [("bbox-outside-page", "#/key_value_items/0", {"cell_id": 1})]
+
+
+def test_a_cell_charspan_that_does_not_tile_keeps_the_whole_text():
+    records, walk = _cell_records(_kv({"label": "key", "cell_id": 3, "text": "Ref", "page": 1,
+                                       "charspan": (0, 2)}))
+    assert records[0].text == "Ref" and records[0].facts["charspan"] == [0, 2]
+    assert walk.trace == [("charspan-not-tiling", "#/key_value_items/0", {"cell_id": 3})]
+
+
+@pytest.mark.parametrize("change,field", [
+    (lambda c: c.update(cell_id="0"), "key_value_items[0].graph.cells[0].cell_id"),
+    (lambda c: c.update(cell_id=True), "key_value_items[0].graph.cells[0].cell_id"),
+    (lambda c: c.update(orig=None), "key_value_items[0].graph.cells[0].orig"),
+    (lambda c: c["prov"].update(charspan=[0]), "key_value_items[0].graph.cells[0].prov.charspan"),
+    (lambda c: c["prov"].update(page_no=2), "key_value_items[0].graph.cells[0].prov.page_no"),
+    (lambda c: c["prov"]["bbox"].update(l=90.0, r=72.0), "key_value_items[0].graph.cells[0].prov.bbox"),
+    (lambda c: c.update(prov=[]), "key_value_items[0].graph.cells[0].prov"),
+])
+def test_a_malformed_cell_refuses_the_document(change, field):
+    doc = _kv({"label": "key", "cell_id": 0, "text": "K", "page": 1})
+    change(doc["key_value_items"][0]["graph"]["cells"][0])
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _cell_records(doc)
+    assert (caught.value.reason, caught.value.signals["field"]) == ("perception-schema-unsupported", field)
+
+
+@pytest.mark.parametrize("change,field,declared", [
+    (lambda g: g["cells"][1].update(cell_id=0), "key_value_items[0].graph.cells[1].cell_id", 0),
+    (lambda g: g["links"][0].update(source_cell_id=5), "key_value_items[0].graph.links[0].source_cell_id", 5),
+    (lambda g: g["links"][0].update(target_cell_id=9), "key_value_items[0].graph.links[0].target_cell_id", 9),
+])
+def test_a_duplicate_cell_id_or_a_link_naming_no_cell_refuses_the_document(change, field, declared):
+    doc = _kv({"label": "key", "cell_id": 0, "text": "K", "page": 1},
+              {"label": "value", "cell_id": 1, "text": "V", "page": 1}, links=[("to_value", 0, 1)])
+    change(doc["key_value_items"][0]["graph"])
+    for build in (_cell_records, _item_records):
+        with pytest.raises(DJ.PerceptionRefused) as caught:
+            build(doc)
+        assert caught.value.reason == "perception-unknown-field"
+        assert caught.value.signals == {"input": "docling", "field": field, "declared": declared}
+
+
+def test_a_link_to_a_cell_of_another_graph_names_no_cell_of_its_own():
+    doc = F.docling_doc([F.A4], key_value_items=[{"cells": [{"label": "key", "cell_id": 0, "page": 1}],
+                                                  "links": [("to_value", 0, 5)]}],
+                        form_items=[{"cells": [{"label": "value", "cell_id": 5, "page": 1}]}])
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _cell_records(doc)
+    assert (caught.value.reason, caught.value.signals["field"]) == (
+        "perception-unknown-field", "key_value_items[0].graph.links[0].target_cell_id")
+
+
+@pytest.mark.parametrize("value", ["1", True, None, 1.0])
+def test_a_link_end_that_is_not_an_integer_is_a_wrong_kind(value):
+    doc = _kv({"label": "key", "cell_id": 1, "text": "K", "page": 1}, links=[("to_value", 1, 1)])
+    doc["key_value_items"][0]["graph"]["links"][0]["source_cell_id"] = value
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _cell_records(doc)
+    assert caught.value.reason == "perception-schema-unsupported"
+    assert caught.value.signals == {"input": "docling", "declared": value,
+                                    "field": "key_value_items[0].graph.links[0].source_cell_id"}
+
+
+def test_one_cell_id_in_two_graphs_is_not_a_duplicate():
+    doc = F.docling_doc([F.A4], key_value_items=[{"cells": [{"label": "key", "cell_id": 0, "page": 1}]}],
+                        form_items=[{"cells": [{"label": "value", "cell_id": 0, "page": 1}]}])
+    records, walk = _cell_records(doc)
+    assert [(r.locator.self_ref, r.locator.cell_id) for r in records] == [
+        ("#/key_value_items/0", 0), ("#/form_items/0", 0)]
+
+
+# --- key-value, form and field items (draft §3.3; GC21 e, f, j; GC32 (1)) ------------------------
+
+ITEM_MODELS = {"key_value_region": "KeyValueItem", "form": "FormItem",
+               "field_region": "FieldRegionItem", "field_item": "FieldItem"}
+
+
+def _item_records(doc: dict) -> tuple[list, DJ.Traversal]:
+    walk = DJ.traverse(doc)
+    return DJ.field_item_records(_pset(doc), walk, Q), walk
+
+
+def _fields(doc: dict, region: dict | None = None, item: dict | None = None) -> dict:
+    """`doc` with one field region holding one field item, read after its other body children."""
+    doc["field_regions"] = [{"self_ref": "#/field_regions/0", "parent": {"$ref": "#/body"},
+                             "children": [{"$ref": "#/field_items/0"}], "content_layer": "body",
+                             "label": "field_region", "prov": [F._prov_entry(1, F.DEFAULT_BOX, (0, 0))],
+                             **(region or {})}]
+    doc["field_items"] = [{"self_ref": "#/field_items/0", "parent": {"$ref": "#/field_regions/0"},
+                           "children": [], "content_layer": "body", "label": "field_item",
+                           "prov": [F._prov_entry(1, F.DEFAULT_BOX, (0, 0))], **(item or {})}]
+    doc["body"]["children"].append({"$ref": "#/field_regions/0"})
+    return doc
+
+
+def test_every_key_of_an_item_model_is_a_fact_or_has_a_declared_use():
+    derived = {"group", "groups", "links"}                    # from the path, and from graph.links
+    for label, name in ITEM_MODELS.items():
+        model = DJ.DOCLING_KEYS[name]
+        assert (model["extra"], list(model["match"]["label"])) == ("forbid", [label])
+        facts, keys = set(DJ.ITEM_FACT_SETS[label]), set(model["keys"])
+        assert keys - facts - set(DJ.ITEM_KEYS_USED) == set(), label
+        assert facts - derived - keys == set(), label
+        assert not {"charspan", "text", "orig"} & facts, label
+    assert set(DJ.ITEM_FACT_SETS) == set(ITEM_MODELS) > set(DJ.GRAPH_LABELS)
+    assert {DJ.RECORD_KIND[label] for label in ITEM_MODELS} == set(ITEM_MODELS)
+    assert not set(ITEM_MODELS) & set(DJ.TEXT_LABELS)
+
+
+def test_every_label_items_give_a_record_per_part_then_their_cells(built):
+    pset = _loaded(built, "docling_every_label")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.field_item_records(pset, walk, Q)
+    got = [(r.kind, r.locator.self_ref, r.locator.part, r.locator.cell_id, r.text) for r in records]
+    assert got == [("key_value_region", "#/key_value_items/0", 0, None, None),
+                   ("graph_cell", "#/key_value_items/0", 0, 0, "Ref"),
+                   ("graph_cell", "#/key_value_items/0", 0, 1, "A- 1"),
+                   ("form", "#/form_items/0", 0, None, None),
+                   ("graph_cell", "#/form_items/0", 0, 0, ""),
+                   ("key_value_region", "#/key_value_items/1", 0, None, None),      # in form 0's group
+                   ("form", "#/form_items/1", 0, None, None),
+                   ("graph_cell", "#/form_items/1", 0, 0, "Signed"),
+                   ("graph_cell", "#/form_items/1", 0, 1, "yes"),
+                   ("field_region", "#/field_regions/1", 0, None, None),
+                   ("field_item", "#/field_items/1", 0, None, None),
+                   ("field_region", "#/field_regions/0", 0, None, None),
+                   ("field_item", "#/field_items/0", 0, None, None)]
+    assert walk.trace == [("empty-text", "#/form_items/0", {"cell_id": 0})]
+    doc = pset.docling
+    kv, form, region, field = (next(r for r in records if r.locator.self_ref == f"#/{name}/0")
+                               for name in ("key_value_items", "form_items", "field_regions", "field_items"))
+    for record, item in ((kv, doc["key_value_items"][0]), (form, doc["form_items"][0]),
+                         (region, doc["field_regions"][0]), (field, doc["field_items"][0])):
+        assert record.facts["meta"] == item["meta"] and record.facts["comments"] == item["comments"]
+        assert record.facts["content_layer"] == "body" and record.locator.coord_origin == "BOTTOMLEFT"
+        assert set(record.facts) <= set(DJ.ITEM_FACT_SETS[record.kind])
+    assert kv.facts["links"] == doc["key_value_items"][0]["graph"]["links"] == [
+        {"label": "to_value", "source_cell_id": 0, "target_cell_id": 1}]
+    assert kv.facts["captions"] == doc["key_value_items"][0]["captions"]
+    assert "links" not in form.facts                                   # an empty graph.links
+    assert field.facts["parent"] == "#/field_regions/0"
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_item_facts_stay_within_their_kinds_set(built, name):
+    pset = _loaded(built, name)
+    for record in DJ.field_item_records(pset, DJ.traverse(pset.docling), Q):
+        if record.kind != "graph_cell":
+            assert set(record.facts) <= set(DJ.ITEM_FACT_SETS[record.kind]), (name, record.kind)
+            assert record.text is None and record.locator.cell_id is None
+
+
+def test_an_item_gives_one_record_per_part_with_the_same_facts():
+    doc = F.docling_doc([F.A4, F.A4], key_value_items=[{"prov": [{"page": 1}, {"page": 2}]}])
+    records, walk = _item_records(doc)
+    assert [(r.locator.page, r.locator.part, r.text) for r in records] == [(1, 0, None), (2, 1, None)]
+    assert records[0].facts == records[1].facts == {"label": "key_value_region", "content_layer": "body"}
+    assert walk.trace == []
+
+
+def test_an_item_without_provenance_is_counted_and_its_cells_still_read():
+    doc = _fields(_kv({"label": "key", "cell_id": 0, "text": "K", "page": 1}), item={"prov": []})
+    doc["key_value_items"][0]["prov"] = []
+    records, walk = _item_records(doc)
+    assert [(r.kind, r.locator.cell_id) for r in records] == [("graph_cell", 0), ("field_region", None)]
+    assert walk.trace == [("item-without-provenance", "#/key_value_items/0"),
+                          ("item-without-provenance", "#/field_items/0")]
+
+
+def test_an_item_image_is_never_read_and_is_counted():
+    doc = F.docling_doc([F.A4], form_items=[{}])
+    doc["form_items"][0]["image"] = {"mimetype": "image/png", "dpi": 72, "size": {"width": 1, "height": 1},
+                                     "uri": "data:image/png;base64,AAAA"}
+    records, walk = _item_records(doc)
+    assert walk.trace == [("image-not-retained", "#/form_items/0")]
+    assert [r.kind for r in records] == ["form"] and "data:" not in json.dumps(records[0].to_dict())
+
+
+def test_an_item_box_outside_its_page_is_kept_and_counted():
+    records, walk = _item_records(_fields(F.docling_doc([F.A4]),
+                                          item={"prov": [F._prov_entry(1, (72.0, 850.0, 90.0, 830.0), (0, 0))]}))
+    assert [r.locator.bbox for r in records][1] == (72.0, 850.0, 90.0, 830.0)
+    assert walk.trace == [("bbox-outside-page", "#/field_items/0")]
+
+
+@pytest.mark.parametrize("change,field", [
+    (lambda p: p.update(page_no=2), "field_items[0].prov[0].page_no"),
+    (lambda p: p["bbox"].update(l=90.0, r=72.0), "field_items[0].prov[0].bbox"),
+    (lambda p: p["bbox"].update(coord_origin="CENTRE"), "field_items[0].prov[0].bbox.coord_origin"),
+])
+def test_a_malformed_item_provenance_refuses_the_document(change, field):
+    doc = _fields(F.docling_doc([F.A4]))
+    change(doc["field_items"][0]["prov"][0])
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _item_records(doc)
+    assert (caught.value.reason, caught.value.signals["field"]) == ("perception-schema-unsupported", field)
+
+
+# --- K10.7 in the reverse direction (GC29 R2; GC32) ----------------------------------------------
+
+def test_every_label_emits_every_declared_fact_of_each_text_and_item_kind(built):
+    """Each fact a kind's set declares is emitted by at least one record of that kind."""
+    pset = _loaded(built, "docling_every_label")
+    walk = DJ.traverse(pset.docling)
+    records = (DJ.text_records(pset, walk, Q) + DJ.field_item_records(pset, walk, Q) + DJ.table_records(pset, walk, Q)
+               + DJ.picture_records(pset, walk, Q))
+    emitted: dict[str, set] = {}
+    for record in records:
+        emitted.setdefault(record.kind, set()).update(record.facts)
+    declared = DJ.DoclingJsonAdapter.fact_sets
+    assert {kind: set(facts) - emitted.get(kind, set()) for kind, facts in declared.items()} == {
+        kind: set() for kind in declared}
+    assert {kind: emitted[kind] - set(declared[kind]) for kind in emitted} == {kind: set() for kind in emitted}
+
+
+def test_the_nested_items_of_every_label_carry_their_path_and_docling_text(built):
+    pset = _loaded(built, "docling_every_label")
+    walk = DJ.traverse(pset.docling)
+    doc = pset.docling
+    group = doc["form_items"][1]["parent"]["$ref"]
+    listed = next(t for t in doc["texts"] if t["label"] == "list_item" and t["orig"] != "LIST_ITEM")
+    nested = [r for r in (DJ.text_records(pset, walk, Q) + DJ.field_item_records(pset, walk, Q)
+                          + DJ.table_records(pset, walk, Q) + DJ.picture_records(pset, walk, Q))
+              if r.kind not in ("graph_cell", "cell") and r.facts.get("group", {}).get("ref") in (group, listed["parent"]["$ref"])]
+    assert sorted(r.kind for r in nested) == sorted(
+        [DJ.RECORD_KIND[label] for label in DJ.TEXT_LABELS] + ["key_value_region", "form",
+                                                               "field_region", "field_item", "table", "picture"])
+    for record in nested:
+        parent = "#/field_regions/1" if record.kind == "field_item" else "#/form_items/0"
+        inner = ({"ref": listed["parent"]["$ref"], "label": "list"} if record.kind == "list_item"
+                 else {"ref": group, "label": "form_area"})
+        assert record.facts["parent"] == parent and record.facts["group"] == inner, record.kind
+        assert record.facts["groups"] == [inner["ref"]], record.kind
+        if record.kind in DJ.TEXT_FACT_SETS:
+            assert record.text.endswith(" co- operation") and record.facts["text"].endswith(" cooperation")
+            assert record.facts["formatting"] == F.FORMATTING and record.facts["hyperlink"] == "annex-2"
+    form = next(r for r in nested if r.kind == "form")
+    assert form.facts["links"] == [{"label": "to_value", "source_cell_id": 0, "target_cell_id": 1}]
+
+
+# --- every record, in reading order (draft §3.2-§3.3; K10.7, K10.8) -----------------------------
+
+def _read(doc: dict) -> tuple[list, DJ.Traversal]:
+    walk = DJ.traverse(doc)
+    return DJ.read_records(_pset(doc), walk, Q), walk
+
+
+def test_each_list_allows_the_labels_of_its_own_models():
+    assert set(DJ.LIST_LABELS) == set(DJ.ITEM_LISTS)
+    assert set(DJ.LIST_LABELS["texts"]) == set(DJ.TEXT_LABELS)
+    assert {name: set(labels) for name, labels in DJ.LIST_LABELS.items() if name != "texts"} == {
+        "pictures": {"picture", "chart"}, "tables": {"table", "document_index"},
+        "key_value_items": {"key_value_region"}, "form_items": {"form"},
+        "field_regions": {"field_region"}, "field_items": {"field_item"}}
+    every = [label for labels in DJ.LIST_LABELS.values() for label in labels]
+    assert len(every) == len(set(every)) and set(every) == set(DJ.RECORD_KIND)
+
+
+@pytest.mark.parametrize("where,label", [
+    ("texts", "grading_scale"), ("texts", "table"), ("texts", "key_value_region"),
+    ("pictures", "text"), ("tables", "picture"), ("key_value_items", "form"),
+    ("form_items", "key_value_region"), ("field_regions", "field_item"), ("field_items", "text"),
+])
+def test_a_label_its_own_list_does_not_allow_is_unmapped_and_read_by_no_builder(where, label):
+    doc = _fields(F.docling_doc([F.A4], texts=[{"label": "text", "orig": "kept"}], pictures=[{}],
+                                tables=[{"num_rows": 0, "num_cols": 0}], key_value_items=[{}], form_items=[{}]))
+    item = doc[where][0]
+    item["label"] = label
+    DJ.check_docling_keys(doc)                                # not refused at load (GC22 (2))
+    records, walk = _read(doc)
+    assert item["self_ref"] not in {r.locator.self_ref for r in records}
+    assert walk.trace == [("unmapped-label", item["self_ref"])]
+    for build in (DJ.text_records, DJ.graph_cell_records, DJ.field_item_records, DJ.table_records,
+                  DJ.picture_records):
+        walk = DJ.traverse(doc)
+        assert item["self_ref"] not in {r.locator.self_ref for r in build(_pset(doc), walk, Q)}
+
+
+def test_a_text_without_a_label_is_unmapped_and_given_no_default():
+    """Review N28 (a): the key check accepts it, since the pin gives seven text models a constant
+    `label` with a default; no default is filled in (GC29 R2), so it is `unmapped-label`.
+    docling-core reads the same item as a TitleItem, label `title` (G2_prep R10)."""
+    doc = F.docling_doc([F.A4], texts=[{"label": "text", "orig": "no label"}])
+    del doc["texts"][0]["label"]
+    DJ.check_docling_keys(doc)
+    records, walk = _read(doc)
+    assert records == [] and walk.trace == [("unmapped-label", "#/texts/0")]
+
+
+def test_records_follow_reading_order_across_kinds_and_parts_precede_cells():
+    doc = F.docling_doc([F.A4, F.A4],
+                        texts=[{"label": "title", "orig": "T", "order": 1},
+                               {"label": "text", "orig": "after the form", "order": 4}],
+                        key_value_items=[{"order": 2, "prov": [{"page": 1}, {"page": 2}],
+                                          "cells": [{"label": "key", "cell_id": 4, "text": "K", "page": 1}]}],
+                        form_items=[{"order": 3, "cells": [{"label": "value", "cell_id": 0, "text": "V", "page": 2}]}])
+    records, walk = _read(doc)
+    got = [(r.kind, r.locator.self_ref, r.locator.part, r.locator.cell_id) for r in records]
+    assert got == [("title", "#/texts/0", 0, None),
+                   ("key_value_region", "#/key_value_items/0", 0, None),
+                   ("key_value_region", "#/key_value_items/0", 1, None),
+                   ("graph_cell", "#/key_value_items/0", 0, 4),
+                   ("form", "#/form_items/0", 0, None),
+                   ("graph_cell", "#/form_items/0", 0, 0),
+                   ("text", "#/texts/1", 0, None)]
+    assert walk.trace == []
+
+
+def test_every_item_gives_records_or_a_counted_skip_and_none_is_emitted_twice():
+    """K10.8 on what the builders read today: items = records + counted skips."""
+    texts = [{"label": label, "orig": label} for label in DJ.TEXT_LABELS]
+    texts += [{"label": "text", "orig": "no place", "prov": []}, {"label": "text", "orig": "lost", "orphan": True},
+              {"label": "grading_scale", "orig": "G"}]
+    doc = _fields(F.docling_doc([F.A4], texts=texts, form_items=[{"cells": [{"label": "key", "cell_id": 0, "page": 1}]}],
+                                key_value_items=[{"prov": []}], pictures=[{"label": "chart"}, {"prov": []}],
+                                tables=[{"num_rows": 1, "num_cols": 1, "cells": [
+                                    {"row": 0, "col": 0, "text": "c", "bbox": F.topleft(F.DEFAULT_BOX, F.A4[1])}]}]))
+    records, walk = _read(doc)
+    emitted = {r.locator.self_ref for r in records}
+    skipped = {entry[1] for entry in walk.trace}
+    every = {item["self_ref"] for name in DJ.ITEM_LISTS for item in doc.get(name) or ()}
+    assert every <= emitted | skipped
+    assert walk.counts == {"item-without-provenance": 3, "orphan-item": 1, "unmapped-label": 1,
+                           "empty-text": 1}                   # the form's cell has no text: kept, counted
+    keys = [(r.kind, r.locator.self_ref, r.locator.part, r.locator.cell_id, r.locator.row, r.locator.col)
+            for r in records]
+    assert len(keys) == len(set(keys))
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_the_dispatcher_gives_what_the_builders_give(built, name):
+    pset = _loaded(built, name)
+    records = DJ.read_records(pset, DJ.traverse(pset.docling), Q)
+    alone = (DJ.text_records(pset, DJ.traverse(pset.docling), Q)
+             + DJ.field_item_records(pset, DJ.traverse(pset.docling), Q)
+             + DJ.table_records(pset, DJ.traverse(pset.docling), Q)
+             + DJ.picture_records(pset, DJ.traverse(pset.docling), Q))
+    dump = lambda rs: sorted(json.dumps(r.to_dict(), sort_keys=True) for r in rs)  # noqa: E731
+    assert dump(records) == dump(alone) and records, name
+
+
+# --- tables and their cells (draft §3.5; FREEZE_S2 :31, K10.11; GC21; GC35) ---------------------
+
+def _table_records(doc: dict) -> tuple[list, DJ.Traversal]:
+    walk = DJ.traverse(doc)
+    return DJ.table_records(_pset(doc), walk, Q), walk
+
+
+def _table(*cells, rows=2, cols=2, **spec) -> dict:
+    """One table on an A4 page; each cell spec gets a TOPLEFT box inside the table unless it says."""
+    box = F.topleft(F.DEFAULT_BOX, F.A4[1])
+    return F.docling_doc([F.A4], tables=[{"num_rows": rows, "num_cols": cols, **spec,
+                                          "cells": [{"bbox": box, **c} for c in cells]}])
+
+
+def _two_by_two() -> dict:
+    return _table({"row": 0, "col": 0, "text": "a"}, {"row": 1, "col": 1, "text": "b"})
+
+
+def test_every_key_of_a_table_model_is_a_fact_or_has_a_declared_use():
+    item, data = DJ.DOCLING_KEYS["TableItem"], DJ.DOCLING_KEYS["TableData"]
+    derived = {"group", "groups", "num_rows", "num_cols", "orientation", "n_cells", "uncovered", "overcovered"}
+    facts, keys = set(DJ.TABLE_FACTS), set(item["keys"])
+    assert DJ.TABLE_FACTS[-3:] == ("n_cells", "uncovered", "overcovered") and len(set(DJ.TABLE_FACTS)) == 17
+    assert keys - facts - set(DJ.TABLE_KEYS_USED) == set() and facts - derived - keys == set()
+    assert set(data["keys"]) == {"num_rows", "num_cols", "orientation"} | set(DJ.TABLE_DATA_KEYS_USED)
+    for name in ("TableCell", "RichTableCell"):
+        assert set(DJ.DOCLING_KEYS[name]["keys"]) - set(DJ.CELL_FACTS) - set(DJ.CELL_KEYS_USED) == set(), name
+    assert set(DJ.CELL_FACTS) == (set(DJ.DOCLING_KEYS["RichTableCell"]["keys"]) - set(DJ.CELL_KEYS_USED))
+    assert set(DJ.TABLE_LABELS) == set(DJ.LIST_LABELS["tables"])
+    assert {DJ.RECORD_KIND[label] for label in DJ.TABLE_LABELS} == {"table"}
+
+
+def test_table_records_of_the_tables_set(built):
+    pset = _loaded(built, "docling_tables")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.table_records(pset, walk, Q)
+    got = [(r.kind, r.locator.self_ref, r.locator.page, r.locator.part, r.locator.row, r.locator.col, r.text)
+           for r in records]
+    assert got == [("table", "#/tables/0", 1, 0, None, None, None),
+                   ("cell", "#/tables/0", 1, 0, 0, 0, "Group"), ("cell", "#/tables/0", 1, 0, 0, 2, "Unit"),
+                   ("cell", "#/tables/0", 1, 0, 1, 0, "Item"), ("cell", "#/tables/0", 1, 0, 1, 1, "12"),
+                   ("cell", "#/tables/0", 1, 0, 1, 2, "mm"), ("cell", "#/tables/0", 1, 0, 2, 0, "Total"),
+                   ("cell", "#/tables/0", 1, 0, 2, 2, "mm"),
+                   ("table", "#/tables/1", 1, 0, None, None, None),
+                   ("table", "#/tables/2", 2, 0, None, None, None), ("cell", "#/tables/2", 2, 0, 0, 0, "page two"),
+                   ("table", "#/tables/3", 2, 0, None, None, None),
+                   ("cell", "#/tables/3", 2, 0, 0, 0, "spans both"), ("cell", "#/tables/3", 2, 0, 0, 1, "second"),
+                   ("table", "#/tables/4", 2, 0, None, None, None)]
+    assert walk.trace == [("item-without-provenance", "#/tables/4",                    # N41: no box
+                           {"row": 0, "col": 0, "ref": {"$ref": "#/groups/0"}})]
+    first, empty, twice, rich = records[0], records[8], records[11], records[14]
+    assert first.facts == {"label": "table", "content_layer": "body", "num_rows": 3, "num_cols": 3,
+                           "orientation": "rot_0", "n_cells": 7, "uncovered": 1, "overcovered": 0}
+    assert (empty.facts["n_cells"], empty.facts["uncovered"], empty.facts["overcovered"]) == (0, 4, 0)
+    assert (twice.facts["n_cells"], twice.facts["uncovered"], twice.facts["overcovered"]) == (2, 0, 1)   # N40
+    assert (rich.facts["n_cells"], rich.facts["uncovered"], rich.facts["overcovered"]) == (1, 0, 0)
+    assert first.locator.bbox == (72.0, 720.0, 500.0, 600.0)
+    assert records[1].locator.bbox == (72.0, 720.0, 350.0, 700.0)              # TOPLEFT, converted
+    assert records[1].facts == {"row_span": 1, "col_span": 2, "end_row_offset_idx": 1, "end_col_offset_idx": 2,
+                                "column_header": True, "row_header": False, "row_section": False,
+                                "fillable": False}
+    assert records[6].facts["row_section"] is True and records[3].facts["row_header"] is True
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_table_and_cell_facts_stay_within_their_sets(built, name):
+    pset = _loaded(built, name)
+    for record in DJ.table_records(pset, DJ.traverse(pset.docling), Q):
+        allowed = DJ.TABLE_FACTS if record.kind == "table" else DJ.CELL_FACTS
+        assert set(record.facts) <= set(allowed), (name, record.kind)
+        assert record.locator.coord_origin == "BOTTOMLEFT" and record.locator.self_ref.startswith("#/tables/")
+        assert (record.locator.row is None) == (record.kind == "table")
+
+
+def test_every_label_tables_carry_their_facts_verbatim(built):
+    pset = _loaded(built, "docling_every_label")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.table_records(pset, walk, Q)
+    doc = pset.docling
+    tables = {r.locator.self_ref: r for r in records if r.kind == "table"}
+    first, index = tables["#/tables/0"], tables["#/tables/1"]
+    for name in ("captions", "references", "footnotes", "annotations", "meta", "comments"):
+        assert first.facts[name] == doc["tables"][0][name], name
+    assert (index.kind, index.facts["label"], index.facts["n_cells"]) == ("table", "document_index", 0)
+    rich = next(r for r in records if r.kind == "cell" and "ref" in r.facts)
+    assert rich.facts["ref"] == {"$ref": "#/texts/33"} and rich.text == "RICH"
+    assert pset.docling["texts"][33]["orig"] == "RICH"
+    assert walk.trace == [("deprecated-annotations", "#/tables/0")]
+
+
+def test_a_table_without_provenance_is_counted_once_with_its_cells():
+    doc = _table({"row": 0, "col": 0, "text": "a"}, {"row": 1, "col": 0, "text": "b", "bbox": None}, prov=[])
+    records, walk = _table_records(doc)
+    assert records == [] and walk.trace == [("item-without-provenance", "#/tables/0", {"n_cells": 2})]
+
+
+def test_a_table_on_two_provenance_parts_refuses_the_document():
+    doc = F.docling_doc([F.A4, F.A4], tables=[{"num_rows": 1, "num_cols": 1, "prov": [{"page": 1}, {"page": 2}]}])
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _table_records(doc)
+    assert (caught.value.reason, caught.value.signals["field"]) == ("perception-schema-unsupported", "tables[0].prov")
+
+
+def test_a_cell_without_a_box_is_counted_and_an_empty_cell_is_kept():
+    doc = _table({"row": 0, "col": 0, "text": ""}, {"row": 1, "col": 1, "text": "b", "bbox": None})
+    records, walk = _table_records(doc)
+    assert [(r.kind, r.locator.row, r.text) for r in records] == [("table", None, None), ("cell", 0, "")]
+    assert walk.trace == [("item-without-provenance", "#/tables/0", {"row": 1, "col": 1, "ref": None})]
+    assert records[0].facts["uncovered"] == 2                # covered by the boxless cell: it exists
+
+
+def test_a_cell_box_outside_its_page_is_kept_and_counted_with_its_position():
+    doc = _table({"row": 0, "col": 1, "text": "high", "bbox": (72.0, -9.0, 90.0, 0.0)}, rows=1)
+    records, walk = _table_records(doc)
+    assert records[1].locator.bbox == (72.0, 850.92, 90.0, 841.92)
+    assert walk.trace == [("bbox-outside-page", "#/tables/0", {"row": 0, "col": 1})]
+
+
+def test_a_span_that_is_not_written_is_not_checked():
+    doc = _two_by_two()
+    del doc["tables"][0]["data"]["table_cells"][0]["row_span"]
+    records, walk = _table_records(doc)
+    assert "row_span" not in records[1].facts and walk.trace == []
+
+
+def test_a_table_image_is_never_read_and_is_counted():
+    doc = _two_by_two()
+    doc["tables"][0]["image"] = {"mimetype": "image/png", "dpi": 72, "size": {"width": 1, "height": 1},
+                                 "uri": "data:image/png;base64,AAAA"}
+    records, walk = _table_records(doc)
+    assert walk.trace == [("image-not-retained", "#/tables/0")]
+    assert "data:" not in json.dumps([r.to_dict() for r in records])
+
+
+def _cell(doc: dict, index: int = 0) -> dict:
+    return doc["tables"][0]["data"]["table_cells"][index]
+
+
+@pytest.mark.parametrize("change,field,declared", [
+    (lambda d: _cell(d).update(start_row_offset_idx=True), "table_cells[0].start_row_offset_idx", True),
+    (lambda d: _cell(d).update(start_col_offset_idx="0"), "table_cells[0].start_col_offset_idx", "0"),
+    (lambda d: _cell(d).update(start_row_offset_idx=-1), "table_cells[0].start_row_offset_idx", -1),
+    (lambda d: _cell(d).update(end_row_offset_idx=0), "table_cells[0].end_row_offset_idx", 0),
+    (lambda d: _cell(d, 1).update(end_col_offset_idx=3), "table_cells[1].end_col_offset_idx", 3),
+    (lambda d: _cell(d).update(row_span=2), "table_cells[0].row_span", 2),
+    (lambda d: _cell(d).update(col_span=1.0), "table_cells[0].col_span", 1.0),
+    (lambda d: _cell(d).update(text=None), "table_cells[0].text", None),
+    (lambda d: d["tables"][0]["data"].pop("num_rows"), "num_rows", None),
+    (lambda d: d["tables"][0]["data"].update(num_cols=-1), "num_cols", -1),
+    (lambda d: _cell(d)["bbox"].update(t=30.0, b=10.0), "table_cells[0].bbox", None),
+    (lambda d: _cell(d)["bbox"].update(coord_origin="CENTRE"), "table_cells[0].bbox.coord_origin", "CENTRE"),
+])
+def test_a_malformed_table_refuses_the_document(change, field, declared):
+    doc = _two_by_two()
+    change(doc)
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _table_records(doc)
+    assert caught.value.reason == "perception-schema-unsupported"
+    assert caught.value.signals["field"] == f"tables[0].data.{field}"
+    if declared is not None:
+        assert caught.value.signals["declared"] == declared
+
+
+def test_a_malformed_cell_of_a_table_without_provenance_still_refuses():
+    doc = _two_by_two()
+    doc["tables"][0]["prov"] = []
+    _cell(doc).update(end_row_offset_idx=5)
+    with pytest.raises(DJ.PerceptionRefused):
+        _table_records(doc)
+
+
+# A table's shape in S1's scan output (review gc32_gc37 N40, run A): S4's `syn_S05s_office_s20`
+# at seed 20, `tables[1]`, Docling artefact 25b44b519e0c2278. Offsets copied in Docling's order as
+# (row, col, col_span); every row_span is 1; the texts are not copied. Position (4, 1) is covered
+# by cell 0 (row 4, columns 0–1) and by cell 4; (1, 0) and (2, 4) are covered by none.
+RUN_A_TABLE = [(4, 0, 2), (3, 0, 1), (2, 0, 1), (0, 0, 1), (4, 1, 1), (3, 1, 1), (2, 1, 1), (1, 1, 1),
+               (0, 1, 1), *[(row, col, 1) for col in range(2, 9) for row in (4, 3, 2, 1, 0)
+                            if (row, col) != (2, 4)]]
+
+
+def test_a_scanned_tables_shape_with_a_position_covered_twice_is_read_whole():
+    assert len(RUN_A_TABLE) == 43
+    doc = _table(*({"row": r, "col": c, "col_span": s, "text": f"r{r}c{c}"} for r, c, s in RUN_A_TABLE),
+                 rows=5, cols=9)
+    records, walk = _table_records(doc)
+    table, cells = records[0], records[1:]
+    assert walk.trace == [] and len(cells) == 43                           # K10.11: one record per cell
+    assert [(c.locator.row, c.locator.col) for c in cells] == [(r, c) for r, c, _ in RUN_A_TABLE]
+    assert (table.facts["n_cells"], table.facts["uncovered"], table.facts["overcovered"]) == (43, 2, 1)
+    assert cells[0].facts["end_col_offset_idx"] == 2 and cells[4].text == "r4c1"
+
+
+@pytest.mark.parametrize("cells,uncovered,overcovered", [
+    ([(0, 0, 1, 1), (0, 0, 1, 1)], 3, 1),                                  # two cells, one position
+    ([(0, 0, 1, 1), (0, 0, 1, 1), (0, 0, 1, 1)], 3, 1),                    # three cells: counted once
+    ([(0, 0, 2, 2), (1, 1, 1, 1), (0, 1, 1, 1)], 0, 2),                    # a 2 × 2 span over two cells
+    ([(0, 0, 1, 2), (1, 0, 1, 2)], 0, 0),                                  # side by side: none
+])
+def test_overcovered_counts_each_position_two_or_more_cells_cover_once(cells, uncovered, overcovered):
+    doc = _table(*({"row": r, "col": c, "row_span": rs, "col_span": cs} for r, c, rs, cs in cells))
+    records, walk = _table_records(doc)
+    assert len(records) == 1 + len(cells) and walk.trace == []
+    assert (records[0].facts["uncovered"], records[0].facts["overcovered"]) == (uncovered, overcovered)
+    assert DJ.check_table(doc["tables"][0]["data"], "tables[0]") == (uncovered, overcovered)
+
+
+def test_a_rich_cell_without_a_box_gives_no_record_and_its_group_is_still_read(built):
+    pset = _loaded(built, "docling_tables")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.read_records(pset, walk, Q)
+    doc = pset.docling
+    assert doc["tables"][4]["data"]["table_cells"][0] == {**doc["tables"][4]["data"]["table_cells"][0],
+                                                          "ref": {"$ref": "#/groups/0"}, "text": ""}
+    assert "bbox" not in doc["tables"][4]["data"]["table_cells"][0]
+    tail = [(r.kind, r.locator.self_ref, r.text, r.facts.get("parent"), r.facts.get("group")) for r in records[-3:]]
+    group = {"ref": "#/groups/0", "label": "unspecified"}                  # the cell's content, read (T8)
+    assert tail == [("table", "#/tables/4", None, None, None),
+                    ("text", "#/texts/0", "Item", "#/tables/4", group),
+                    ("text", "#/texts/1", "Code", "#/tables/4", group)]
+    assert not any(r.kind == "cell" and r.locator.self_ref == "#/tables/4" for r in records)
+    # N41, ruled: the count carries the cell's ref verbatim, the link from (row, col) to its group
+    signals = {"row": 0, "col": 0, "ref": doc["tables"][4]["data"]["table_cells"][0]["ref"]}
+    assert walk.trace == [("item-without-provenance", "#/tables/4", signals)]
+    assert signals["ref"] == {"$ref": "#/groups/0"} and doc["groups"][0]["self_ref"] == "#/groups/0"
+
+
+def test_cells_keep_doclings_order_and_the_rich_cells_item_follows_the_table():
+    doc = F.docling_doc([F.A4], texts=[{"label": "text", "orig": "before"},
+                                       {"label": "text", "orig": "in the cell", "parent": ("tables", 0)},
+                                       {"label": "text", "orig": "after", "order": 9}],
+                        tables=[{"num_rows": 2, "num_cols": 1, "cells": [
+                            {"row": 1, "col": 0, "text": "second row", "bbox": F.topleft(F.DEFAULT_BOX, F.A4[1])},
+                            {"row": 0, "col": 0, "text": "in the cell", "bbox": F.topleft(F.DEFAULT_BOX, F.A4[1])}]}])
+    _cell(doc, 1)["ref"] = {"$ref": "#/texts/1"}
+    records, walk = _read(doc)
+    assert [(r.kind, r.text, r.locator.row) for r in records] == [
+        ("text", "before", None), ("table", None, None), ("cell", "second row", 1), ("cell", "in the cell", 0),
+        ("text", "in the cell", None), ("text", "after", None)]
+    assert records[4].facts["parent"] == "#/tables/0" and records[3].facts["ref"] == {"$ref": "#/texts/1"}
+
+
+# --- pictures (draft §3.6; FREEZE_S2 :30, :74; GC16 b; GC21 a, b, e; GC37) ------------------------
+
+def _picture_records(doc: dict) -> tuple[list, DJ.Traversal]:
+    walk = DJ.traverse(doc)
+    return DJ.picture_records(_pset(doc), walk, Q), walk
+
+
+def _picture(**spec) -> dict:
+    """One picture on an A4 page, its box (72, 700, 400, 490) BOTTOMLEFT unless `spec` says."""
+    return F.docling_doc([F.A4], pictures=[{"bbox": (72.0, 700.0, 400.0, 490.0), **spec}])
+
+
+def _image(width, height, mimetype="image/png") -> dict:
+    return {"mimetype": mimetype, "dpi": 144, "size": {"width": width, "height": height},
+            "uri": "data:image/png;base64,AAAA"}
+
+
+def test_every_key_of_a_picture_model_is_a_fact_or_has_a_declared_use():
+    keys, facts = set(DJ.DOCLING_KEYS["PictureItem"]["keys"]), set(DJ.PICTURE_FACTS)
+    derived = {"group", "groups"} | set(DJ.FIGURE_FACTS)
+    assert keys - facts - set(DJ.PICTURE_KEYS_USED) == set() and facts - derived - keys == set()
+    assert set(DJ.DOCLING_KEYS["ImageRef"]["keys"]) == {"mimetype", "size"} | set(DJ.IMAGE_KEYS_USED)
+    assert len(DJ.PICTURE_FACTS) == len(set(DJ.PICTURE_FACTS)) == 23              # GC37 P1
+    assert set(DJ.PICTURE_LABELS) == set(DJ.LIST_LABELS["pictures"])
+    assert {DJ.RECORD_KIND[label] for label in DJ.PICTURE_LABELS} == {"picture"}
+
+
+def test_picture_records_of_the_figures_set(built):
+    pset = _loaded(built, "docling_figures")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.read_records(pset, walk, Q)
+    got = [(r.kind, r.locator.self_ref, r.locator.part, r.facts.get("parent")) for r in records]
+    assert got == [("reference", "#/texts/1", 0, None), ("footnote", "#/texts/2", 0, None),
+                   ("picture", "#/pictures/0", 0, None),
+                   ("caption", "#/texts/0", 0, "#/pictures/0"), ("text", "#/texts/3", 0, "#/pictures/0"),
+                   ("picture", "#/pictures/1", 0, None)]
+    picture, chart = records[2], records[5]
+    assert picture.text is None and picture.locator.bbox == (72.0, 700.0, 400.0, 490.0)
+    assert picture.facts == {"label": "picture", "content_layer": "body", "asset": None, "source": "perceived",
+                             "media_type": "image/png", "width": 328, "height": 210, "x": 72.0, "y": 490.0,
+                             "w": 328.0, "h": 210.0, "colorspace": None, "bits": None, "smask": None,
+                             "captions": [{"$ref": "#/texts/0"}]}
+    assert type(picture.facts["width"]) is int and type(picture.facts["height"]) is int
+    assert chart.facts == {"label": "chart", "content_layer": "body", "asset": None, "source": "perceived",
+                           "media_type": None, "width": None, "height": None, "x": 72.0, "y": 310.0,
+                           "w": 328.0, "h": 140.0, "colorspace": None, "bits": None, "smask": None,
+                           "references": [{"$ref": "#/texts/1"}], "footnotes": [{"$ref": "#/texts/2"}]}
+    assert walk.trace == [("image-not-retained", "#/pictures/0")]
+    assert "data:" not in json.dumps([r.to_dict() for r in records])
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_picture_facts_stay_within_their_set_and_figure_facts_are_always_present(built, name):
+    pset = _loaded(built, name)
+    for record in DJ.picture_records(pset, DJ.traverse(pset.docling), Q):
+        assert set(DJ.FIGURE_FACTS) <= set(record.facts) <= set(DJ.PICTURE_FACTS), name
+        assert (record.facts["source"], record.facts["asset"]) == ("perceived", None)
+        assert record.locator.coord_origin == "BOTTOMLEFT" and record.locator.self_ref.startswith("#/pictures/")
+
+
+def test_every_label_pictures_carry_their_facts_verbatim(built):
+    pset = _loaded(built, "docling_every_label")
+    walk = DJ.traverse(pset.docling)
+    records = DJ.picture_records(pset, walk, Q)
+    doc = pset.docling
+    assert [(r.locator.self_ref, r.facts["label"]) for r in records] == [
+        ("#/pictures/0", "picture"), ("#/pictures/1", "chart"), ("#/pictures/2", "picture")]
+    for name in ("captions", "references", "footnotes", "annotations", "meta", "comments"):
+        assert records[0].facts[name] == doc["pictures"][0][name], name
+    assert walk.trace == [("deprecated-annotations", "#/pictures/0")]
+
+
+def test_a_picture_without_provenance_is_counted_and_its_children_are_still_read():
+    doc = F.docling_doc([F.A4], texts=[{"label": "text", "orig": "inside", "parent": ("pictures", 0)}],
+                        pictures=[{"prov": []}])
+    records, walk = _read(doc)
+    assert [(r.kind, r.locator.self_ref, r.facts["parent"]) for r in records] == [("text", "#/texts/0", "#/pictures/0")]
+    assert walk.trace == [("item-without-provenance", "#/pictures/0")]
+
+
+def test_a_picture_on_two_provenance_parts_refuses_the_document():
+    doc = F.docling_doc([F.A4, F.A4], pictures=[{"prov": [{"page": 1}, {"page": 2}]}])
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _picture_records(doc)
+    assert (caught.value.reason, caught.value.signals["field"]) == ("perception-schema-unsupported", "pictures[0].prov")
+
+
+def test_a_malformed_picture_box_refuses_as_a_provenance_box():
+    doc = _picture()
+    doc["pictures"][0]["prov"][0]["bbox"]["r"] = 10.0                     # r < l
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        _picture_records(doc)
+    assert caught.value.signals["field"] == "pictures[0].prov[0].bbox"
+
+
+def test_a_picture_box_outside_its_page_is_kept_and_counted():
+    records, walk = _picture_records(_picture(bbox=(72.0, 900.0, 400.0, 490.0)))
+    assert (records[0].facts["y"], records[0].facts["h"]) == (490.0, 410.0)
+    assert walk.trace == [("bbox-outside-page", "#/pictures/0")]
+
+
+def test_x_y_w_h_sit_on_the_quantum_with_no_float_residue():
+    records, _ = _picture_records(_picture(bbox=(72.1, 700.3, 400.3, 490.1)))
+    assert 400.3 - 72.1 != 328.2 and 700.3 - 490.1 != 210.2                 # the residue the rule removes
+    facts = records[0].facts
+    assert (facts["x"], facts["y"], facts["w"], facts["h"]) == (72.1, 490.1, 328.2, 210.2)
+
+
+def test_image_size_is_an_int_when_whole_and_a_counted_float_otherwise():
+    records, walk = _picture_records(_picture(extra={"image": _image(656.0, 420.0, "image/jpeg")}))
+    facts = records[0].facts
+    assert (facts["media_type"], facts["width"], facts["height"]) == ("image/jpeg", 656, 420)
+    assert walk.trace == [("image-not-retained", "#/pictures/0")]
+    records, walk = _picture_records(_picture(extra={"image": _image(656.5, 420.0)}))
+    assert (records[0].facts["width"], records[0].facts["height"]) == (656.5, 420)
+    assert walk.trace == [("image-not-retained", "#/pictures/0"),
+                          ("image-size-not-whole", "#/pictures/0", {"width": 656.5, "height": 420.0})]
+
+
+def test_an_image_size_that_is_not_written_gives_none_not_a_default():
+    image = _image(1.0, 1.0)
+    image["size"] = {}
+    records, _ = _picture_records(_picture(extra={"image": image}))
+    assert (records[0].facts["width"], records[0].facts["height"]) == (None, None)
+
+
+# --- the bridge from S1's manifest (draft §2.2; FREEZE_S2 :9, :76, K10.1–K10.4; FREEZE_S1 :107) ------
+
+def test_the_bridge_carries_the_manifest_and_the_checked_hashes_verbatim(built):
+    pset = _loaded(built, "docling_full_set")
+    bridge = DJ.perception_bridge(pset, Q, artifact_retained=True)
+    manifest = pset.manifest
+    written = {a["role"]: a["sha256"] for a in manifest["artefacts"] if a["status"] == "written"}
+    assert (bridge.source_sha256, bridge.input_format) == (manifest["source"]["sha256"], "pdf")
+    assert bridge.source_sha256 == _source_sha(built["docling_full_set"])
+    assert (bridge.derived_sha256, bridge.marks_sha256, bridge.reading2_sha256) == (
+        written["docling"], written["marks"], written["reading2"])
+    assert (bridge.engine, bridge.engine_version) == (manifest["engine"]["name"], manifest["engine"]["version"])
+    assert bridge.components == tuple(manifest["components"]) and bridge.models == tuple(manifest["models"])
+    assert (bridge.ocr_engine, bridge.ocr_version, bridge.ocr_langs) == (
+        manifest["ocr"]["engine"], manifest["ocr"]["version"], tuple(manifest["ocr"]["langs"]))
+    assert (bridge.options_sha256, bridge.threads, bridge.device) == (
+        manifest["options_sha256"], manifest["threads"], manifest["device"])
+    assert (bridge.schema, bridge.quantum, bridge.artifact_retained) == ("DoclingDocument/1.11.0", Q, True)
+    assert round_trip(bridge) == bridge and hash(bridge) == hash(round_trip(bridge))          # K10.2
+    assert not hasattr(bridge, "page") and not hasattr(bridge, "bbox")                       # K10.4
+
+
+def test_a_sidecar_that_was_not_written_gives_an_empty_hash(built):
+    pset = _loaded(built, "docling_marks_failed")
+    bridge = DJ.perception_bridge(pset, Q, artifact_retained=False)
+    assert bridge.marks_sha256 == "" and pset.marks is None
+    assert bridge.derived_sha256 == pset.hashes["docling"] and bridge.artifact_retained is False
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_every_loadable_set_gives_a_valid_bridge_for_its_own_scan(built, name):
+    bridge = DJ.perception_bridge(_loaded(built, name), Q, artifact_retained=True)
+    assert bridge.source_sha256 == _source_sha(built[name]) and bridge.rule == "perception/1"
+
+
+@pytest.mark.parametrize("change,field", [
+    (lambda m: m.update(threads=0), "threads"),
+    (lambda m: m.update(threads=True), "threads"),
+    (lambda m: m.update(device="tpu"), "device"),
+    (lambda m: m["engine"].update(version=None), "engine_version"),
+    (lambda m: m["ocr"].update(langs=["fra", "eng"]), "ocr_langs"),           # unsorted: never reordered
+    (lambda m: m.update(components=list(reversed(m["components"]))), "components"),
+    (lambda m: m["source"].update(input_format="tiff"), "input_format"),
+    (lambda m: m.pop("options_sha256"), "options_sha256"),
+])
+def test_a_manifest_field_the_bridge_refuses_refuses_the_document_naming_it(built, tmp_path, change, field):
+    """GC42 Q1: `perception-schema-unsupported` {input: "manifest", field: the bridge field}, no record."""
+    path = _copy(built, "docling_minimal", tmp_path)
+    manifest = _load(path)
+    change(manifest)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    reader, records = DJ.DoclingJsonAdapter(), []
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        records.extend(reader.read_perceived(path, _source_sha(path), artifact_retained=True))
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "manifest", "field": field})
+    assert records == [] and reader.skips == {}
+
+
+def test_several_refused_fields_name_the_first_manifest_field_in_the_locators_order(built):
+    pset = _loaded(built, "docling_minimal")
+    manifest = json.loads(json.dumps(pset.manifest))
+    manifest.update(device="tpu", threads=0)
+    with pytest.raises(LocatorError, match="invalid perception provenance: threads, device, quantum$"):
+        replace(DJ.perception_bridge(pset, Q, True), threads=0, device="tpu", quantum=0.0)
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.perception_bridge(replace(pset, manifest=manifest), 0.0, artifact_retained=True)
+    assert caught.value.signals == {"input": "manifest", "field": "threads"}
+
+
+@pytest.mark.parametrize("q,retained,field", [(0.0, True, "quantum"), (Q, "yes", "artifact_retained")])
+def test_a_refused_value_of_the_callers_own_raises_its_locator_error(built, q, retained, field):
+    """Not the manifest's fault, so not a document refusal: K10.1's error, as is."""
+    with pytest.raises(LocatorError, match=f"invalid perception provenance: {field}$"):
+        DJ.perception_bridge(_loaded(built, "docling_minimal"), q, artifact_retained=retained)
+
+
+def test_a_locator_error_that_names_no_field_refuses_with_field_bridge(built, monkeypatch):
+    def refuse(**_):
+        raise LocatorError("a message without the locator's prefix")
+    monkeypatch.setattr(DJ, "PerceptionLocator", refuse)
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.perception_bridge(_loaded(built, "docling_minimal"), Q, artifact_retained=True)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "manifest", "field": "bridge"})
+
+
+def test_the_manifest_fields_of_the_bridge_are_the_locators_in_its_check_order():
+    order = [f for f in PerceptionLocator.__dataclass_fields__ if f in DJ.MANIFEST_BRIDGE_FIELDS]
+    assert tuple(order) == DJ.MANIFEST_BRIDGE_FIELDS and len(order) == 12
+    assert DJ.refused_bridge_fields(LocatorError("invalid perception provenance: threads, device")) == (
+        "threads", "device")
+    assert DJ.refused_bridge_fields(LocatorError("invalid locator")) == ()
+
+
+# --- the reader's entry (INTERFACES GC15, GC42) ---------------------------------------------------
+
+import inspect  # noqa: E402
+
+from ragix_kernels.saqqara.adapters.contract import register_adapter, registered_adapters  # noqa: E402
+
+
+def test_the_reader_declares_its_format_and_version_and_claims_no_suffix():
+    reader = DJ.DoclingJsonAdapter()
+    assert (reader.format, reader.version, reader.extensions, reader.legacy_extensions) == ("docling", "0.1.0", (), ())
+    assert reader.store is None and reader.skips == {}
+    with pytest.raises(TypeError):
+        DJ.DoclingJsonAdapter(object())                                       # GC42 Q3: no argument
+
+
+def test_the_reader_is_never_registered_and_reading_by_path_names_gc15(tmp_path):
+    reader = DJ.DoclingJsonAdapter()
+    assert all(held.format != "docling" for held in registered_adapters().values())
+    with pytest.raises(ValueError, match="declares no format or no extension"):
+        register_adapter(reader)
+    assert all(held.format != "docling" for held in registered_adapters().values())
+    with pytest.raises(NotImplementedError, match=r"\(INTERFACES GC15\)"):
+        reader.read(tmp_path / "document.json")
+
+
+def test_fact_sets_hold_one_entry_per_emitted_kind_pinned_under_k10_7():
+    """GC15's K2.5 twin: `version` and `fact_sets`, one entry per record kind (page and page_mark
+    join with §3.7 and §3.8)."""
+    assert DJ.DoclingJsonAdapter.version == "0.1.0"
+    assert DJ.DoclingJsonAdapter.fact_sets == {
+        **DJ.TEXT_FACT_SETS, **DJ.ITEM_FACT_SETS, "graph_cell": DJ.GRAPH_CELL_FACTS,
+        "table": DJ.TABLE_FACTS, "cell": DJ.CELL_FACTS, "picture": DJ.PICTURE_FACTS}
+    assert set(DJ.DoclingJsonAdapter.fact_sets) <= set(DJ.RECORD_KIND.values()) | set(DJ.OTHER_RECORD_KINDS)
+
+
+def test_skip_reasons_are_the_closed_list_and_every_count_in_the_reader_is_declared():
+    """GC42 Q4: draft §3.9's reasons with GC37's; page-not-perceived is counted by the pages (§3.7)."""
+    assert DJ.DoclingJsonAdapter.skip_reasons == DJ.SKIP_REASONS == (
+        "unmapped-label", "orphan-item", "item-without-provenance", "bbox-outside-page",
+        "charspan-not-tiling", "empty-text", "empty-group", "image-not-retained",
+        "image-size-not-whole", "page-not-perceived", "furniture-root-used", "deprecated-annotations")
+    counted = set(re.findall(r'\.count\("([a-z-]+)"', inspect.getsource(DJ)))
+    assert counted == set(DJ.SKIP_REASONS) - {"page-not-perceived"}
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_the_reader_yields_every_record_in_order_each_carrying_the_bridge(built, name):
+    reader = DJ.DoclingJsonAdapter()
+    records = list(reader.read_perceived(built[name], _source_sha(built[name]), artifact_retained=True))
+    pset = _loaded(built, name)
+    walk = DJ.traverse(pset.docling)
+    assert records and [replace(r, conversion=None) for r in records] == DJ.read_records(pset, walk, Q)
+    assert {r.conversion for r in records} == {DJ.perception_bridge(pset, Q, artifact_retained=True)}
+    assert reader.skips == walk.counts
+    for record in records:                                                    # K2.19's twin (K10.12)
+        assert set(record.facts) <= set(reader.fact_sets[record.kind]), (name, record.kind)
+
+
+def test_skips_are_the_counts_of_the_last_document_only(built):
+    reader = DJ.DoclingJsonAdapter()
+    for name in ("docling_every_label", "docling_text"):
+        list(reader.read_perceived(built[name], _source_sha(built[name]), artifact_retained=True))
+        pset = _loaded(built, name)
+        walk = DJ.traverse(pset.docling)
+        DJ.read_records(pset, walk, Q)
+        assert reader.skips == walk.counts and reader.skips
+    list(reader.read_perceived(built["docling_minimal"], _source_sha(built["docling_minimal"]), artifact_retained=True))
+    assert reader.skips == {}
+    reader.skips = {"empty-text": 1}
+    with pytest.raises(DJ.PerceptionRefused):
+        list(reader.read_perceived(built["docling_absent"], _source_sha(built["docling_absent"]), artifact_retained=True))
+    assert reader.skips == {}
+
+
+def test_artifact_retained_is_keyword_only_with_no_default_and_quantum_reaches_every_box(built):
+    reader, path = DJ.DoclingJsonAdapter(), built["docling_full_set"]
+    with pytest.raises(TypeError):
+        reader.read_perceived(path, _source_sha(path))
+    with pytest.raises(TypeError):
+        reader.read_perceived(path, _source_sha(path), Q, True)
+    records = list(reader.read_perceived(path, _source_sha(path), artifact_retained=False))
+    assert {(r.conversion.quantum, r.conversion.artifact_retained) for r in records} == {(Q, False)}
+    coarse = list(reader.read_perceived(path, _source_sha(path), quantum=0.5, artifact_retained=False))
+    assert {r.conversion.quantum for r in coarse} == {0.5} and len(coarse) == len(records)
+    boxes = [v for r in coarse if r.locator.bbox for v in r.locator.bbox]
+    assert boxes and all(float(v * 2).is_integer() for v in boxes)
+
+
+def test_a_records_bridge_round_trips_through_its_dict(built):
+    path = built["docling_full_set"]
+    records = list(DJ.DoclingJsonAdapter().read_perceived(path, _source_sha(path), artifact_retained=True))
+    for record in records:
+        out = json.loads(json.dumps(record.to_dict(), **CANONICAL_JSON))
+        assert locator_from_dict(out["conversion"]) == record.conversion
