@@ -163,7 +163,26 @@ def test_k6_5_the_object_image_is_still_read(built):
     assert len(_figures(records)) == 1
 
 
-def test_k6_5_source_declares_only_values_something_emits(built, office):
+@pytest.fixture(scope="module")
+def perceived(tmp_path_factory):
+    """The pictures of `docling_figures`, read by the Docling JSON reader (INTERFACES GC16 b).
+
+    That reader is reached by the route, not registered (GC15), so it is called here
+    directly; its record kind is `picture`, which the plan maps to `figure` (GC37).
+    """
+    import hashlib
+
+    import docling_json_fixtures as F
+
+    from ragix_kernels.saqqara.adapters import docling_json as DJ
+
+    path = F.FIXTURES["docling_figures"](tmp_path_factory.mktemp("k6_perceived") / "docling_figures")
+    source = hashlib.sha256((path.parent.parent.parent.parent / "source.pdf").read_bytes()).hexdigest()
+    pset = DJ.load_perceived_set(path, source)
+    return [r for r in DJ.read_records(pset, DJ.traverse(pset.docling), 0.01) if r.kind == "picture"]
+
+
+def test_k6_5_source_declares_only_values_something_emits(built, office, perceived):
     """Gathered from every reader that produces a figure, not asserted.
 
     An earlier version of this test added the office value by hand once the
@@ -177,7 +196,7 @@ def test_k6_5_source_declares_only_values_something_emits(built, office):
         for source in (built, office)
         for _, _, records in source.values()
         for figure in _figures(records)
-    }
+    } | {picture.facts["source"] for picture in perceived}
     assert set(FIGURE_SOURCES) == emitted, (
         "a declared source value nothing produces is the kind_hint defect"
     )

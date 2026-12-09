@@ -41,7 +41,10 @@ so a kernel cannot present a guess with the authority of a reading.
 from __future__ import annotations
 
 import json
+import math
+import re
 from dataclasses import dataclass, field, replace
+from dataclasses import fields as dataclass_fields
 from typing import Any, ClassVar, Iterator, Optional
 
 __all__ = [
@@ -55,6 +58,8 @@ __all__ = [
     "MdLocator",
     "Node",
     "PdfLocator",
+    "PerceivedLocator",
+    "PerceptionLocator",
     "PptxLocator",
     "Provenance",
     "ProvenanceError",
@@ -304,6 +309,217 @@ class MdLocator(Locator):
 
     def key(self) -> tuple:
         return (self.line,)
+
+
+# ------------------------------------------------------ perception (K10, WP-SCAN)
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_COMPONENT = re.compile(r"[^\s=]+==[^\s=]+")
+_MODEL = re.compile(r"[^\s@]+@[^\s@]+")
+_LANG = re.compile(r"\S+")
+_SELF_REF = re.compile(
+    r"#/(texts|pictures|tables|key_value_items|form_items|field_regions|field_items)/\d+"
+)
+
+
+def _is_int(value: Any) -> bool:
+    """An int that is not a bool: `True` is not a thread count, a page or a row."""
+    return type(value) is int
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _is_hex64(value: Any, *, empty: bool = False) -> bool:
+    return isinstance(value, str) and (
+        bool(_HEX64.fullmatch(value)) or (empty and value == "")
+    )
+
+
+def _is_one_of(value: Any, choices: frozenset) -> bool:
+    return isinstance(value, (str, int)) and not isinstance(value, bool) and value in choices
+
+
+def _is_sorted_unique(values: Any, pattern: re.Pattern) -> bool:
+    """A tuple of strings, each matching `pattern`, sorted and without repeats."""
+    return (
+        isinstance(values, tuple)
+        and all(isinstance(v, str) and pattern.fullmatch(v) for v in values)
+        and list(values) == sorted(set(values))
+    )
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+@register_locator
+@dataclass(frozen=True)
+class PerceptionLocator(Locator):
+    """Bridge from a scan to the Docling JSON whose coordinates follow (rule `perception/1`).
+
+    The perception counterpart of `ConversionLocator`: first in every chain of a
+    perceived document, one per document, copied to `tree.meta.perception`. It names
+    every input that can change a byte of the tree: the scan, the derivative, the two
+    sidecars, the engine with its components and models, the OCR, the options, the
+    threads, the device, and the quantum the reader rounds to. It carries no page and
+    no box; those belong to the leaf, `PerceivedLocator`.
+
+    `marks_sha256` and `reading2_sha256` are "" exactly when the perception manifest
+    says the artefact was not written: a pass that did not run has no bytes to hash.
+
+    `to_dict` writes tuples as lists, and `locator_from_dict` restores only `bbox`. The
+    three tuple fields are therefore restored here, before validation: a bridge that
+    came back from JSON must hash, or the builder's set of bridges raises `TypeError`.
+    A string is never coerced: `tuple("abc")` would be three components, not one.
+    """
+
+    format: ClassVar[str] = "perception"
+    INPUT_FORMATS: ClassVar[frozenset] = frozenset({"pdf"})
+    DEVICES: ClassVar[frozenset] = frozenset({"cpu", "cuda"})
+    SCHEMA: ClassVar[str] = "DoclingDocument/1.11.0"
+    RULE: ClassVar[str] = "perception/1"
+
+    input_format: str = ""
+    output_format: str = "docling"
+    schema: str = "DoclingDocument/1.11.0"
+    source_sha256: str = ""
+    derived_sha256: str = ""
+    marks_sha256: str = ""
+    reading2_sha256: str = ""
+    engine: str = ""
+    engine_version: str = ""
+    components: tuple[str, ...] = ()
+    models: tuple[str, ...] = ()
+    ocr_engine: str = ""
+    ocr_version: str = ""
+    ocr_langs: tuple[str, ...] = ()
+    options_sha256: str = ""
+    threads: int = 0
+    device: str = ""
+    quantum: float = 0.01
+    artifact_retained: bool = False
+    rule: str = "perception/1"
+
+    def __post_init__(self) -> None:
+        for name in ("components", "models", "ocr_langs"):
+            value = getattr(self, name)
+            if isinstance(value, list):
+                object.__setattr__(self, name, tuple(value))
+
+        no_ocr = self.ocr_engine == "none"
+        checks = (
+            ("input_format", _is_one_of(self.input_format, self.INPUT_FORMATS)),
+            ("output_format", self.output_format == "docling"),
+            ("schema", self.schema == self.SCHEMA),
+            ("source_sha256", _is_hex64(self.source_sha256)),
+            ("derived_sha256", _is_hex64(self.derived_sha256)),
+            ("marks_sha256", _is_hex64(self.marks_sha256, empty=True)),
+            ("reading2_sha256", _is_hex64(self.reading2_sha256, empty=True)),
+            ("engine", _is_text(self.engine)),
+            ("engine_version", _is_text(self.engine_version)),
+            ("components", bool(self.components) and _is_sorted_unique(self.components, _COMPONENT)),
+            ("models", bool(self.models) and _is_sorted_unique(self.models, _MODEL)),
+            ("ocr_engine", _is_text(self.ocr_engine)),
+            ("ocr_version", isinstance(self.ocr_version, str) and (self.ocr_version == "") == no_ocr),
+            ("ocr_langs", _is_sorted_unique(self.ocr_langs, _LANG) and (self.ocr_langs == ()) == no_ocr),
+            ("options_sha256", _is_hex64(self.options_sha256)),
+            ("threads", _is_int(self.threads) and self.threads >= 1),
+            ("device", _is_one_of(self.device, self.DEVICES)),
+            ("quantum", type(self.quantum) is float and math.isfinite(self.quantum) and self.quantum > 0),
+            ("artifact_retained", type(self.artifact_retained) is bool),
+            ("rule", self.rule == self.RULE),
+        )
+        failed = [name for name, ok in checks if not ok]
+        if failed:
+            raise LocatorError(f"invalid perception provenance: {', '.join(failed)}")
+
+    def key(self) -> tuple:
+        """Every field but retention, as `ConversionLocator.key()` leaves it out."""
+        return tuple(
+            getattr(self, f.name) for f in dataclass_fields(self) if f.name != "artifact_retained"
+        )
+
+
+@register_locator
+@dataclass(frozen=True)
+class PerceivedLocator(Locator):
+    """A place on a perceived page: the leaf of every perceived chain.
+
+    `page` counts as `PdfLocator` does, from 1. `bbox` is (left, top, right, bottom) in
+    page points, y up, written in the convention `coord_origin` names; None for a page
+    container. The frame the box lives in is recorded with it, `page_box` and
+    `rotation_applied` (the page's `/Rotate`, already applied by Docling; OSD never), so
+    a leaf never relies on an unstated convention and is never compared with a native
+    locator without the declared transform.
+
+    `self_ref` is Docling's pointer into the retained derivative ("" for a page or a page
+    mark), `part` indexes the item's `prov` list, `row`/`col` are a table cell's start
+    offsets (both or neither), `cell_id` a key-value or form graph cell, and `mark_id` a
+    marks/1 mark, exclusive with `self_ref`. Why not `PdfLocator`: it has no item
+    reference, no part and no cell, and adding them would change a frozen K1 interface.
+
+    Optional coordinates sort as -1 (or "") when absent: `row is None`, not `not row`,
+    since row 0 and no row are two places.
+    """
+
+    format: ClassVar[str] = "perceived"
+    ORIGINS: ClassVar[frozenset] = frozenset({"BOTTOMLEFT", "TOPLEFT"})
+    PAGE_BOXES: ClassVar[frozenset] = frozenset({"crop", "media"})
+    ROTATIONS: ClassVar[frozenset] = frozenset({0, 90, 180, 270})
+
+    page: int = 0
+    bbox: Optional[tuple[float, float, float, float]] = None
+    self_ref: str = ""
+    part: int = 0
+    row: Optional[int] = None
+    col: Optional[int] = None
+    cell_id: Optional[int] = None
+    mark_id: Optional[str] = None
+    coord_origin: str = ""
+    page_box: str = ""
+    rotation_applied: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.bbox, list):
+            object.__setattr__(self, "bbox", tuple(self.bbox))
+        box = self.bbox
+        checks = (
+            ("page", _is_int(self.page) and self.page >= 1),
+            ("bbox", box is None or (
+                isinstance(box, tuple) and len(box) == 4 and all(_is_number(v) for v in box)
+                and box[1] >= box[3] and box[2] >= box[0])),
+            ("self_ref", isinstance(self.self_ref, str)
+             and (self.self_ref == "" or bool(_SELF_REF.fullmatch(self.self_ref)))),
+            ("part", _is_int(self.part) and self.part >= 0),
+            ("row/col", (self.row is None and self.col is None) or (
+                _is_int(self.row) and _is_int(self.col) and self.row >= 0 and self.col >= 0)),
+            ("cell_id", self.cell_id is None or _is_int(self.cell_id)),
+            ("mark_id", self.mark_id is None or (isinstance(self.mark_id, str) and self.self_ref == "")),
+            ("coord_origin", _is_one_of(self.coord_origin, self.ORIGINS)),
+            ("page_box", _is_one_of(self.page_box, self.PAGE_BOXES)),
+            ("rotation_applied", _is_int(self.rotation_applied)
+             and self.rotation_applied in self.ROTATIONS),
+        )
+        failed = [name for name, ok in checks if not ok]
+        if failed:
+            raise LocatorError(f"invalid perceived locator: {', '.join(failed)}")
+
+    def key(self) -> tuple:
+        return (
+            self.page,
+            self.coord_origin,
+            self.page_box,
+            self.rotation_applied,
+            self.self_ref,
+            self.part,
+            self.row if self.row is not None else -1,
+            self.col if self.col is not None else -1,
+            self.cell_id if self.cell_id is not None else -1,
+            self.mark_id if self.mark_id is not None else "",
+            self.bbox or (0.0, 0.0, 0.0, 0.0),
+        )
 
 
 # ----------------------------------------------------------------- provenance

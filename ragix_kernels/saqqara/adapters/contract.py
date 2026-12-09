@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from ..model import Locator, ConversionLocator
+from ..model import Locator, ConversionLocator, PerceptionLocator
 
 __all__ = [
     "Adapter",
@@ -68,9 +68,11 @@ FIGURE_FACTS: tuple[str, ...] = (
 )
 
 #: How a picture was held. Every value is produced by something: an image stored
-#: as its own object in a laid-out document, and an image stored as a part by the
-#: office formats. A declared value nothing emits is the defect K2.20 prevents.
-FIGURE_SOURCES: tuple[str, ...] = ("xobject", "part")
+#: as its own object in a laid-out document, an image stored as a part by the
+#: office formats, and a picture the perception stage found on a scanned page
+#: (FREEZE_S2 :45; INTERFACES GC16 b). A declared value nothing emits is the
+#: defect K2.20 prevents.
+FIGURE_SOURCES: tuple[str, ...] = ("xobject", "part", "perceived")
 
 #: What an office reader may decline, and why. One vocabulary, three readers.
 #:
@@ -133,7 +135,9 @@ class Mastaba:
     locator: Locator
     text: str | None = None
     facts: Mapping[str, Any] = field(default_factory=dict)
-    conversion: ConversionLocator | None = None
+    #: The bridge to the bytes the locator's coordinates follow: an Office conversion's, or a
+    #: perceived document's (INTERFACES GC42). None for a file read as it is.
+    conversion: ConversionLocator | PerceptionLocator | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"kind": self.kind, "locator": self.locator.to_dict()}
