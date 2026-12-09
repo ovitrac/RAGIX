@@ -174,7 +174,7 @@ REACHABLE = {
     "perception-model-mismatch": {"repo_id": "r/x", "file": "f", "expected": "e", "found": None},
     "perception-network-attempt": {"kind": "socket", "count": 1},
     "perception-timeout": {"timeout_s": 600},
-    "perception-failed": {"status": "FAILURE", "errors": ["cannot open /tmp/x/a.pdf"]},
+    "perception-failed": {"status": "failure", "errors": ["cannot open /tmp/x/a.pdf"]},
     "unsupported-format": {"detected": "docx"},
     "unreadable-file": {"detail": "encrypted"},
 }
@@ -201,6 +201,74 @@ def test_every_refusal_of_the_closed_set_is_reachable():
 def test_refusals_outside_the_closed_set_are_refused(reason, signals):
     with pytest.raises(ValueError):
         refusal(reason, **signals)
+
+
+# ------------------------------------------------------------------ perception-failed (GC33, review N44 a, b)
+
+def test_perception_failed_status_is_closed_at_seven():
+    assert M.FAILED_STATUSES == ("exception", "failure", "skipped", "pending", "started",
+                                 "invalid-output", "runner-exit")
+    for status in M.FAILED_STATUSES:
+        assert refusal("perception-failed", status=status, errors=[])["signals"]["status"] == status
+    for status in ("FAILURE", "success", "partial_success", "crashed"):
+        with pytest.raises(ValueError):
+            refusal("perception-failed", status=status, errors=[])
+
+
+def test_an_exception_keeps_its_class_in_the_core_and_its_message_in_run():
+    error = RuntimeError("object at 0x7f3a2c1d9e80 in /home/someone/work/a.pdf")
+    failed, raw = M.failed_exception(error)
+    assert failed == {"reason": "perception-failed", "signals": {"errors": ["RuntimeError"], "status": "exception"}}
+    assert raw == ["RuntimeError: object at 0x7f3a2c1d9e80 in /home/someone/work/a.pdf"]
+
+
+@pytest.mark.parametrize("status", ["failure", "skipped", "pending", "started"])
+def test_docling_failure_statuses_keep_no_text_in_the_core(status):
+    failed, raw = M.failed_docling(status, ["Page 2: cannot parse", RuntimeError("pid 4242")])
+    assert failed == {"reason": "perception-failed", "signals": {"errors": [], "status": status}}
+    assert raw == ["Page 2: cannot parse", "pid 4242"]
+
+
+@pytest.mark.parametrize("status", ["success", "partial_success", "aborted"])
+def test_a_docling_status_outside_the_list_is_invalid_output(status):
+    failed, raw = M.failed_docling(status, ["late"])
+    assert failed == {"reason": "perception-failed",
+                      "signals": {"errors": ["Docling's status is not in the closed list"],
+                                  "status": "invalid-output"}}
+    assert raw == [f"docling status: {status}", "late"]
+
+
+@pytest.mark.parametrize("lines,errors", [
+    (["RuntimeError: stopped at 0x7f00deadbeef, pid 4242"], ["exit 1", "RuntimeError"]),
+    (["Traceback (most recent call last):", "json.decoder.JSONDecodeError: Expecting value"],
+     ["exit 1", "json.decoder.JSONDecodeError"]),
+    (["Segmentation fault (core dumped)"], ["exit 1"]),
+    (["see ./private-1/x.log: details"], ["exit 1"]),
+    ([], ["exit 1"]),
+])
+def test_a_runner_exit_keeps_the_code_and_the_class_only(lines, errors):
+    failed, raw = M.failed_runner_exit(1, lines[-1:])
+    assert failed == {"reason": "perception-failed", "signals": {"errors": errors, "status": "runner-exit"}}
+    assert raw == lines[-1:]
+
+
+def test_two_runner_exits_with_other_addresses_give_one_core():
+    one = M.failed_runner_exit(-11, ["MemoryError: at 0x7f0000000001 (pid 101)"])
+    two = M.failed_runner_exit(-11, ["MemoryError: at 0x7f0000000002 (pid 202)"])
+    cores = [manifest_core(source={"sha256": SHA, "bytes": 1, "input_format": "pdf", "pages_in_file": None},
+                           engine_version=None, components=[], models=[], model_files=[],
+                           ocr=ocr_block(None, ["fra", "eng"], {}), options=OPTIONS, status="refused",
+                           refusal_=failed, artefacts=[], pages=[]) for failed, _ in (one, two)]
+    assert cores[0] == cores[1] and one[1] != two[1]
+
+
+def test_errors_raw_is_redacted_and_cut_in_run():
+    run = run_section(started_utc="t", finished_utc="t", timings_s={}, peak_rss_kib=None,
+                      loadavg_1min_at_start=None, runner_exit=1, private_dirs_after=[],
+                      errors_raw=["OSError: cannot read /home/someone/a.pdf", "x" * 400])
+    assert run["errors_raw"] == ["OSError: cannot read <path>", "x" * 300]
+    assert run_section(started_utc="t", finished_utc="t", timings_s={}, peak_rss_kib=None,
+                       loadavg_1min_at_start=None, runner_exit=0, private_dirs_after=[])["errors_raw"] == []
 
 
 @pytest.mark.parametrize("text,expected", [

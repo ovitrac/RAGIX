@@ -71,6 +71,17 @@ EVENT_NAMES = ("orientation-unresolved", "ocr-region-failed", "page-not-perceive
 
 UNAVAILABLE_COMPONENTS = ("runtime", "docling", "tesseract", "models", "osd-trace")
 
+#: Docling's ``ConversionStatus`` values that refuse a document: every value but ``success`` and
+#: ``partial_success``, lower-cased (pinned docling ``datamodel/base_models.py:88-94``).
+DOCLING_FAILED_STATUSES = ("failure", "skipped", "pending", "started")
+
+#: ``perception-failed``'s ``status``, closed at seven (GC33, review N44 b): the runner's
+#: ``exception``, Docling's failure statuses, the kernel's ``invalid-output`` and ``runner-exit``.
+FAILED_STATUSES = ("exception", *DOCLING_FAILED_STATUSES, "invalid-output", "runner-exit")
+
+#: ``invalid-output``'s fixed text for a Docling status outside the closed list (a malformed reply).
+DOCLING_STATUS_OUTSIDE = "Docling's status is not in the closed list"
+
 #: Document refusals: reason → (required signal keys, optional signal keys).
 REFUSALS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "perception-unavailable": (frozenset({"component"}), frozenset({"missing", "reason"})),
@@ -450,6 +461,8 @@ def refusal(reason: str, /, **signals: Any) -> dict[str, Any]:
         _one_of(signals["component"], "perception-unavailable component", UNAVAILABLE_COMPONENTS)
         if len(keys & {"missing", "reason"}) != 1:
             raise ValueError("perception-unavailable: exactly one of missing, reason")
+    if reason == "perception-failed":
+        _one_of(signals["status"], "perception-failed status", FAILED_STATUSES)
     for key in ("detail", "errors"):
         if key in signals:
             value = signals[key]
@@ -458,13 +471,50 @@ def refusal(reason: str, /, **signals: Any) -> dict[str, Any]:
     return {"reason": reason, "signals": dict(sorted(signals.items()))}
 
 
+# ``perception-failed``: stable tokens in the core, free text in ``run.errors_raw`` (GC33, review N44 a).
+# Each returns the refusal and the raw lines; ``run_section`` redacts the lines.
+
+#: The last stderr line of a Python process that ended on an exception: "Name: message".
+_EXCEPTION_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*): ")
+
+
+def failed_exception(error: BaseException) -> tuple[dict[str, Any], list[str]]:
+    """The library raised: its class in the core; "Class: message" in ``run``."""
+    name = type(error).__name__
+    return refusal("perception-failed", status="exception", errors=[name]), [f"{name}: {error}"]
+
+
+def failed_docling(status: str, messages: Iterable[Any]) -> tuple[dict[str, Any], list[str]]:
+    """Docling refused the conversion: its status in the core, its messages in ``run``.
+
+    A status outside :data:`DOCLING_FAILED_STATUSES` is a malformed reply: ``invalid-output``, with
+    the raw value in ``run`` (GC33, review N44 b).
+    """
+    lines = [str(m) for m in messages]
+    if status in DOCLING_FAILED_STATUSES:
+        return refusal("perception-failed", status=status, errors=[]), lines
+    return (refusal("perception-failed", status="invalid-output", errors=[DOCLING_STATUS_OUTSIDE]),
+            [f"docling status: {status}", *lines])
+
+
+def failed_runner_exit(code: int | None, last_lines: Sequence[str]) -> tuple[dict[str, Any], list[str]]:
+    """The runner ended without its reply: "exit <code>" in the core, and the exception's class when
+    the last stderr line reads "Name: message"; the line itself in ``run``."""
+    errors = [f"exit {code}"]
+    if last_lines:
+        match = _EXCEPTION_LINE.match(last_lines[-1])
+        if match:
+            errors.append(match.group(1))
+    return refusal("perception-failed", status="runner-exit", errors=errors), list(last_lines)
+
+
 # ------------------------------------------------------------------ the manifest
 
 CORE_KEYS = ("schema", "kernel", "source", "engine", "components", "models", "model_files", "ocr",
              "options", "options_sha256", "threads", "device", "status", "refusal", "artefacts",
              "pages", "events")
 RUN_KEYS = ("started_utc", "finished_utc", "timings_s", "peak_rss_kib", "loadavg_1min_at_start",
-            "runner_exit", "private_dirs_after")
+            "runner_exit", "private_dirs_after", "errors_raw")
 
 
 def ocr_block(version: str | None, langs: Sequence[str], tessdata: Mapping[str, str]) -> dict[str, Any]:
@@ -515,12 +565,18 @@ def manifest_core(*, source: Mapping[str, Any], engine_version: str | None,
 
 def run_section(*, started_utc: str, finished_utc: str, timings_s: Mapping[str, float],
                 peak_rss_kib: int | None, loadavg_1min_at_start: float | None,
-                runner_exit: int | None, private_dirs_after: Iterable[str]) -> dict[str, Any]:
-    """``run``: outside every hash, in every manifest (GC4)."""
+                runner_exit: int | None, private_dirs_after: Iterable[str],
+                errors_raw: Iterable[str] = ()) -> dict[str, Any]:
+    """``run``: outside every hash, in every manifest (GC4).
+
+    ``errors_raw``: a refusal's free-text lines, in order, each redacted and cut to 300 characters;
+    the core's ``errors`` keeps stable tokens only (GC33, review N44 a). Empty for a kept document.
+    """
     return {"started_utc": started_utc, "finished_utc": finished_utc,
             "timings_s": strict(dict(timings_s)), "peak_rss_kib": peak_rss_kib,
             "loadavg_1min_at_start": strict(loadavg_1min_at_start), "runner_exit": runner_exit,
-            "private_dirs_after": sorted(private_dirs_after)}
+            "private_dirs_after": sorted(private_dirs_after),
+            "errors_raw": [redact(str(line))[:300] for line in errors_raw]}
 
 
 def manifest_bytes(core: Mapping[str, Any], run: Mapping[str, Any]) -> bytes:
