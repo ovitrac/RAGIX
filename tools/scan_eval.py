@@ -7,17 +7,18 @@ Interface: S4 draft §11 and FREEZE_S4 §1-§2. Every synthetic input and report
 labelled SYNTHETIC (§6). This version implements:
 
     scan_eval.py generate --set FILE --out DIR [--font-dir DIR]
-    scan_eval.py adapt    --from tesseract-tsv --inputs PERCEPTION_DIR --out PRED_DIR
-    scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id] [--gate FILE]
+    scan_eval.py adapt    --from {tesseract-tsv,docling-json,marks1} --inputs PERCEPTION_DIR --out PRED_DIR
+    scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id,table] [--gate FILE]
     scan_eval.py selftest
 
-The metric families cer (§5.2) and id (§5.3, the text-only reading) are
-implemented; any other family asked for is listed under ``metrics_not_run`` in
-the report, never silently dropped. ``adapt`` reads S1's perception folder
-(manifests and content-addressed artefacts); its tesseract-tsv adapter turns
-S1's reading2/1 sidecar, which runs ocr-direct/1 (§5.8), into scan-pred/1. The
-adapters docling-json and marks1, and the subcommands baseline and private, are
-not in this version.
+The metric families cer (§5.2), id (§5.3, the text-only reading) and table
+(§5.4) are implemented; any other family asked for is listed under
+``metrics_not_run`` in the report, never silently dropped. ``adapt`` reads S1's
+perception folder (manifests and content-addressed artefacts) and writes
+scan-pred/1: tesseract-tsv from S1's reading2/1 sidecar, which runs ocr-direct/1
+(§5.8); docling-json from S1's DoclingDocument; marks1 from S3's marks/1 sidecar
+(marks and page counters only, no words). The subcommands baseline and private
+are not in this version.
 
 Exit codes: 0 done; 1 a --gate threshold failed; 2 refusal (whole run).
 Per-page refusals are counted in the report and the run continues; a refused
@@ -270,8 +271,8 @@ def cer_of(words: list[dict], lines: list[dict], mode: str = "strict") -> float 
 # block owns is spurious and counted as ``overlap``. A block's hypothesis is aligned against its
 # lines joined by one space; each edit goes to the line owning the reference character, the
 # joining spaces' edits are ``junction`` edits (outside the CER), and an insertion goes to the
-# line of the next owned reference character, or to the last line. ``score`` does not use this
-# yet: docling-json's cer stays withheld until the row.
+# line of the next owned reference character, or to the last line. ``score`` applies it per
+# adapter (``ADAPTER_RULE``, GC38 (7)).
 
 
 def _aligned_edits(hyp: str, ref: str, owner: list[str | None]) -> tuple[dict[str, int], int, dict[str, str]]:
@@ -334,7 +335,8 @@ BLOCK_RULES = {"pure": 0, "hybrid": 2, "hybrid1": 1, "hybrid-fallback": 2, "word
 CER_RULE = "hybrid-fallback"
 #: The rule per adapter (S4's proposal to Coord, 2026-12-08, after G2_prep/S4_gc38_check/): a
 #: block engine's items follow GC38; a word engine's items are words, §5.2 as written.
-ADAPTER_RULE = {"docling-json": CER_RULE, "tesseract-tsv": "words", "marks1": "words"}
+#: marks1 gives no words, so it has no CER granularity (Coord's ruling on Q3, 2026-12-09).
+ADAPTER_RULE = {"docling-json": CER_RULE, "tesseract-tsv": "words"}
 ITEM_STATS = ("blocks", "fallback", "junction_edits", "overlap", "spurious_items")
 
 
@@ -638,9 +640,12 @@ OCR_DIRECT_1 = {"argv": ["tesseract", "<png>", "stdout", "--dpi", "300", "-l", "
 #: S1's file names in a perception run folder (ragix_kernels/perceive/kernels/perceive_docling.py:59).
 PERCEPTION_SUFFIXES = {"docling": ".json", "confidence": ".confidence.json", "reading2": ".reading2.json",
                        "marks": ".marks.json"}
-ADAPTERS = ("tesseract-tsv", "docling-json")
-#: Families withheld for an adapter until a ruling, with the reason printed in the report.
-WITHHELD: dict[str, dict[str, str]] = {}
+ADAPTERS = ("tesseract-tsv", "docling-json", "marks1")
+#: Families withheld for an adapter, with the reason printed in the report. marks1 reads marks
+#: and page counters only: its predictions carry no words and no tables, so scoring them for
+#: text or tables would score an absence (Coord's ruling on Q3, 2026-12-09).
+WITHHELD: dict[str, dict[str, str]] = {
+    "marks1": {fam: "marks/1 carries no words or tables" for fam in ("cer", "id", "table")}}
 
 
 def _checked_json(path: Path, sha256: str) -> dict:
@@ -792,7 +797,8 @@ DOCLING_RASTER_ROLE = "display-rgb"
 #: What each adapter's per-page ``raster`` names (Coord's ruling of 2026-12-08), printed in the report.
 RASTER_MEANING = {"tesseract-tsv": "the pixels read: S1's display-l render, the ocr-direct/1 raster",
                   "docling-json": "S1's display-rgb record as the frame reference only: Docling renders its "
-                                  "own pages, and that render is not recorded or hashed"}
+                                  "own pages, and that render is not recorded or hashed",
+                  "marks1": "the pixels read: S1's display-rgb render, which S3's detectors read"}
 
 
 def adapt_docling_json(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
@@ -852,7 +858,97 @@ def adapt_docling_json(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
     return pred
 
 
-ADAPT = {"tesseract-tsv": adapt_tesseract_tsv, "docling-json": adapt_docling_json}
+def _marks_validator():
+    """S3's marks/1 validator (``ragix_kernels/perceive/marks/schema.py``), imported read-only,
+    never re-implemented (Coord's ruling on Q1, 2026-12-09)."""
+    try:
+        from ragix_kernels.perceive.marks.schema import validate
+    except ImportError as exc:
+        raise Refusal("missing-dependency", f"ragix_kernels.perceive.marks.schema ({exc})") from exc
+    return validate
+
+
+#: marks/1 page refusals after which S3 did not look at the page (its ``NOT_LOOKED_REASONS``);
+#: under ``content-rotation-unresolved`` the page is looked at, without page counters or
+#: strike-throughs.
+MARKS_NOT_LOOKED = ("raster-over-limit", "component-limit", "perception-frame-mismatch")
+
+
+def adapt_marks1(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
+    """S3's marks/1 sidecar → scan-pred/1: marks and page counters, never words or tables.
+
+    - Invalid sidecar (S3's validator finds a problem, or the source is not this PDF): the
+      document's marks family abstains with ``schema-invalid``.
+    - Frame (FREEZE_S4 :20-25): the sidecar's ``raster`` header must name S1's display-rgb record
+      (role, mode, dpi), and each page frame must match S1's page entry and that record (points
+      within ``FRAME_TOL_PT``; rotation, pixel sizes, dpi, pixel_sha256 exact); otherwise the
+      page abstains with ``perception-frame-mismatch``.
+    - A page S3 did not look at abstains with S3's reason; under ``content-rotation-unresolved``
+      the page keeps its marks and the abstention stands for page counters and strike-throughs.
+    - Marks are copied as written (S3's fields are scan-pred/1's ``$defs/mark``); each page
+      counter is copied to ``counters[]`` as read, a null ``n`` or ``N`` left null (Q4). marks/1
+      allows a 0 that scan-pred/1's ``counters[]`` does not (it starts at 1): such a counter stays
+      in ``marks`` and abstains in the pages family with ``counter-zero``, never rewritten.
+    - ``undecided[]`` is not carried; ``undecided_counts`` gives its count per page and detector
+      for ``adapt``'s summary (Q2).
+    """
+    configuration, fingerprint = "marks/unread", {"render": RASTER_MEANING["marks1"]}
+    if m["status"] == "refused" or "marks" not in files:
+        art = next((a for a in m["artefacts"] if a["role"] == "marks"), None)
+        why = ("document-refused" if m["status"] == "refused" else
+               f"marks-{art['status']}: {art.get('reason')}" if art else "no-marks")
+        pred = _pred_head(m, "marks1", configuration, fingerprint)
+        pred["abstentions"].append({"file_page": None, "family": "marks", "reason": why})
+        return pred
+    doc = _checked_json(*files["marks"])
+    problems = _marks_validator()(doc)
+    if problems or doc.get("source_sha256") != m["source"]["sha256"]:
+        pred = _pred_head(m, "marks1", configuration, fingerprint)
+        pred["abstentions"].append({"file_page": None, "family": "marks", "reason": "schema-invalid"})
+        return pred
+    configuration = f"marks/options-{doc['options_sha256'][:16]}"
+    fingerprint = {"detectors": doc["detectors"], "dependencies": doc["dependencies"], "limits": doc["limits"],
+                   "options_sha256": doc["options_sha256"], "raster": doc["raster"],
+                   "render": RASTER_MEANING["marks1"]}
+    pred = _pred_head(m, "marks1", configuration, fingerprint)
+    pred["undecided_counts"] = {}
+    tol = _frame_tol()
+    entries = {p["page"]: p for p in m["pages"]}
+    for mp in doc["pages"]:
+        n = mp["page"]
+        reasons = [r["reason"] for r in mp["refusals"]]
+        entry = entries.get(n)
+        record = next((r for r in (entry or {}).get("rasters", []) if r["role"] == DOCLING_RASTER_ROLE), None)
+        header_ok = record is not None and doc["raster"]["role"] == record["role"] \
+            and doc["raster"]["mode"] == record["mode"] and doc["raster"]["raster_dpi"] == record["raster_dpi"]
+        if entry is None or not header_ok or _reference_mismatch(mp["frame"], entry, record, tol):
+            pred["abstentions"].append({"file_page": n, "family": "marks", "reason": "perception-frame-mismatch"})
+            continue
+        not_looked = [r for r in reasons if r in MARKS_NOT_LOOKED]
+        if not_looked:
+            pred["abstentions"].append({"file_page": n, "family": "marks", "reason": not_looked[0]})
+            continue
+        for r in reasons:
+            pred["abstentions"].append({"file_page": n, "family": "marks", "reason": r})
+        counts = Counter(u["detector"] for u in mp["undecided"])
+        if counts:
+            pred["undecided_counts"][str(n)] = dict(sorted(counts.items()))
+        f = mp["frame"]
+        for mk in mp["marks"]:
+            if mk["kind"] == "page_counter" and 0 in (mk["n"], mk["N"]):
+                pred["abstentions"].append({"file_page": n, "family": "pages", "reason": "counter-zero"})
+            elif mk["kind"] == "page_counter":
+                pred["counters"].append({"file_page": n, "n": mk["n"], "N": mk["N"]})
+        pred["pages"].append({"file_page": n,
+                              "frame": {k: f[k] for k in ("origin", "unit", "width_pt", "height_pt", "rotation_applied",
+                                                          "width_px", "height_px", "raster_dpi")},
+                              "raster": {"role": record["role"], "mode": record["mode"],
+                                         "pixel_sha256": f["pixel_sha256"]},
+                              "words": [], "tables": [], "marks": [dict(mk) for mk in mp["marks"]]})
+    return pred
+
+
+ADAPT = {"tesseract-tsv": adapt_tesseract_tsv, "docling-json": adapt_docling_json, "marks1": adapt_marks1}
 
 
 # ------------------------------------------------------------------- scoring
@@ -897,6 +993,7 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
     withheld = {fam: f"{adapter}: {why}" for adapter in configs
                 for fam, why in WITHHELD.get(adapter, {}).items() if fam in metrics}
     do_cer, do_id = "cer" in metrics and "cer" not in withheld, "id" in metrics and "id" not in withheld
+    do_table = "table" in metrics and "table" not in withheld
     tables = _Tally()
     item_stats: Counter = Counter()
 
@@ -932,7 +1029,7 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
                 continue
             pages_scored += 1
             strata = _strata(gt, page)
-            if "table" in metrics:
+            if do_table:
                 counts = table_page_counts(page["tables"], pp["tables"])
                 tables.add("all", "all", *counts)
                 for name, values in strata.items():
@@ -994,7 +1091,7 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
         "metrics_not_run": [m for m in metrics if m not in IMPLEMENTED],
         "metrics_withheld": withheld,
     }
-    if "table" in metrics:
+    if do_table:
         out["metrics"]["table"] = {
             "definition": "§5.4: greedy IoU ≥ 0.5 table pairing, (row, col) offset within ±2, micro over cells",
             "all": table_block(tables.data.get("all", {}).get("all", [0] * 10)),
@@ -1188,6 +1285,8 @@ def cmd_adapt(args) -> int:
     validator = _schema_validator("scan_pred_v1.schema.json")
     runs = perception_runs(Path(args.inputs))
     preds = [ADAPT[args.source](m, files) for m, files in runs]
+    # marks1's undecided counts are a summary, not scan-pred/1 (Coord's ruling on Q2, 2026-12-09)
+    undecided = {p["source"]["pdf_sha256"]: p.pop("undecided_counts") for p in preds if "undecided_counts" in p}
     for pred in preds:
         err = next(iter(validator.iter_errors(pred)), None)
         if err is not None:  # the adapter's own output: a defect here is scan_eval's, said plainly
@@ -1197,6 +1296,15 @@ def cmd_adapt(args) -> int:
         (out / f"{pred['source']['pdf_sha256']}.pred.json").write_bytes(canonical(pred))
     print(f"SYNTHETIC: {len(preds)} predictions ({args.source}), "
           f"{sum(len(p['pages']) for p in preds)} pages, {sum(len(p['abstentions']) for p in preds)} abstentions")
+    if args.source == "marks1":
+        total = Counter()
+        for pages in undecided.values():
+            for c in pages.values():
+                total.update(c)
+        (out / "adapt_summary.json").write_bytes(canonical(
+            {"synthetic": True, "adapter": "marks1", "undecided_per_page_and_detector": undecided,
+             "undecided_total": dict(sorted(total.items()))}))
+        print(f"undecided (not in scan-pred/1; adapt_summary.json): {dict(sorted(total.items())) or 'none'}")
     return 0
 
 

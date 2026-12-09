@@ -7,7 +7,9 @@ P-S4.12 (order), P-S4.13 (self-score, empty prediction), P-S4.14 (known
 answers), P-S4.24 (scan_eval's own CER equals the generator's), P-S4.28 (a
 180° frame difference is refused). Tests that call ``score`` need S1's
 ``ragix_kernels.perceive.raster`` (FRAME_TOL_PT, F5); they skip where it is not
-importable and run on the integration branch.
+importable and run on the integration branch; the marks1 tests (GC43) also need
+S3's ``ragix_kernels.perceive.marks.schema`` (its helpers build the marks/1
+documents, its validator judges them).
 """
 
 from __future__ import annotations
@@ -504,3 +506,209 @@ def test_docling_adapter_refuses_a_frame(scan_doc, tmp_path):
     gt = scan_doc("S01", "clean", 2).gt
     code, rep = _adapt_docling_and_score(tmp_path, gt, size_delta=0.5)
     assert code == 0 and rep["refusals"] == {"perception-frame-mismatch": len(gt["pages"])}
+
+
+# ------------------------------------------- marks1: S3's marks/1 sidecar (GC43, Coord's Q1-Q4)
+
+#: S1's display-rgb raster record, document-level keys (raster.HEADER_KEYS); synthetic values.
+RGB_RECORD = {"role": "display-rgb", "renderer": "pypdfium2", "renderer_version": "5.15.2", "pdfium": "153.0.7999.0",
+              "raster_dpi": 300, "mode": "RGB", "frame": "display", "crop": "cropbox"}
+
+
+def _marks_schema():
+    """S3's marks/1 module (helpers and validator), imported read-only; it lands at integration."""
+    _needs_raster()
+    return pytest.importorskip("ragix_kernels.perceive.marks.schema", reason="S3's marks/1 validator lands at integration")
+
+
+def _pix(gt: dict, n: int) -> str:
+    import hashlib
+
+    return hashlib.sha256(f"{gt['document']['doc_id']}/{n}".encode()).hexdigest()
+
+
+def _stamp(S, hdr, frame, n):
+    x, y = 300.0, 200.0
+    poly = [[x, y], [x + 100.0, y], [x + 100.0, y + 60.0], [x, y + 60.0]]
+    rule = "ST2-colour-border-segments"
+    return {"mark_id": S.mark_id(frame["pixel_sha256"], n, "stamp", poly, "stamp", hdr["detectors"]["stamp"]),
+            "kind": "stamp", "bbox": [x, y, x + 100.0, y + 60.0], "polygon": poly, "angle_deg": 0.0, "layer": "colour",
+            "colour": {"mean_rgb": [196.4, 52.1, 48.7], "mean_lab": [44.9, 56.34, 36.55], "chroma": 67.15},
+            "contrast_dL": 52.65, "extent": 0.1552, "bordered": True,
+            "text": None, "text_source": None, "text_engine": None, "text_conf": None,
+            "detector": "stamp", "detector_version": hdr["detectors"]["stamp"], "rule": rule,
+            "confidence": hdr["options"]["stamp"]["confidence"][rule], "signals": {}}
+
+
+def _counter(value_n, value_N):
+    def build(S, hdr, frame, n):
+        x, y = 270.0, 800.0
+        poly = [[x, y], [x + 60.0, y], [x + 60.0, y + 10.0], [x, y + 10.0]]
+        rule = "P3-n-only" if value_N is None else "P1-labelled"
+        raw = f"{value_n}" if value_N is None else f"Page {value_n} / {value_N}"
+        return {"mark_id": S.mark_id(frame["pixel_sha256"], n, "page_counter", poly, "counter",
+                                     hdr["detectors"]["counter"]),
+                "kind": "page_counter", "bbox": [x, y, x + 60.0, y + 10.0], "polygon": poly, "angle_deg": 0.0,
+                "layer": "dark", "colour": {"mean_rgb": [20.0, 20.0, 20.0], "mean_lab": [7.0, 0.0, 0.0], "chroma": 0.0},
+                "contrast_dL": 90.0, "extent": 0.3, "bordered": None,
+                "text": raw, "text_source": "band", "text_engine": "tesseract", "text_conf": 91.0,
+                "detector": "counter", "detector_version": hdr["detectors"]["counter"], "rule": rule,
+                "confidence": hdr["options"]["counter"]["confidence"][rule], "signals": {},
+                "n": value_n, "N": value_N, "pattern": rule, "band": "foot", "raw": raw}
+    return build
+
+
+def _undecided_checkbox(S, hdr, frame, n):
+    poly = [[100.0, 100.0], [112.0, 100.0], [112.0, 112.0], [100.0, 112.0]]
+    return {"kind": None, "reason": "checkbox-state-undecided", "detector": "checkbox",
+            "detector_version": hdr["detectors"]["checkbox"], "bbox": [100.0, 100.0, 112.0, 112.0], "polygon": poly,
+            "layer": "dark", "signals": {}}
+
+
+def _marks_doc(S, gt: dict, *, marks=None, undecided=None, refusals=None) -> dict:
+    """A marks/1 document for ``gt`` built with S3's helpers (header, mark_id, mark_order,
+    document_status) and S3's default options; ``marks``, ``undecided`` and ``refusals`` map a
+    page number to builders or reasons. S3's validator accepts it (asserted by the callers)."""
+    hdr = S.header(RGB_RECORD, dependencies={"numpy": "2.5.5", "opencv": "4.14.0", "tessdata": {"eng": "a" * 64},
+                                             "tesseract": "5.3.4"})
+    pages = []
+    for p in gt["pages"]:
+        n, (w, h) = p["file_page"], p["frame_check"]["size_expected_pt"]
+        reasons = sorted((refusals or {}).get(n, []))
+        unresolved = "content-rotation-unresolved" in reasons
+        frame = {"origin": "top-left", "unit": "pt", "width_pt": float(w), "height_pt": float(h), "width_px": 2481,
+                 "height_px": 3508, "raster_dpi": 300, "pixel_sha256": _pix(gt, n),
+                 "rotation_applied": p["frame_check"]["rotation_expected"],
+                 "content_rotation": None if unresolved else 0, "content_rotation_conf": None if unresolved else 12.5,
+                 "content_rotation_source": "orientation/1", "skew_deg": 0.0}
+        page_marks = sorted((build(S, hdr, frame, n) for build in (marks or {}).get(n, [])), key=S.mark_order)
+        held = sorted((build(S, hdr, frame, n) for build in (undecided or {}).get(n, [])), key=S.undecided_order)
+        examined = {d: {"candidates": 0, "typed": 0, "undecided": 0, "dropped": {}} for d in S.EXAMINED_DETECTORS}
+        for entry, key in [(mk, "typed") for mk in page_marks] + [(u, "undecided") for u in held]:
+            examined[entry["detector"]][key] += 1
+            examined[entry["detector"]]["candidates"] += 1
+        pages.append({"page": n, "frame": frame, "marks": page_marks, "undecided": held, "examined": examined,
+                      "refusals": [{"reason": r, "signals": {}} for r in reasons]})
+    return {"schema": "marks/1", "source_sha256": gt["source"]["pdf_sha256"], **hdr, "pages": pages,
+            "status": S.document_status(pages)}
+
+
+def _marks_folder(root: Path, gt: dict, doc: dict, *, manifest_status="ok", artefact="written",
+                  size_delta=0.0, record_mode="RGB", source=None) -> Path:
+    """S1's perception folder around a marks/1 sidecar: a manifest whose pages carry S1's
+    display-rgb record (the frame reference) and the sidecar as a written artefact, or not."""
+    import hashlib
+
+    pages = [{"page": p["file_page"], "width_pt": p["frame_check"]["size_expected_pt"][0] + size_delta,
+              "height_pt": p["frame_check"]["size_expected_pt"][1],
+              "rotation_applied": p["frame_check"]["rotation_expected"],
+              "rasters": [{"role": "display-rgb", "mode": record_mode, "width_px": 2481, "height_px": 3508,
+                           "raster_dpi": 300, "pixel_sha256": _pix(gt, p["file_page"])}]} for p in gt["pages"]]
+    folder = root / "perception"
+    (folder / "manifests").mkdir(parents=True)
+    raw = json.dumps(doc, sort_keys=True).encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    if artefact == "written":
+        (folder / f"{sha}.marks.json").write_bytes(raw)
+        art = {"role": "marks", "status": "written", "sha256": sha, "bytes": len(raw)}
+    else:
+        art = {"role": "marks", "status": artefact, "reason": "component-missing"}
+    src = source or gt["source"]["pdf_sha256"]
+    manifest = {"schema": "perception-manifest/1", "status": manifest_status, "source": {"sha256": src},
+                "artefacts": [art], "pages": pages}
+    (folder / "manifests" / f"{src}.{'0' * 64}.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return folder
+
+
+def _adapt_marks(tmp_path, gt, doc, **kw) -> tuple[dict, dict]:
+    folder = _marks_folder(tmp_path, gt, doc, **kw)
+    assert E.main(["adapt", "--from", "marks1", "--inputs", str(folder), "--out", str(tmp_path / "pred")]) == 0
+    pred = json.loads(next((tmp_path / "pred").glob("*.pred.json")).read_text(encoding="utf-8"))
+    summary = json.loads((tmp_path / "pred" / "adapt_summary.json").read_text(encoding="utf-8"))
+    return pred, summary
+
+
+def test_marks1_adapter_copies_marks_and_counters(scan_doc, tmp_path):
+    """GC43 Q1, Q4: a valid marks/1 → each page in S1's frame, its marks copied as written (S3's
+    fields are scan-pred/1's mark), each page counter copied to counters[] with a null N kept
+    null; no words, no tables, no abstention."""
+    S = _marks_schema()
+    gt = scan_doc("S07", "hard", 7).gt
+    total = len(gt["pages"])
+    doc = _marks_doc(S, gt, marks={1: [_stamp, _counter(1, total)], 2: [_counter(2, None)]})
+    assert S.validate(doc) == []
+    pred, summary = _adapt_marks(tmp_path, gt, doc)
+    assert pred["abstentions"] == [] and pred["counters"] == [{"file_page": 1, "n": 1, "N": total},
+                                                              {"file_page": 2, "n": 2, "N": None}]
+    assert [p["file_page"] for p in pred["pages"]] == [p["page"] for p in doc["pages"]]
+    for pp, mp in zip(pred["pages"], doc["pages"]):
+        assert pp["marks"] == mp["marks"] and pp["words"] == [] and pp["tables"] == []
+        assert pp["raster"] == {"role": "display-rgb", "mode": "RGB", "pixel_sha256": mp["frame"]["pixel_sha256"]}
+        assert pp["frame"]["rotation_applied"] == mp["frame"]["rotation_applied"]
+    assert pred["engine"]["configuration"] == f"marks/options-{doc['options_sha256'][:16]}"
+    assert pred["engine"]["fingerprint"]["options_sha256"] == doc["options_sha256"]
+    assert summary["undecided_total"] == {} and summary["synthetic"] is True
+
+
+def test_marks1_adapter_abstains_where_s3_did_not_decide(scan_doc, tmp_path):
+    """GC43 Q2: an undecided candidate is counted in adapt_summary.json, never in scan-pred/1; a
+    page S3 did not look at is absent and abstains with S3's reason; under
+    content-rotation-unresolved the page keeps its marks and abstains; a counter read as 0
+    (allowed by marks/1, below scan-pred/1's range) stays a mark and abstains, never rewritten."""
+    S = _marks_schema()
+    gt = scan_doc("S07", "hard", 7).gt
+    assert len(gt["pages"]) >= 3
+    doc = _marks_doc(S, gt, marks={1: [_stamp], 3: [_counter(0, 12)]}, undecided={1: [_undecided_checkbox]},
+                     refusals={1: ["content-rotation-unresolved"], 2: ["component-limit"]})
+    assert S.validate(doc) == []
+    pred, summary = _adapt_marks(tmp_path, gt, doc)
+    assert sorted((a["file_page"], a["family"], a["reason"]) for a in pred["abstentions"]) == [
+        (1, "marks", "content-rotation-unresolved"), (2, "marks", "component-limit"), (3, "pages", "counter-zero")]
+    pages = {p["file_page"]: p for p in pred["pages"]}
+    assert 2 not in pages and pages[1]["marks"] == doc["pages"][0]["marks"]
+    assert [mk["kind"] for mk in pages[3]["marks"]] == ["page_counter"] and pred["counters"] == []
+    sha = gt["source"]["pdf_sha256"]
+    assert summary["undecided_per_page_and_detector"] == {sha: {"1": {"checkbox": 1}}}
+    assert summary["undecided_total"] == {"checkbox": 1}
+    assert "undecided" not in json.dumps(pred)
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("size", "perception-frame-mismatch"), ("record-mode", "perception-frame-mismatch"),
+    ("invalid", "schema-invalid"), ("source", "schema-invalid"),
+    ("not-run", "marks-not-run: component-missing"), ("refused", "document-refused")])
+def test_marks1_adapter_checks_the_sidecar_and_the_frame(scan_doc, tmp_path, case, expected):
+    """GC43 Q1: S3's validator decides validity (a finding, or another PDF's sidecar, makes the
+    document abstain with schema-invalid); each page is checked against S1's display-rgb record
+    (FREEZE_S4 :20-25), the header's mode included; an unwritten sidecar abstains naming why."""
+    S = _marks_schema()
+    gt = scan_doc("S01", "clean", 2).gt
+    doc = _marks_doc(S, gt, marks={1: [_stamp]})
+    kw = {"size": {"size_delta": 0.5}, "record-mode": {"record_mode": "L"}, "source": {"source": "f" * 64},
+          "not-run": {"artefact": "not-run"}, "refused": {"manifest_status": "refused"}}.get(case, {})
+    if case == "invalid":
+        doc["pages"][0]["marks"][0]["confidence"] = 0.5
+        assert S.validate(doc)
+    pred, _ = _adapt_marks(tmp_path, gt, doc, **kw)
+    assert pred["pages"] == [] and pred["counters"] == []
+    if expected == "perception-frame-mismatch":
+        assert pred["abstentions"] == [{"file_page": p["file_page"], "family": "marks", "reason": expected}
+                                       for p in gt["pages"]]
+    else:
+        assert pred["abstentions"] == [{"file_page": None, "family": "marks", "reason": expected}]
+
+
+def test_marks1_contributes_no_words_and_is_never_scored_for_text_or_tables(scan_doc, tmp_path):
+    """GC43 Q3: marks1 declares no CER granularity, and score withholds cer, id and table for it
+    with the reason, instead of scoring an absence of words as misses."""
+    S = _marks_schema()
+    gt = scan_doc("S05", "clean", 5).gt
+    assert "marks1" not in E.ADAPTER_RULE
+    _adapt_marks(tmp_path, gt, _marks_doc(S, gt, marks={1: [_stamp]}))
+    _write(tmp_path / "gt", f"{gt['document']['doc_id']}.gt.json", gt)
+    code = E.main(["score", "--gt", str(tmp_path / "gt"), "--pred", str(tmp_path / "pred"), "--report",
+                   str(tmp_path / "rep"), "--metrics", "cer,id,table"])
+    rep = json.loads((tmp_path / "rep" / "report.json").read_text(encoding="utf-8"))
+    assert code == 0 and sorted(rep["metrics_withheld"]) == ["cer", "id", "table"]
+    assert all(why.startswith("marks1: ") for why in rep["metrics_withheld"].values())
+    assert rep["metrics"] == {} and "display-rgb" in rep["rasters"]["marks1"]
