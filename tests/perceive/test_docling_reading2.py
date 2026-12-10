@@ -3,7 +3,7 @@ perceive_docling — reading2/1: Tesseract with ocr-direct/1's argv, on the disp
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08
 
-S1 draft §3.5, FREEZE_S1 §1, INTERFACES GC1-GC3; P-S1.15. Synthetic pages only: invented
+S1 draft §3.5, FREEZE_S1 §1, INTERFACES GC1-GC3, GC41 (6); P-S1.15. Synthetic pages only: invented
 sentences in a standard PDF font. Tesseract tests run when the system ``tesseract`` and its
 ``eng``, ``fra`` and ``osd`` data exist.
 """
@@ -212,3 +212,66 @@ def test_two_readings_give_the_same_bytes():
     b = R.read_page(png, page=page, record=record, orientation=ORIENTATION)
     assert a["tsv_sha256"] == b["tsv_sha256"]
     assert M.canonical_json(a) == M.canonical_json(b)
+
+
+# ------------------------------------------------------------------ the word-order direction (GC41 (6))
+
+
+def _word(x, y, *, block=1, par=1, line=1, word=1, w=60, h=20):
+    """A word whose box has its centre at (x, y), px, top-left origin."""
+    return {"block": block, "par": par, "line": line, "word": word, "text": "w", "conf": 90.0,
+            "bbox": [x - w / 2, y - h / 2, x + w / 2, y + h / 2]}
+
+
+def _line(points, **key):
+    return [_word(x, y, word=i, **key) for i, (x, y) in enumerate(points, start=1)]
+
+
+@pytest.mark.parametrize("points, expected", [
+    ([(100, 500), (200, 500), (300, 500)], 0),     # left to right: upright
+    ([(300, 500), (200, 500), (100, 500)], 180),   # right to left: upside down
+    ([(500, 100), (500, 200), (500, 300)], 270),   # downwards: the clockwise turn that makes it upright
+    ([(500, 300), (500, 200), (500, 100)], 90),    # upwards
+])
+def test_word_order_gives_the_four_turns(points, expected):
+    assert R.word_order_rotation(_line(points)) == expected
+
+
+def test_word_order_reads_the_word_number_not_the_list_order():
+    words = _line([(100, 500), (200, 500), (300, 500)])
+    assert R.word_order_rotation(list(reversed(words))) == 0
+
+
+def test_word_order_with_no_line_of_two_words_is_none():
+    assert R.word_order_rotation([]) is None
+    assert R.word_order_rotation([_word(100, 100, line=1), _word(400, 100, line=2), _word(700, 100, line=3)]) is None
+
+
+def test_word_order_keys_a_line_by_block_par_and_line():
+    # Line 1 of block 1 and line 1 of block 2: one word each, so no direction. Keyed by line alone,
+    # the two would make one line, running downwards.
+    words = [_word(100, 100, block=1), _word(100, 900, block=2)]
+    assert R.word_order_rotation(words) is None
+
+
+def test_word_order_sums_the_lines():
+    words = (_line([(100, 100), (500, 100)], line=1)            # +400 in x
+             + _line([(100, 200), (100, 300)], line=2)          # +100 in y
+             + _line([(500, 400), (400, 400)], line=3))         # −100 in x
+    assert R.word_order_rotation(words) == 0                    # (300, 100): x dominates
+
+
+@pytest.mark.parametrize("second", [(100, 400), (100, -200)])
+def test_word_order_tie_is_none(second):
+    # |sx| = |sy| ≠ 0: no dominant axis.
+    words = _line([(100, 100), (400, 100)], line=1) + _line([(100, 100), second], line=2)
+    assert R.word_order_rotation(words) is None
+
+
+@requires_tesseract
+@pytest.mark.parametrize("rotate", [0, 90, 180, 270])
+def test_word_order_on_a_rendered_page_undoes_its_rotate(rotate):
+    png, record, page = rendered(rotate)
+    entry = R.read_page(png, page=page, record=record, orientation=ORIENTATION)
+    assert entry["status"] == "read"
+    assert R.word_order_rotation(entry["words"]) == (360 - rotate) % 360
