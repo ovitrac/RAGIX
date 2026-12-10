@@ -108,8 +108,8 @@ def test_g2_registry_declares_every_document_of_section_7():
     names = {f"S{k:02d}" for k in range(1, 17) if k != 13}
     names |= {f"S13{c}" for c in ("a", "ap", "b", "bp", "c", "cp", "d", "e")}
     names |= {"S01r", "S05r", "S08r", "S09r", "S12r", "S01s", "S05s", "S08s", "S09s"}
-    assert set(G.SCAN_RECIPES) == names
-    assert sum(r.pages for r in G.SCAN_RECIPES.values()) == 125  # S15 has 13 pages (GC28)
+    assert set(G.SCAN_RECIPES) == names | set(G.G4_CELLS)  # plus the G4 stamp set's four recipes
+    assert sum(G.SCAN_RECIPES[k].pages for k in names) == 125  # S15 has 13 pages (GC28)
     for r in G.SCAN_RECIPES.values():
         assert r.preset in G.SCAN_PRESETS and r.storage in G.STORAGES
 

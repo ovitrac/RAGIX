@@ -1924,13 +1924,15 @@ def _stamp_dates(page: DesignPage, mark: dict) -> None:
             page.mark_identifier(mark, mt.start(), v, "stamp_date", iso)
 
 
-def r08_watermark(b: DocBuilder, page: DesignPage) -> dict:
-    """R08: one large, low-contrast diagonal word, the same on every page."""
+def r08_watermark(b: DocBuilder, page: DesignPage, target: float | None = None) -> dict:
+    """R08: one large, low-contrast diagonal word, the same on every page. ``target``
+    (G4L only) replaces the document's drawn design ΔL*, the draw still made."""
     if b._watermark is None:
         st = b.st("watermark")
         b._watermark = (st.choice(WATERMARK_BY_LANG[b.lang]), st.uniform(0.35, 0.9), st.uniform(6.0, 20.0),
                         1.0 if st.bernoulli(0.5) else -1.0, st.uniform(-6.0, 6.0))
-    word, extent, target, sign, jitter = b._watermark
+    word, extent, drawn, sign, jitter = b._watermark
+    target = drawn if target is None else target
     per_pt = page.text_width(word, "sans_bold", 100.0) / 100.0
     size = extent * math.hypot(page.w_pt, page.h_pt) / per_pt
     angle = sign * (math.degrees(math.atan2(page.h_pt, page.w_pt)) + jitter)
@@ -1943,16 +1945,21 @@ def _stamp_centre(st: Stream, page: DesignPage) -> tuple[float, float]:
     return st.uniform(0.32, 0.68) * page.w_pt, st.uniform(0.22, 0.40) * page.h_pt
 
 
-def r09_coloured(b: DocBuilder, page: DesignPage) -> dict:
-    """R09: a red or blue stamp, rectangular or round frame, with a date inside."""
+def r09_coloured(b: DocBuilder, page: DesignPage, *, target: float | None = None, bordered: bool = True) -> dict:
+    """R09: a red or blue stamp, rectangular or round frame, with a date inside. At G4
+    (GC39 (6)) ``target`` sets the design ΔL* in place of the drawn alpha (the draw still
+    made), and ``bordered=False`` draws the same stamp without its frame (the draft's R09u)."""
     st = b.st(f"r09:{page.tag}")
     ink = st.choice((INK_RED, INK_BLUE))
     frame = st.choice(("rect", "round"))
     word = st.choice(COLOURED_STAMP_WORDS[b.lang])
     date = make_date(st, b.lang, st.choice(("dmy", "iso")))
     centre, angle, size = _stamp_centre(st, page), _stamp_angle(st), st.uniform(16.0, 24.0)
-    mark = page.stamp(f"{word}\n{date.printed}", centre, angle, size=size, ink=ink, alpha=st.randint(200, 255),
-                      bordered=True, recipe="stamp_coloured", layer="colour", frame=frame)
+    alpha = st.randint(200, 255)
+    if target is not None:
+        alpha = alpha_for_contrast(ink, target)
+    mark = page.stamp(f"{word}\n{date.printed}", centre, angle, size=size, ink=ink, alpha=alpha,
+                      bordered=bordered, recipe="stamp_coloured", layer="colour", frame=frame)
     page.mark_identifier(mark, len(word) + 1, date.printed, "stamp_date", date.iso)
     return mark
 
@@ -2085,15 +2092,16 @@ def r07_stamp(b: DocBuilder, page: DesignPage, target: float, *, bordered: bool 
     return mark
 
 
-def r08b_outline(b: DocBuilder, page: DesignPage, *, stroke: int, target: float) -> dict:
-    """R08b: a large hollow diagonal word (stroke only), crossing text and rules."""
+def r08b_outline(b: DocBuilder, page: DesignPage, *, stroke: int, target: float,
+                 ink: tuple[int, int, int] = (150, 150, 150)) -> dict:
+    """R08b: a large hollow diagonal word (stroke only), crossing text and rules. S15 draws
+    it in grey 150 (cap 37.92); G4 in grey 110 (cap 53.56, GC39 (6))."""
     st = b.st(f"r08b:{page.tag}")
     word = st.choice(WATERMARK_BY_LANG[b.lang])
     per_pt = page.text_width(word, "sans_bold", 100.0) / 100.0
     size = st.uniform(0.55, 0.8) * math.hypot(page.w_pt, page.h_pt) / per_pt
     angle = (1.0 if st.bernoulli(0.5) else -1.0) * (math.degrees(math.atan2(page.h_pt, page.w_pt))
                                                      + st.uniform(-5.0, 5.0))
-    ink = (150, 150, 150)
     return page.stamp(word, (page.w_pt / 2.0, page.h_pt * 0.52), angle, size=size, ink=ink,
                       alpha=alpha_for_contrast(ink, target), bordered=False, recipe="watermark_outline",
                       layer="light", outline_px=stroke)
@@ -2596,6 +2604,71 @@ def doc_s10(b: DocBuilder) -> None:
             r10_dark(b, page, bordered=True)
 
 
+# -- the G4 stamp set (S4 draft §7.2; GC39 (4), (6)) --------------------------------
+#: Measured ΔL* bins of the G4 cells (§7.2); [0, 10) is the declared limit.
+G4_BINS = ("0-10", "10-20", "20-30", "30+")
+#: Design ΔL* per bin (GC39 (6), provisional until GC39 (3)), set off the bin edges by more than
+#: the measured drift (hard −2.4 at 10-20, +0.72 at most). Keys: ink family, or R08b's stroke.
+#: Grey and red cannot reach §7.2's 60 (caps 53.56 and 57.55), hence 50 and 55.
+G4_TARGETS: dict = {"grey": ((5.0, 7.0), (14.0, 16.0, 18.0), (24.0, 26.0, 28.0), (35.0, 42.0, 50.0)),
+                    "colour": ((5.0, 7.0), (14.0, 16.0, 18.0), (24.0, 26.0, 28.0), (35.0, 45.0, 55.0)),
+                    2: ((8.0,), (20.0,), (33.0,), (50.0,)),
+                    3: ((5.0,), (15.0,), (25.0,), (33.0, 40.0)),
+                    5: ((5.0,), (15.0,), (25.0,), (33.0, 40.0))}
+G4_STROKES = (2, 3, 5)
+
+
+def _g4_target(key, bin_index: int, k: int) -> float:
+    """The bin's design levels rotate with ``k`` (the seed, offset by the page's place in its bin)."""
+    levels = G4_TARGETS[key][bin_index]
+    return levels[k % len(levels)]
+
+
+def _g4_page(b: DocBuilder, recipes: tuple[str, ...]) -> DesignPage:
+    """One G4 page: a title line, and body text under the mark or not, by a seeded draw (the
+    truth's ``overlaps_text_ids`` records which, §7.2's "over text or not")."""
+    page = b.new_page(recipes=recipes)
+    st = b.st(f"g4:{page.tag}")
+    page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
+    page.y += 26.0
+    if st.bernoulli(0.5):
+        _body_paragraphs(page, st, b.lang, n_par=6)
+    return page
+
+
+def doc_g4l(b: DocBuilder) -> None:
+    """G4L, the light cells: per measured bin, R07 (grey 110, bordered), R08 (watermark) and
+    R08b (outline, grey 110, stroke 2, 3 or 5 px by seed), one mark per page."""
+    stroke = G4_STROKES[b.seed % len(G4_STROKES)]
+    for i in range(len(G4_BINS)):
+        page = _g4_page(b, ("R07",))
+        r07_stamp(b, page, _g4_target("grey", i, b.seed))
+        page = _g4_page(b, ("R08",))
+        r08_watermark(b, page, target=_g4_target("grey", i, b.seed + 1))
+        page = _g4_page(b, ("R08b",))
+        r08b_outline(b, page, stroke=stroke, target=_g4_target(stroke, i, b.seed), ink=GREY_STAMP)
+
+
+def doc_g4c(b: DocBuilder) -> None:
+    """G4C, the colour cells: per measured bin, one R09 (bordered), on office pages (RGB)."""
+    for i in range(len(G4_BINS)):
+        r09_coloured(b, _g4_page(b, ("R09",)), target=_g4_target("colour", i, b.seed))
+
+
+def doc_g4g(b: DocBuilder) -> None:
+    """G4G, "colour, lost to grey" (GC34 (12)): per measured bin, R09 bordered and R09 without
+    its frame, on hard pages (L); reported per bordered and unbordered, never gated."""
+    for i in range(len(G4_BINS)):
+        for k, bordered in enumerate((True, False)):
+            r09_coloured(b, _g4_page(b, ("R09",)), target=_g4_target("colour", i, b.seed + k), bordered=bordered)
+
+
+def doc_g4d(b: DocBuilder) -> None:
+    """G4D, the dark cells: R10b (bordered) and R10 (unbordered), black, α 217-255."""
+    r10_dark(b, _g4_page(b, ("R10b",)), bordered=True)
+    r10_dark(b, _g4_page(b, ("R10",)), bordered=False)
+
+
 # -- R17 text layers ---------------------------------------------------------------
 # Layer text is base-14 Courier, WinAnsi, not embedded (§3.4 R17). Every glyph
 # advances 0.6 em, so a layer word's box is exact arithmetic; the vertical extent
@@ -3094,6 +3167,11 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("S14", doc_s14, ("R18", "R19"), "office", 3),
     _r("S15", doc_s15, ("R08b",), "office", 13),
     _r("S16", doc_s16, ("R02", "R04", "R04b", "R05", "R05d", "R18", "R06"), "clean", 4),
+    # the G4 stamp set (§7.2, GC39 (6)); the set file pairs each document with its preset
+    _r("G4L", doc_g4l, ("R07", "R08", "R08b"), "office", 12),
+    _r("G4C", doc_g4c, ("R09",), "office", 4),
+    _r("G4G", doc_g4g, ("R09",), "hard", 8),
+    _r("G4D", doc_g4d, ("R10", "R10b"), "office", 2),
 ] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
   + [_r(f"{d}s", None, (), p, n, "sideways90", d) for d, p, n in
@@ -3298,6 +3376,117 @@ def toolchain_key(toolchain: dict) -> str:
 
 EXPECTED_SHA256 = GROUND_TRUTH_DIR / "expected_sha256.json"
 EXPECTED_SETS = ("set_g2.json", "set_g2_test.json")
+
+
+# ------------------------------------------------------- the G4 stamp set: sizing (§7.2)
+
+SET_G4_STAMPS = GROUND_TRUTH_DIR / "set_g4_stamps.json"
+#: Seeds a test split never uses (GC39 (3)): exploration seeds, measured outside every set.
+RESERVED_EXPLORATION_SEEDS = {"S15 bins, GC39 (1)": tuple(range(20, 26)), "S1 runs A and B": (20, 21)}
+#: Every test split's seeds are at least this (G2: calibration + 1000; G4: from 3000).
+TEST_SEED_MIN = 1000
+G4_SEED0 = {"calibration": 2000, "test": 3000}
+#: Marks per cell by measured ΔL* (§7.2; GC39 (6)): gated and limit cells alike; G4G is reported only.
+G4_N = {"calibration": 12, "test": 35}
+G4_N_GREY = {"calibration": 4, "test": 12}
+G4_MAX_SEEDS = 200
+G4_CELLS = {"G4L": tuple(f"light|{b}" for b in G4_BINS),
+            "G4C": tuple(f"colour|{b}" for b in G4_BINS),
+            "G4G": tuple(f"colour-lost-to-grey-{f}|{b}" for f in ("bordered", "unbordered") for b in G4_BINS),
+            "G4D": ("dark-bordered|30+", "dark-unbordered|30+")}
+
+
+def g4_preset(recipe: str, seed: int) -> str:
+    """G4C office (RGB: every mark counts in a colour cell), G4G hard (L), the others office or
+    hard by seed pairs, (seed // 2) % 2: seed parity is the language (§7), so a parity rule
+    would make every office page English and every hard page French."""
+    if recipe == "G4C":
+        return "office"
+    if recipe == "G4G":
+        return "hard"
+    return "office" if (seed // 2) % 2 == 0 else "hard"
+
+
+def g4_cell(mark: dict, page: dict) -> str | None:
+    """A stamp's G4 cell: layer × measured ΔL* bin (§7.2). A design-colour stamp on a page stored
+    grey is "colour, lost to grey", by bordered (GC34 (12)); dark splits by bordered. None when
+    the contrast was not measured."""
+    m = mark.get("contrast_dL_measured")
+    if mark["kind"] != "stamp" or m is None:
+        return None
+    layer = mark["layer"]
+    if layer == "colour" and any(d["step"] == "greyscale" for d in page["degradations"]):
+        layer = "colour-lost-to-grey-" + ("bordered" if mark["bordered"] else "unbordered")
+    elif layer == "dark":
+        layer = "dark-" + ("bordered" if mark["bordered"] else "unbordered")
+    return f"{layer}|{G4_BINS[0 if m < 10 else 1 if m < 20 else 2 if m < 30 else 3]}"
+
+
+def size_g4_stamps(*, fonts: FontSet | None = None, log=None) -> dict:
+    """The sizing run (§7.2, P-S4.33): per recipe and split, seeds in increasing order from
+    ``G4_SEED0`` until every cell the recipe feeds holds its n by measured ΔL*. Deterministic,
+    so it replays. Returns the set file's content; ``write_g4_stamps`` writes it."""
+    fonts = fonts or find_fonts()
+    docs, cells = [], {}
+    for split in SPLITS:
+        for recipe, names in G4_CELLS.items():
+            n = (G4_N_GREY if recipe == "G4G" else G4_N)[split]
+            counts = dict.fromkeys(names, 0)
+            seed = G4_SEED0[split]
+            while min(counts.values()) < n:
+                if seed - G4_SEED0[split] >= G4_MAX_SEEDS:
+                    raise ScanGenError(f"{recipe} {split}: cells not filled in {G4_MAX_SEEDS} seeds: {counts}")
+                preset = g4_preset(recipe, seed)
+                _, gt = build_document(recipe, preset, seed, fonts=fonts)
+                marks = []
+                for page in gt["pages"]:
+                    for mk in page["marks"]:
+                        cell = g4_cell(mk, page)
+                        if cell in counts:
+                            counts[cell] += 1
+                        marks.append({"file_page": page["file_page"], "design": mk["contrast_dL_design"],
+                                      "measured": mk["contrast_dL_measured"], "cell": cell})
+                docs.append({"name": f"{recipe}-{'t' if split == 'test' else 'c'}{seed}", "recipe": recipe,
+                             "preset": preset, "seed": seed, "doc_id": gt["document"]["doc_id"],
+                             "pages": len(gt["pages"]), "language": gt["document"]["language"],
+                             "storage": "upright", "twin_of": None, "split": split, "marks": marks})
+                if log:
+                    log(f"{split} {recipe} {seed} {preset}: {counts}")
+                seed += 1
+            cells.setdefault(split, {}).update(counts)
+    return {"schema": "scan-set/1", "set": "g4_stamps", "split": None, "synthetic": True, "label": LABEL,
+            "author": "Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-09",
+            "description": ("SYNTHETIC. The G4 stamp set (FREEZE_S4 :29; S4 draft §7.2; GC39 (3), (6)), both "
+                            "splits, one mark per page, sized by measured ΔL* by size_g4_stamps(). Its design "
+                            "table is provisional until GC39 (3). The test split is Q1's fresh seeds: no "
+                            "detector runs on it before the G4 scoring run (INTERFACES §7). G4C is office only "
+                            "(its colour cells count RGB pages); G4G, hard only, is reported, never gated."),
+            "seed_rule": (f"calibration from {G4_SEED0['calibration']}, test from {G4_SEED0['test']}, in increasing "
+                          "order per recipe until every cell holds its n; G4L and G4D office or hard by "
+                          "(seed // 2) % 2. Reserved, never in a test split: "
+                          + "; ".join(f"{k} {list(v)}" for k, v in RESERVED_EXPLORATION_SEEDS.items())),
+            "n_per_cell": {"G4L, G4C, G4D": G4_N, "G4G": G4_N_GREY},
+            "documents": docs,
+            "totals": {"documents": len(docs), "pages": sum(d["pages"] for d in docs), "cells": cells}}
+
+
+def write_g4_stamps(*, fonts: FontSet | None = None, path: Path = SET_G4_STAMPS, log=None) -> dict:
+    """Run the sizing and write ``set_g4_stamps.json``: one document per line, as the G2 set files.
+
+    PYTHONPATH=. python -B -c "from tests.perceive import scan_generators as G; G.write_g4_stamps(log=print)"
+    """
+    global _SPLIT_INDEX
+    data = size_g4_stamps(fonts=fonts, log=log)
+    head = {k: v for k, v in data.items() if k not in ("documents", "totals")}
+    out = ["{"] + [f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}," for k, v in head.items()]
+    out.append('  "documents": [')
+    out.append(",\n".join(f"    {json.dumps(d, ensure_ascii=False)}" for d in data["documents"]))
+    out.append("  ],")
+    out.append(f'  "totals": {json.dumps(data["totals"], ensure_ascii=False)}')
+    out.append("}")
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    _SPLIT_INDEX = None  # the split labels now include this file
+    return data
 
 
 def document_hashes(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> dict[str, str]:
