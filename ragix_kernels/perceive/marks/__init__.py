@@ -10,6 +10,8 @@ extra, import them inside their functions.
 - `schema`: canonical bytes, `options_sha256`, `mark_id`, the header, the validator and the
   fail-closed writer `dumps`.
 - `options`: the declared defaults (options, limits, detector versions).
+- `frontend`: the detectors' common front end (ink layers, page skew, axis deviation); OpenCV and
+  numpy imported inside its functions. Import it as a module; it is not re-exported here.
 """
 
 from ragix_kernels.perceive.marks.options import default_limits, default_options, detector_versions

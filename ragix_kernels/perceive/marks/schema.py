@@ -38,6 +38,10 @@ v0.6 but is not written there as a rule:
 - `status` is `MARKS` when any page has a mark, else `REFUSED` when any page has a refusal (P-S3.23),
   else `NO_MARKS_FOUND`.
 
+`skew_deg` is null exactly when the page has no dark ink at the measuring scale (`skew.scale`),
+where every candidate angle ties and nothing is measured (GC44 (a), (a′); INTERFACES v1.0.56,
+v1.0.58). Otherwise it is a multiple of `skew.step_deg` within ± `skew.range_deg`.
+
 Not checked here (so nobody reads more into a clean result): that a polygon is a rectangle
 (quantisation breaks exactness), that its first edge follows `angle_deg`, that a box lies inside the
 page, and that `signals` hold no coordinate beyond a guard on key names (`COORDINATE_KEYS`).
@@ -597,8 +601,9 @@ def _check_frame(p: _Problems, path: str, frame: Any, ctx: Mapping[str, Any],
         _float(p, f"{path}.content_rotation_conf", conf)
     if frame.get("content_rotation_source") != CONTENT_ROTATION_SOURCE:
         p.add(f"{path}.content_rotation_source", f"must be {CONTENT_ROTATION_SOURCE!r}")
-    skew = frame.get("skew_deg")
-    if _float(p, f"{path}.skew_deg", skew, lo=-ctx["options"]["range_deg"], hi=ctx["options"]["range_deg"]):
+    skew = frame.get("skew_deg")  # null: no dark ink at the measuring scale (GC44 (a), (a′))
+    if skew is not None and _float(p, f"{path}.skew_deg", skew, lo=-ctx["options"]["range_deg"],
+                                   hi=ctx["options"]["range_deg"]):
         steps = skew / ctx["options"]["step_deg"]
         if abs(steps - round(steps)) > 1e-6:
             p.add(f"{path}.skew_deg", f"{skew!r} is not a multiple of skew.step_deg")

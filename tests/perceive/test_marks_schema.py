@@ -295,6 +295,15 @@ def test_rotation_unresolved_page_is_valid():
     assert validate(doc) == []
 
 
+def test_skew_is_null_on_a_page_without_dark_ink():
+    """GC44 (a), (a′): no dark ink at the measuring scale, so `skew_deg` is null; the key stays (GC9)."""
+    doc = example_doc()
+    _page(doc)["frame"]["skew_deg"] = None
+    assert validate(doc) == []
+    _page(doc)["frame"].pop("skew_deg")
+    assert validate(doc) == ["pages[0].frame: missing field(s) ['skew_deg']"]
+
+
 def test_document_status_rule():
     marks = {"marks": [{}], "refusals": []}
     refused = {"marks": [], "refusals": [{}]}
