@@ -17,6 +17,8 @@ Standard library only (S1 draft §3.5).
   ``pages`` (GC3): a different pdfium build changes it, through ``raster``.
 - ``orientation_ref`` is copied per page from the manifest's ``orientation``: recorded, never
   consumed, and never at the top level, where a result would enter the configuration hash.
+- ``word_order_rotation`` gives a page's reading direction from its words (INTERFACES GC41 (6)).
+  It never gives an angle to act on; a consumer uses it only to withhold ``orientation/1``'s.
 """
 
 from __future__ import annotations
@@ -95,6 +97,36 @@ def parse_tsv(text: str) -> list[dict[str, Any]]:
                       "text": row["text"], "conf": float(row["conf"]),
                       "bbox": [left, top, left + int(row["width"]), top + int(row["height"])]})
     return words
+
+
+def word_order_rotation(words: Sequence[Mapping[str, Any]]) -> int | None:
+    """The reading direction of a page's psm 1 words, as ``content_rotation``, or ``None``.
+
+    INTERFACES GC41 (6), measured as ``psm1_direction`` on G2 (``G2_prep/S1_g2_measure``).
+    For each line, keyed by (``block``, ``par``, ``line``) and holding at least two words, the
+    vector from the first word's box centre to the last's, in ``word`` order, is summed over the
+    page. The box frame is ``parse_tsv``'s: px, top-left origin, y downwards. The dominant axis
+    gives the clockwise turn that makes the text upright: +x 0, −x 180, +y 270, −y 90.
+    ``None`` when no line holds two words, or when |sx| = |sy| (a tie, as in GC44 (a′)).
+    Pure, with no threshold and nothing fitted.
+    """
+    lines: dict[tuple[int, int, int], list[Mapping[str, Any]]] = {}
+    for w in words:
+        lines.setdefault((w["block"], w["par"], w["line"]), []).append(w)
+    sx = sy = 0.0
+    for line in lines.values():
+        if len(line) < 2:
+            continue
+        ordered = sorted(line, key=lambda w: w["word"])
+        (x0, y0), (x1, y1) = (((w["bbox"][0] + w["bbox"][2]) / 2, (w["bbox"][1] + w["bbox"][3]) / 2)
+                              for w in (ordered[0], ordered[-1]))
+        sx += x1 - x0
+        sy += y1 - y0
+    if abs(sx) > abs(sy):
+        return 0 if sx > 0 else 180
+    if abs(sy) > abs(sx):
+        return 270 if sy > 0 else 90
+    return None
 
 
 def read_page(png: bytes, *, page: Mapping[str, Any], record: Mapping[str, Any],
