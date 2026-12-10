@@ -42,6 +42,10 @@ v0.6 but is not written there as a rule:
 where every candidate angle ties and nothing is measured (GC44 (a), (a′); INTERFACES v1.0.56,
 v1.0.58). Otherwise it is a multiple of `skew.step_deg` within ± `skew.range_deg`.
 
+A page counter's `n` is at least 1, and so is its `N` when the total is printed (GC43 Q6;
+INTERFACES v1.0.48, v1.0.56). A 0 read in the band is not a counter: the detector leaves it
+undecided as `counter-unparsed`.
+
 Not checked here (so nobody reads more into a clean result): that a polygon is a rectangle
 (quantisation breaks exactness), that its first edge follows `angle_deg`, that a box lies inside the
 page, and that `signals` hold no coordinate beyond a guard on key names (`COORDINATE_KEYS`).
@@ -539,9 +543,9 @@ def _check_mark(p: _Problems, path: str, mark: Any, ctx: Mapping[str, Any], page
         _float(p, f"{path}.solidity_oriented", mark.get("solidity_oriented"), lo=0.0, hi=1.0)
         _int(p, f"{path}.knockout_holes", mark.get("knockout_holes"), lo=0)
     elif kind == "page_counter":
-        _int(p, f"{path}.n", mark.get("n"), lo=0)
+        _int(p, f"{path}.n", mark.get("n"), lo=1)  # no page 0, nor a total of 0 (GC43 Q6)
         if mark.get("N") is not None:
-            _int(p, f"{path}.N", mark.get("N"), lo=0)
+            _int(p, f"{path}.N", mark.get("N"), lo=1)
         _text(p, f"{path}.pattern", mark.get("pattern"))
         _choice(p, f"{path}.band", mark.get("band"), BANDS)
         _text(p, f"{path}.raw", mark.get("raw"))

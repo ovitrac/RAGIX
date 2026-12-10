@@ -456,6 +456,8 @@ INVALID = [
     ("layer vocabulary", _set(_stamp, "layer", "red"), "layer: 'red' is not one of"),
     ("state vocabulary", _set(lambda d: find(d, "checkbox"), "state", "ticked"), "state: 'ticked' is not one of"),
     ("band vocabulary", _set(lambda d: find(d, "page_counter"), "band", "middle"), "band: 'middle' is not one of"),
+    ("counter page 0", _set(lambda d: find(d, "page_counter"), "n", 0), ".n: 0 is below 1"),
+    ("counter total 0", _set(lambda d: find(d, "page_counter"), "N", 0), ".N: 0 is below 1"),
     ("colour keys", lambda d: _stamp(d)["colour"].update(hex="#c43430"), "foreign field(s) ['hex']"),
     ("chroma off hypot(a, b)", lambda d: _stamp(d)["colour"].update(chroma=10.0), "is not hypot(a*, b*)"),
     ("rule not declared", _set(_stamp, "rule", "ST9-made-up"), "is not declared in options.stamp.confidence"),

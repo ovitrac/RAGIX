@@ -886,9 +886,8 @@ def adapt_marks1(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
     - A page S3 did not look at abstains with S3's reason; under ``content-rotation-unresolved``
       the page keeps its marks and the abstention stands for page counters and strike-throughs.
     - Marks are copied as written (S3's fields are scan-pred/1's ``$defs/mark``); each page
-      counter is copied to ``counters[]`` as read, a null ``n`` or ``N`` left null (Q4). marks/1
-      allows a 0 that scan-pred/1's ``counters[]`` does not (it starts at 1): such a counter stays
-      in ``marks`` and abstains in the pages family with ``counter-zero``, never rewritten.
+      counter is copied to ``counters[]`` as read, a null ``n`` or ``N`` left null (Q4). Both
+      schemas start a counter at 1 (Q6), so a 0 is schema-invalid, never copied.
     - ``undecided[]`` is not carried; ``undecided_counts`` gives its count per page and detector
       for ``adapt``'s summary (Q2).
     """
@@ -935,9 +934,7 @@ def adapt_marks1(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
             pred["undecided_counts"][str(n)] = dict(sorted(counts.items()))
         f = mp["frame"]
         for mk in mp["marks"]:
-            if mk["kind"] == "page_counter" and 0 in (mk["n"], mk["N"]):
-                pred["abstentions"].append({"file_page": n, "family": "pages", "reason": "counter-zero"})
-            elif mk["kind"] == "page_counter":
+            if mk["kind"] == "page_counter":
                 pred["counters"].append({"file_page": n, "n": mk["n"], "N": mk["N"]})
         pred["pages"].append({"file_page": n,
                               "frame": {k: f[k] for k in ("origin", "unit", "width_pt", "height_pt", "rotation_applied",

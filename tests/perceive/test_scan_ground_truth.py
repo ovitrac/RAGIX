@@ -210,8 +210,16 @@ def _pred_from_truth(gt: dict) -> dict:
             "abstentions": [{"file_page": 1, "family": "checkbox", "reason": "checkbox-state-undecided"}]}
 
 
+def _counter_mark(n, N) -> dict:
+    return {"kind": "page_counter", "bbox": [270.0, 800.0, 330.0, 810.0],
+            "polygon": [[270.0, 800.0], [330.0, 800.0], [330.0, 810.0], [270.0, 810.0]], "angle_deg": 0.0,
+            "n": n, "N": N}
+
+
 def test_prediction_schema_accepts_a_reading_and_undeclared_pages(scan_doc):
     pred = _pred_from_truth(scan_doc("S11", "clean", 20).gt)
+    assert not _errors(PRED_VALIDATOR, pred)
+    pred["pages"][0]["marks"] += [_counter_mark(1, 3), _counter_mark(2, None), _counter_mark(None, None)]
     assert not _errors(PRED_VALIDATOR, pred)
     # A page with no frame or raster is a per-page refusal in scan_eval, not schema-invalid.
     del pred["pages"][0]["raster"], pred["pages"][1]["frame"]
@@ -219,7 +227,8 @@ def test_prediction_schema_accepts_a_reading_and_undeclared_pages(scan_doc):
 
 
 @pytest.mark.parametrize("breach", ["unknown-adapter", "word-without-polygon", "redaction-with-text", "bad-role",
-                                    "extra-page-key", "mark-angle-out-of-range"])
+                                    "extra-page-key", "mark-angle-out-of-range", "counter-mark-n-zero",
+                                    "counter-mark-N-zero"])
 def test_prediction_schema_refuses(scan_doc, breach):
     pred = _pred_from_truth(scan_doc("S11", "clean", 20).gt)
     page = pred["pages"][0]
@@ -236,6 +245,10 @@ def test_prediction_schema_refuses(scan_doc, breach):
         page["osd"] = {}
     elif breach == "mark-angle-out-of-range":
         page["marks"][0]["angle_deg"] = -90.0
+    elif breach == "counter-mark-n-zero":  # GC43 Q6: a page counter starts at 1, as counters[] does
+        page["marks"].append(_counter_mark(0, 3))
+    elif breach == "counter-mark-N-zero":
+        page["marks"].append(_counter_mark(1, 0))
     assert _errors(PRED_VALIDATOR, pred), breach
 
 
