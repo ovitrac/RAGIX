@@ -653,20 +653,19 @@ def test_marks1_adapter_copies_marks_and_counters(scan_doc, tmp_path):
 def test_marks1_adapter_abstains_where_s3_did_not_decide(scan_doc, tmp_path):
     """GC43 Q2: an undecided candidate is counted in adapt_summary.json, never in scan-pred/1; a
     page S3 did not look at is absent and abstains with S3's reason; under
-    content-rotation-unresolved the page keeps its marks and abstains; a counter read as 0
-    (allowed by marks/1, below scan-pred/1's range) stays a mark and abstains, never rewritten."""
+    content-rotation-unresolved the page keeps its marks and abstains."""
     S = _marks_schema()
     gt = scan_doc("S07", "hard", 7).gt
-    assert len(gt["pages"]) >= 3
-    doc = _marks_doc(S, gt, marks={1: [_stamp], 3: [_counter(0, 12)]}, undecided={1: [_undecided_checkbox]},
+    assert len(gt["pages"]) >= 2
+    doc = _marks_doc(S, gt, marks={1: [_stamp]}, undecided={1: [_undecided_checkbox]},
                      refusals={1: ["content-rotation-unresolved"], 2: ["component-limit"]})
     assert S.validate(doc) == []
     pred, summary = _adapt_marks(tmp_path, gt, doc)
     assert sorted((a["file_page"], a["family"], a["reason"]) for a in pred["abstentions"]) == [
-        (1, "marks", "content-rotation-unresolved"), (2, "marks", "component-limit"), (3, "pages", "counter-zero")]
+        (1, "marks", "content-rotation-unresolved"), (2, "marks", "component-limit")]
     pages = {p["file_page"]: p for p in pred["pages"]}
     assert 2 not in pages and pages[1]["marks"] == doc["pages"][0]["marks"]
-    assert [mk["kind"] for mk in pages[3]["marks"]] == ["page_counter"] and pred["counters"] == []
+    assert pred["counters"] == []
     sha = gt["source"]["pdf_sha256"]
     assert summary["undecided_per_page_and_detector"] == {sha: {"1": {"checkbox": 1}}}
     assert summary["undecided_total"] == {"checkbox": 1}
@@ -676,18 +675,22 @@ def test_marks1_adapter_abstains_where_s3_did_not_decide(scan_doc, tmp_path):
 @pytest.mark.parametrize("case, expected", [
     ("size", "perception-frame-mismatch"), ("record-mode", "perception-frame-mismatch"),
     ("invalid", "schema-invalid"), ("source", "schema-invalid"),
+    ("counter-n-zero", "schema-invalid"), ("counter-N-zero", "schema-invalid"),
     ("not-run", "marks-not-run: component-missing"), ("refused", "document-refused")])
 def test_marks1_adapter_checks_the_sidecar_and_the_frame(scan_doc, tmp_path, case, expected):
     """GC43 Q1: S3's validator decides validity (a finding, or another PDF's sidecar, makes the
     document abstain with schema-invalid); each page is checked against S1's display-rgb record
-    (FREEZE_S4 :20-25), the header's mode included; an unwritten sidecar abstains naming why."""
+    (FREEZE_S4 :20-25), the header's mode included; an unwritten sidecar abstains naming why.
+    GC43 Q6: a page counter of 0, n or a printed N, is such a finding."""
     S = _marks_schema()
     gt = scan_doc("S01", "clean", 2).gt
-    doc = _marks_doc(S, gt, marks={1: [_stamp]})
+    counter = {"counter-n-zero": [_counter(0, 12)], "counter-N-zero": [_counter(1, 0)]}.get(case, [])
+    doc = _marks_doc(S, gt, marks={1: [_stamp] + counter})
     kw = {"size": {"size_delta": 0.5}, "record-mode": {"record_mode": "L"}, "source": {"source": "f" * 64},
           "not-run": {"artefact": "not-run"}, "refused": {"manifest_status": "refused"}}.get(case, {})
     if case == "invalid":
         doc["pages"][0]["marks"][0]["confidence"] = 0.5
+    if case in ("invalid", "counter-n-zero", "counter-N-zero"):
         assert S.validate(doc)
     pred, _ = _adapt_marks(tmp_path, gt, doc, **kw)
     assert pred["pages"] == [] and pred["counters"] == []

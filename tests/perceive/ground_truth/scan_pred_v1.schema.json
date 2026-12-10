@@ -190,8 +190,8 @@
         "ink_below": {"type": ["number", "null"]},
         "solidity_oriented": {"type": ["number", "null"]},
         "knockout_holes": {"type": ["integer", "null"]},
-        "n": {"type": ["integer", "null"]},
-        "N": {"type": ["integer", "null"]},
+        "n": {"type": ["integer", "null"], "minimum": 1},
+        "N": {"type": ["integer", "null"], "minimum": 1},
         "pattern": {"type": ["string", "null"]},
         "band": {"enum": ["head", "foot"]},
         "raw": {"type": ["string", "null"]}
