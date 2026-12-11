@@ -322,7 +322,8 @@ def test_p_s1_4_a_missing_component_is_unavailable(tmp_path, kwargs, signals):
 
 @requires_scan_env
 def test_disabled_readings_are_not_run(tmp_path):
-    config = {**OPTIONS, "reading2": {"enabled": False}, "marks": {"enabled": False}}
+    config = {**OPTIONS, "reading2": {"enabled": False}, "orientation": {"pre_orient": False},
+              "marks": {"enabled": False}}
     reply = run_runner(tmp_path, [place(tmp_path / "in", text_pdf())], config=config)[0]
     artefacts = {a["role"]: a for a in reply["core"]["artefacts"]}
     assert artefacts["reading2"] == {"role": "reading2", "status": "not-run", "reason": "disabled"}

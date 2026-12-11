@@ -135,8 +135,10 @@ def runs(tmp_path_factory):
 
 
 @requires_scan_env
-def test_the_outputs_are_the_four_hashed_ones(runs):
-    assert set(runs[0]) == {"docling", "confidence", "reading2", "core"}
+def test_the_outputs_are_the_hashed_ones(runs):
+    # Page 2 displays sideways, so it is turned (GC41 (10)): the copy is hashed too, and P-S1.9 and
+    # P-S1.10 cover its bytes.
+    assert set(runs[0]) == {"docling", "confidence", "reading2", "preoriented", "core"}
 
 
 @requires_scan_env

@@ -3,7 +3,7 @@ perceive_docling — frames: the displayed frame on /Rotate 90, 180, 270 and on 
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08
 
-S1 draft §3.3, §5, FREEZE_S1 §1; P-S1.11 (size part), P-S1.12, P-S1.23. The item-residual
+S1 draft §3.3, §5, FREEZE_S1 §1; P-S1.11 (size part), P-S1.12, P-S1.23; GC41 (10) pre-orientation. The item-residual
 criterion of P-S1.11 (F7) is measured at G2 on S4's set, not here. Live tests need the scan
 environment (``RAGIX_SCAN_PYTHON``, ``RAGIX_SCAN_MODELS``). Synthetic documents only.
 """
@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "tests" / "saqqara"))
 from generators import _pdf_assemble, _pdf_escape, _pdf_stream  # noqa: E402
 
 from ragix_kernels.perceive import manifest as M  # noqa: E402
+from ragix_kernels.perceive import preorient as P  # noqa: E402
 from ragix_kernels.perceive.raster import FRAME_TOL_PT  # noqa: E402
 
 # ------------------------------------------------------------------ live-run support (S1's own)
@@ -170,3 +171,121 @@ def test_both_rasters_share_the_display_frame(frames):
             assert 0 <= rgb["height_px"] - page["height_pt"] * 300 / 72 <= 1
             assert r2_page["frame"]["pixel_sha256"] == grey["pixel_sha256"]
             assert (r2_page["frame"]["width_pt"], r2_page["frame"]["height_pt"]) == (page["width_pt"], page["height_pt"])
+
+
+# ------------------------------------------------------------------ pre-orientation (GC41 (10))
+
+
+def _docling(document, reply):
+    entries = [f for f in reply["files"] if f["role"] == "docling"]
+    assert entries, f"no docling file: {reply['core']['status']}, {reply['core']['refusal']}"
+    return json.loads((Path(document["out_dir"]) / entries[0]["name"]).read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def turned(tmp_path_factory):
+    """An upright page, the same page at /Rotate 90, and that page outside the copy's preconditions;
+    then the /Rotate 90 page with pre-orientation off."""
+    work = tmp_path_factory.mktemp("turned")
+    upright, sideways = place(work / "in", text_pdf((0,))), place(work / "in", text_pdf((90,)))
+    unsupported = place(work / "in", text_pdf((90,)).replace(b"/Root 1 0 R >>", b"/Root 1 0 R /Note /ObjStm >>"))
+    replies = run_runner(work, [upright, sideways, unsupported])
+    off_work = tmp_path_factory.mktemp("turned_off")
+    off = place(off_work / "in", text_pdf((90,)))
+    off_reply = run_runner(off_work, [off], config={**OPTIONS, "orientation": {"pre_orient": False}})[0]
+    docs = (upright, sideways, unsupported, off)
+    return [(r, _docling(d, r)) for d, r in zip(docs, [*replies, off_reply])]
+
+
+def _artefact(core, role):
+    return next(a for a in core["artefacts"] if a["role"] == role)
+
+
+@requires_scan_env
+def test_gc41_10_a_sideways_page_is_turned_in_a_copy(turned):
+    (_, _), (reply, _), _, _ = turned
+    core, page = reply["core"], reply["core"]["pages"][0]
+    assert core["pre_oriented"] is True and _artefact(core, "preoriented")["status"] == "written"
+    assert any(f["role"] == "preoriented" and f["name"].endswith(".pdf") for f in reply["files"])
+    assert core["source"]["sha256"] == reply["source_sha256"]
+    assert page["orientation"]["content_rotation"] == 270
+    assert (page["word_order_rotation"], page["word_order_check"], page["pre_rotation"]) == (270, "agree", 270)
+    # v1.0.64 (a): the page entry keeps the source's facts
+    assert page["rotate"] == page["rotation_applied"] == 90
+    assert (page["width_pt"], page["height_pt"]) == (A4[1], A4[0])
+
+
+@requires_scan_env
+def test_gc41_10_doclings_output_is_mapped_back_to_the_source_frame(turned):
+    (_, upright), (reply, sideways), _, _ = turned
+    page = reply["core"]["pages"][0]
+    width, height = page["width_pt"], page["height_pt"]
+    assert [sideways["pages"]["1"]["size"]["width"], sideways["pages"]["1"]["size"]["height"]] == \
+        pytest.approx([width, height], abs=FRAME_TOL_PT)
+    # The copy renders as the upright page does, so Docling reads the same items there; mapped back
+    # by the turn (270), each box is the upright box turned into the /Rotate 90 display frame.
+    assert [t["text"] for t in sideways["texts"]] == [t["text"] for t in upright["texts"]]
+    assert any(LINES[0] in t["text"] for t in sideways["texts"])
+    up_height = upright["pages"]["1"]["size"]["height"]
+    for up, side in zip(upright["texts"], sideways["texts"]):
+        u, s = up["prov"][0]["bbox"], side["prov"][0]["bbox"]
+        assert u["coord_origin"] == s["coord_origin"] == "BOTTOMLEFT"
+        expected = P.map_box([u["l"], up_height - u["t"], u["r"], up_height - u["b"]], 270, width, height)
+        actual = [s["l"], height - s["t"], s["r"], height - s["b"]]
+        assert actual == pytest.approx(expected, abs=0.01)
+        assert 0 <= actual[0] <= actual[2] <= width and 0 <= actual[1] <= actual[3] <= height
+
+
+@requires_scan_env
+def test_gc41_10_an_upright_page_is_not_turned(turned):
+    (reply, _), _, _, _ = turned
+    core, page = reply["core"], reply["core"]["pages"][0]
+    assert core["pre_oriented"] is False
+    assert _artefact(core, "preoriented") == {"role": "preoriented", "status": "not-run", "reason": "nothing-to-turn"}
+    assert (page["word_order_rotation"], page["word_order_check"], page["pre_rotation"]) == (0, "agree", 0)
+
+
+@requires_scan_env
+def test_gc41_10_outside_the_preconditions_the_source_is_read(turned):
+    _, _, (reply, _), _ = turned
+    core, page = reply["core"], reply["core"]["pages"][0]
+    assert core["status"] == "perceived" and core["pre_oriented"] is False
+    assert _artefact(core, "preoriented") == {"role": "preoriented", "status": "not-run",
+                                              "reason": "copy-unsupported",
+                                              "detail": "not one classic xref table and trailer"}
+    assert (page["word_order_check"], page["pre_rotation"]) == ("agree", 0)
+    assert not any(f["role"] == "preoriented" for f in reply["files"])
+
+
+@requires_scan_env
+def test_gc41_10_the_option_off_records_the_check_and_turns_nothing(turned):
+    _, _, _, (reply, _) = turned
+    core, page = reply["core"], reply["core"]["pages"][0]
+    assert core["options"]["orientation"]["pre_orient"] is False and core["pre_oriented"] is False
+    assert _artefact(core, "preoriented") == {"role": "preoriented", "status": "not-run", "reason": "disabled"}
+    assert (page["word_order_rotation"], page["word_order_check"], page["pre_rotation"]) == (270, "agree", 0)
+
+
+@pytest.fixture(scope="module")
+def turned_scan(tmp_path_factory):
+    """The scanned text page upright, and the same scan turned 90° counter-clockwise (no /Rotate)."""
+    work = tmp_path_factory.mktemp("turned_scan")
+    docs = [place(work / "in", scanned_pdf(((0, 0),))), place(work / "in", scanned_pdf(((90, 0),)))]
+    return [reply["core"]["pages"][0] for reply in run_runner(work, docs)]
+
+
+@requires_scan_env
+def test_gc41_10_the_osd_trace_of_a_turned_page_is_in_the_source_frame(turned_scan):
+    upright, sideways = turned_scan
+    assert sideways["orientation"]["content_rotation"] == sideways["pre_rotation"] == 90
+    assert sideways["osd"]["regions"] == upright["osd"]["regions"] >= 1
+    # The copy renders as the upright scan does: each region is the upright one turned into the
+    # source's frame, its angle composed with the turn, its pixels as passed to Tesseract (Q1).
+    width, height = sideways["width_pt"], sideways["height_pt"]
+    for up, side in zip(upright["osd"]["calls"], sideways["osd"]["calls"]):
+        assert side["box"] == pytest.approx(P.map_box(up["box"], 90, width, height), abs=0.5)
+        assert side["image_px"] == pytest.approx(up["image_px"], abs=1)
+        assert side["status"] == up["status"]
+        if side["status"] == "ok":
+            assert side["content_rotation"] == (up["content_rotation"] + 90) % 360
+    assert sideways["orientation_agreement"]["page"] == upright["orientation_agreement"]["page"]

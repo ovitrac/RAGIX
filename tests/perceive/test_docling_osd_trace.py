@@ -3,7 +3,7 @@ perceive_docling — the OSD trace: per page, per region, with boxes; and it fai
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08
 
-S1 draft §3.3, §4.4, FREEZE_S1 §1, INTERFACES GC7; P-S1.5, P-S1.13, P-S1.14. The trace's
+S1 draft §3.3, §4.4, FREEZE_S1 §1, INTERFACES GC7, GC41 (10); P-S1.5, P-S1.13, P-S1.14. The trace's
 bookkeeping is tested on its own state; the live tests need the scan environment
 (``RAGIX_SCAN_PYTHON``, ``RAGIX_SCAN_MODELS``). Synthetic documents only.
 """
@@ -195,9 +195,12 @@ def test_p_s1_13_osd_per_region_with_boxes(scanned):
         osd = page["osd"]
         assert osd["regions"] >= 1 and osd["region_frame"] == M.OSD_REGION_FRAME
         assert osd["angles"] == {str(angle): osd["ok"]} and osd["osd_resolved"] is True
+        assert page["pre_rotation"] == angle  # GC41 (10): Docling read these pages upright
         for call in osd["calls"]:
             left, top, right, bottom = call["box"]
-            assert call["image_px"] == [round((right - left) * 3.0), round((bottom - top) * 3.0)]
+            size = [round((right - left) * 3.0), round((bottom - top) * 3.0)]
+            # Q1 (v1.0.66): the pixels as passed to Tesseract, in the copy's frame on a turned page
+            assert call["image_px"] == (size[::-1] if angle in (90, 270) else size)
             assert 0 <= left < right <= page["width_pt"] and 0 <= top < bottom <= page["height_pt"]
 
 

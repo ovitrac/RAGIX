@@ -28,8 +28,11 @@ languages. **Environment** (draft §4.2): offline flags, dead proxies, private `
 non-Unix socket connection or name lookup is recorded and refused.
 
 **Per document:** per page in ``options.pages``, the two rasters (``display-rgb``, ``display-l``),
-orientation/1, and the reading2/1 page; then Docling with the OSD trace; then the page facts and
-the files, each named by the SHA-256 of its own bytes.
+orientation/1, and the reading2/1 page, all from the source; then pre-orientation (GC41 (10)): a page
+turns when orientation/1 is ok, its angle is not 0 and the word-order check does not disagree, and
+Docling reads a copy where only those pages' ``/Rotate`` changed; then Docling with the OSD trace,
+its output mapped back to the source's display frame; then the page facts and the files, each named
+by the SHA-256 of its own bytes.
 """
 
 from __future__ import annotations
@@ -203,9 +206,10 @@ class Session:
     """One runner process: the checks once, then the documents in order."""
 
     def __init__(self, request: Mapping[str, Any], guard: NetworkGuard, started: float) -> None:
-        from ragix_kernels.perceive import lock, manifest, orientation, osd_trace, raster, reading2
+        from ragix_kernels.perceive import lock, manifest, orientation, osd_trace, preorient, raster, reading2
 
         self.M, self.lock, self.raster, self.O, self.R, self.T = manifest, lock, raster, orientation, reading2, osd_trace
+        self.P = preorient
         self.request, self.guard, self.started = request, guard, started
         self.options = request["options"]
         self.models_path = request["models_path"]
@@ -347,7 +351,7 @@ class Session:
     # -------------------------------------------------------------- one document
 
     def _core(self, source: Mapping[str, Any], status: str, refusal: Mapping[str, Any] | None,
-              artefacts=(), pages=(), reading2_pages=None) -> dict[str, Any]:
+              artefacts=(), pages=(), reading2_pages=None, pre_oriented=False) -> dict[str, Any]:
         M = self.M
         ocr_tessdata = {k: v for k, v in self.tessdata.items()
                         if k in set(self.options["ocr"]["langs"]) | {"osd"} and v is not None}
@@ -357,7 +361,7 @@ class Session:
             models=self.lock.models_list(self.options["models"]["lock"]), model_files=self.model_files,
             ocr=M.ocr_block(self.tesseract_version, self.options["ocr"]["langs"], ocr_tessdata),
             options=self.options, status=status, refusal_=refusal, artefacts=list(artefacts),
-            pages=list(pages), reading2_pages=reading2_pages)
+            pages=list(pages), reading2_pages=reading2_pages, pre_oriented=pre_oriented)
 
     def _reply(self, document: Mapping[str, Any], core: Mapping[str, Any], files: list,
                timings: Mapping[str, Any], load: float | None, raw: Sequence[str] = ()) -> dict[str, Any]:
@@ -452,12 +456,39 @@ class Session:
             page.close()
         pdf.close()
 
+        # pre-orientation (GC41 (10)): decided on the source's readings; Docling reads the copy
+        P = self.P
+        pre_orient = self.options["orientation"]["pre_orient"]
+        r2_by_page = {p["page"]: p for p in r2_pages}
+        decisions = {n: P.page_decision(orientation[n], r2_by_page.get(n), pre_orient=pre_orient) for n in numbers}
+        turns = {n: d["turn"] for n, d in decisions.items() if d["turn"]}
+        convert_path, pre_oriented = Path(document["path"]), False
+        if not pre_orient:
+            pre_artefact = M.artefact_entry("preoriented", "not-run", reason="disabled")
+        elif not turns:
+            pre_artefact = M.artefact_entry("preoriented", "not-run", reason="nothing-to-turn")
+        else:
+            rotates = {n: (geometry[n]["rotate"] + turn) % 360 for n, turn in turns.items()}
+            try:
+                copy = P.build_copy(data, rotates)
+                P.check_copy(data, copy, rotates)
+            except P.CopyUnsupported as error:
+                pre_artefact = M.artefact_entry("preoriented", "not-run", reason="copy-unsupported", detail=str(error))
+                turns = {}
+            except P.CopyInvalid as error:
+                pre_artefact = M.artefact_entry("preoriented", "failed", reason="invalid-output", detail=str(error))
+                turns = {}
+            else:
+                entry = self._write(out_dir, copy, ".pdf", files, role="preoriented")
+                pre_artefact = M.artefact_entry("preoriented", "written", sha256=entry["sha256"], size=entry["bytes"])
+                convert_path, pre_oriented = out_dir / entry["name"], True
+
         # Docling, with the trace
         self.trace.reset()
         self.guard.take()
         begin = time.perf_counter()
         try:
-            result = self.converter.convert(Path(document["path"]), raises_on_error=False,
+            result = self.converter.convert(convert_path, raises_on_error=False,
                                             page_range=(first, self.options["pages"]["last"] or sys.maxsize))
         except Exception as error:  # noqa: BLE001  (any crash of the library refuses the document)
             refusal, raw = M.failed_exception(error)
@@ -479,8 +510,13 @@ class Session:
         timings["pipeline"] = {str(k): sum(getattr(v, "times", []) or [])
                                for k, v in sorted((getattr(result, "timings", None) or {}).items())}
 
-        # the files
+        # the files: Docling's output in the source's display frame before it leaves the stage
         doc = result.document
+        try:
+            frames = P.map_document(doc, turns)
+        except P.MapError as error:
+            return self.refused(document, M.refusal("perception-failed", status="invalid-output",
+                                                    errors=[f"pre-orientation: {error}"]), source, out_dir, timings, load)
         scratch = out_dir / "docling.json.part"
         doc.save_as_json(scratch)
         raw = scratch.read_bytes()
@@ -498,6 +534,8 @@ class Session:
             g = geometry[n]
             item = doc.pages.get(n)
             calls = self.trace.calls_for(n) if item is not None else []
+            if n in frames:
+                calls = P.map_osd_calls(calls, frames[n])
             osd = M.osd_block(calls)
             size_pt = [float(item.size.width), float(item.size.height)] if item is not None else None
             if size_pt is not None and (abs(size_pt[0] - g["width_pt"]) > self.raster.FRAME_TOL_PT
@@ -510,7 +548,9 @@ class Session:
             pages.append({
                 "page": n, "status": "perceived" if item is not None else "not-perceived",
                 "page_box": "crop", "page_box_rect": g["page_box_rect"], "mediabox": g["mediabox"],
-                "rotate": g["rotate"], "rotation_applied": g["rotate"],
+                "rotate": g["rotate"], "rotation_applied": g["rotate"], "pre_rotation": turns.get(n, 0),
+                "word_order_rotation": decisions[n]["word_order_rotation"],
+                "word_order_check": decisions[n]["word_order_check"],
                 "width_pt": g["width_pt"], "height_pt": g["height_pt"], "size_pt": size_pt,
                 "rasters": rasters[n], "osd": osd, "orientation": orientation[n],
                 "orientation_agreement": M.orientation_agreement(osd, orientation[n]),
@@ -538,10 +578,11 @@ class Session:
         begin = time.perf_counter()
         artefacts.append(self._marks())
         timings["marks"] = time.perf_counter() - begin
+        artefacts.append(pre_artefact)
         artefacts += raster_artefacts
 
         doc_status = "perceived" if status == "success" else "partial"
-        core = self._core(source, doc_status, None, artefacts, pages, reading2_pages)
+        core = self._core(source, doc_status, None, artefacts, pages, reading2_pages, pre_oriented)
         return self._reply(document, core, files, timings, load)
 
     def _marks(self) -> dict[str, Any]:
