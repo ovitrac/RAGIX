@@ -3375,7 +3375,9 @@ def toolchain_key(toolchain: dict) -> str:
 
 
 EXPECTED_SHA256 = GROUND_TRUTH_DIR / "expected_sha256.json"
-EXPECTED_SETS = ("set_g2.json", "set_g2_test.json")
+G2_SETS = ("set_g2.json", "set_g2_test.json")
+#: The sets whose hashes ``expected_sha256.json`` records: G2, then the G4 stamp set (GC39).
+EXPECTED_SETS = G2_SETS + ("set_g4_stamps.json",)
 
 
 # ------------------------------------------------------- the G4 stamp set: sizing (§7.2)
@@ -3498,8 +3500,8 @@ def document_hashes(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> d
 
 
 def record_expected(*, fonts: FontSet | None = None, path: Path = EXPECTED_SHA256) -> str:
-    """Write this toolchain's entry of ``expected_sha256.json`` from the G2 set
-    files; other toolchains' entries are kept. Returns the toolchain key. A
+    """Write this toolchain's entry of ``expected_sha256.json`` from the set files
+    of ``EXPECTED_SETS`` (G2, then G4); other toolchains' entries are kept. Returns the toolchain key. A
     generator change shows as a reviewed diff of this file (S4 draft §4).
 
     PYTHONPATH=. python -B -c "from tests.perceive import scan_generators as G; G.record_expected()"
@@ -3517,8 +3519,9 @@ def record_expected(*, fonts: FontSet | None = None, path: Path = EXPECTED_SHA25
     head = {"schema": "scan-expected-sha256/1", "synthetic": True, "label": LABEL,
             "author": "Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08",
             "description": ("SYNTHETIC. Per toolchain fingerprint (key: SHA-256 of its canonical JSON), the "
-                            "SHA-256 of each G2 document's PDF and ground truth (FREEZE_S4 §1). Hashes are "
-                            "compared only under an equal fingerprint. Written by record_expected()."),
+                            "SHA-256 of each G2 and G4 document's PDF and ground truth (FREEZE_S4 §1; G4: GC39), "
+                            "in set-file order. Hashes are compared only under an equal fingerprint. Written "
+                            "by record_expected()."),
             "sets": list(EXPECTED_SETS)}
     out = ["{"] + [f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}," for k, v in head.items()]
     out.append('  "toolchains": {')
