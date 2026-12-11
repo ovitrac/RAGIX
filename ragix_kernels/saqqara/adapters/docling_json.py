@@ -15,10 +15,12 @@ through, into the leaf convention ruled at G1 (bottom-left origin, y up, points,
 never clamped); the page marks' fields; the loading of a perceived set with its whole-document
 refusals (draft §3.1); the closed key table of the Docling JSON, generated from the pinned
 docling-core; the bridge from the perception manifest; the traversal and the records of text,
-key-value, form, field, table and picture items; and the reader's entry, `DoclingJsonAdapter`,
-which the kernel's route constructs (INTERFACES GC15, GC42). Pages, page marks and the second
-reading come in later slices. "Workspace run R<n>" cites a G2 measurement kept in the workspace
-(`base/WP_SCAN/G2_prep/S2_docling_roundtrip/`), not in the repository.
+key-value, form, field, table and picture items; the page records, with their facts and the
+item fact `osd_region` (draft §3.7, INTERFACES GC45); and the reader's entry,
+`DoclingJsonAdapter`, which the kernel's route constructs (INTERFACES GC15, GC42). The second
+reading's words and the page marks' records come in later slices. "Workspace run R<n>" cites a
+G2 measurement kept in the workspace (`base/WP_SCAN/G2_prep/S2_docling_roundtrip/`), not in the
+repository.
 """
 
 from __future__ import annotations
@@ -26,10 +28,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from ..analyzers.contract import COVERAGE_TAU
 from ..model import LocatorError, PerceivedLocator, PerceptionLocator
 from .contract import FIGURE_FACTS, Adapter, Mastaba
 
@@ -357,8 +361,10 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
     `source_sha256` is the SHA-256 of the scan's bytes, from the kernel. The checks, in order:
     the derivative exists (`perception-absent`), the manifest's `source`, `engine` and `ocr` are
     objects, the source and every written artefact match their hashes, the schemas are the pinned ones, every key of the Docling JSON is one the
-    pinned schema declares, every mark and every undecided candidate is one marks/1 allows,
-    and every page of every sidecar has S1's frame.
+    pinned schema declares, the manifest lists every page once (each entry an object with an
+    int `page`), every page entry holds exactly its placed keys, with a status Docling's pages
+    agree with (`check_page_entries`), every page of every sidecar has S1's frame, and every
+    mark and every undecided candidate is one marks/1 allows.
     """
     path = Path(manifest_path) if manifest_path is not None else None
     if path is None or not path.is_file():
@@ -401,7 +407,16 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
         raise PerceptionRefused("perception-schema-unsupported", input="docling", field="schema",
                                 declared="/".join(str(v) for v in pin), expected="/".join(DOCLING_SCHEMA))
     check_docling_keys(docling)
-    pages = {int(p["page"]): p for p in manifest.get("pages", ())}
+    listed = manifest.get("pages")
+    if not isinstance(listed, list):
+        raise PerceptionRefused("perception-schema-unsupported", input="manifest", field="pages", declared=listed)
+    for index, entry in enumerate(listed):
+        if not (isinstance(entry, Mapping) and _int(entry.get("page"))):
+            raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=f"pages[{index}].page",
+                                    declared=entry.get("page") if isinstance(entry, Mapping) else entry)
+    pages = {p["page"]: p for p in listed}
+    check_page_count(manifest, docling, pages)
+    check_page_entries(manifest, docling, pages)
     for role in ("reading2", "marks"):
         sidecar = texts.get(role)
         if sidecar is None:
@@ -419,7 +434,6 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
                 check_mark(mark, int(entry["page"]))
             for index, candidate in enumerate(entry.get("undecided", ())):
                 check_undecided(candidate, int(entry["page"]), index)
-    check_page_count(manifest, docling, pages)
     for number, page in pages.items():
         frame = (page.get("osd") or {}).get("region_frame")
         if frame != REGION_FRAME:
@@ -521,8 +535,9 @@ def check_page_count(manifest: Mapping[str, Any], docling: Mapping[str, Any],
                      pages: Mapping[int, Mapping[str, Any]]) -> None:
     """The manifest lists every page of the file once; Docling's pages are among them.
 
-    A page the manifest lists and the JSON lacks is not a refusal: it becomes a page node
-    with `perceived: false` and a counted `page-not-perceived` (draft §3.7).
+    A page the manifest lists and the JSON lacks is not a refusal by itself: S1 marks it
+    `not-perceived` (`check_page_entries` holds the two to agree), and it becomes a page
+    record with that status and a counted `page-not-perceived` (draft §3.7; INTERFACES GC45).
     """
     in_file = (manifest.get("source") or {}).get("pages_in_file")
     listed = [int(p["page"]) for p in manifest.get("pages", ())]
@@ -534,6 +549,91 @@ def check_page_count(manifest: Mapping[str, Any], docling: Mapping[str, Any],
         raise PerceptionRefused("perception-frame-mismatch", input="docling", page=extra[0],
                                 field="pages", declared=sorted(int(n) for n in docling["pages"]),
                                 expected=sorted(pages))
+
+
+#: The keys of S1's page entry, each placed (INTERFACES §5.2; GC45 Q4): carried, checked or
+#: dropped, in the order S1 writes them (`ragix_kernels/perceive/runner.py` at `4b5571a`).
+PAGE_ENTRY_KEYS = ("page", "status", "page_box", "page_box_rect", "mediabox", "rotate", "rotation_applied",
+                   "width_pt", "height_pt", "size_pt", "rasters", "osd", "orientation",
+                   "orientation_agreement", "ocr_region_failed", "confidence")
+#: The keys pre-orientation adds to every page entry, present exactly when the manifest's core
+#: has `pre_oriented` (GC41 (10); GC45 Q4, S1's (a)), with S1's values (`perceive/preorient.py`).
+PREORIENT_PAGE_KEYS = ("pre_rotation", "word_order_rotation", "word_order_check")
+PREORIENT_VALUES = {"pre_rotation": (0, 90, 180, 270),
+                    "word_order_rotation": (0, 90, 180, 270, None),
+                    "word_order_check": ("agree", "disagree", "unavailable", None)}
+#: The closed values of the page entry's keys the reader reads itself: the status (FREEZE_S1 :82),
+#: and the two every leaf on the page copies (FREEZE_S1 :45-46). An OSD call's status is
+#: `perceive/manifest.py`'s `OSD_CALL_STATUSES`.
+PAGE_VALUES = {"status": ("perceived", "not-perceived"), "page_box": ("crop", "media"),
+               "rotation_applied": (0, 90, 180, 270)}
+OSD_CALL_STATUSES = ("ok", "failed")
+
+
+def _one_of(value: object, allowed: Sequence[object]) -> bool:
+    """`value` is one of `allowed` by type as well as value: `True` is not 1, `90.0` is not 90."""
+    return any(value is a if a is None else (type(value) is type(a) and value == a) for a in allowed)
+
+
+def check_page_entries(manifest: Mapping[str, Any], docling: Mapping[str, Any],
+                       pages: Mapping[int, Mapping[str, Any]]) -> None:
+    """S1's page entries, closed and consistent with Docling's pages (INTERFACES GC45 Q2, Q4).
+
+    Each entry holds `PAGE_ENTRY_KEYS`, plus `PREORIENT_PAGE_KEYS` exactly when the core has
+    `pre_oriented`: a key outside that set is `perception-unknown-field`, a key of the set that is
+    missing or a value outside its vocabulary is `perception-schema-unsupported` {input: manifest,
+    field: `pages.<n>.<key>`}, as `check_mark` reads marks/1 (the values checked are those the
+    reader reads itself, `PAGE_VALUES`, and the pre-orientation keys'). `status` is `perceived` exactly when
+    Docling's `pages` holds the page; a disagreement either way is `perception-frame-mismatch`
+    {input: docling, field: pages}. A page not perceived has no OSD call (GC30 (j)), since no
+    Docling page height could convert its boxes; one that has calls is `perception-frame-mismatch`
+    {input: osd, field: calls}. Each call has an int `region`, a box of four finite numbers in
+    top-left order (l ≤ r, t ≤ b; zero width or height kept, as GC29 (3)) and an `ok` or `failed`
+    `status`; anything else is `perception-schema-unsupported` with the call's path.
+    """
+    keys = PAGE_ENTRY_KEYS + (PREORIENT_PAGE_KEYS if "pre_oriented" in manifest else ())
+    held = docling.get("pages") or {}
+    for number, page in pages.items():
+        at = f"pages.{number}"
+        for key in page:
+            if key not in keys:
+                raise PerceptionRefused("perception-unknown-field", input="manifest", field=f"{at}.{key}",
+                                        declared=page[key])
+        for key in keys:
+            if key not in page:
+                raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=f"{at}.{key}")
+        for key, allowed in (*PAGE_VALUES.items(), *PREORIENT_VALUES.items()):
+            if key in page and not _one_of(page[key], allowed):
+                raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=f"{at}.{key}",
+                                        declared=page[key])
+        status = page["status"]
+        if (status == "perceived") != (str(number) in held):
+            raise PerceptionRefused("perception-frame-mismatch", input="docling", field="pages", page=number,
+                                    declared=status)
+        calls = page["osd"].get("calls") if isinstance(page["osd"], Mapping) else None
+        if not isinstance(calls, list):
+            raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=f"{at}.osd.calls",
+                                    declared=calls)
+        if status == "not-perceived" and calls:
+            raise PerceptionRefused("perception-frame-mismatch", input="osd", page=number, field="calls",
+                                    declared=len(calls), expected=0)
+        for index, call in enumerate(calls):
+            check_osd_call(call, f"{at}.osd.calls[{index}]")
+
+
+def check_osd_call(call: object, at: str) -> None:
+    """One OSD call of S1's page entry, as `osd_block` writes it (`perceive/manifest.py`)."""
+    if not isinstance(call, Mapping):
+        raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=at, declared=call)
+    box = call.get("box")
+    checks = (("region", _int(call.get("region"))),
+              ("box", isinstance(box, list) and len(box) == 4 and all(_number(v) for v in box)
+               and box[0] <= box[2] and box[1] <= box[3]),
+              ("status", call.get("status") in OSD_CALL_STATUSES))
+    for name, ok in checks:
+        if not ok:
+            raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=f"{at}.{name}",
+                                    declared=call.get(name))
 
 
 def _json(data: bytes) -> Any:
@@ -1311,12 +1411,23 @@ def prov_leaf(at: str, prov: Mapping[str, Any], document: Mapping[str, Any],
     return number, leaf, outside
 
 
+def page_size(document: Mapping[str, Any], number: int) -> Mapping[str, Any]:
+    """Docling's `size` of page `number`, which its `pages` holds: a width and a height, each a
+    finite number > 0, or the document is refused {input: docling, field: `pages.<n>.size.<name>`}.
+    No default is filled in (GC29 (3), (4) R2)."""
+    size = document["pages"][str(number)].get("size") or {}
+    for name in ("width", "height"):
+        if not (_number(size.get(name)) and size[name] > 0):
+            raise PerceptionRefused("perception-schema-unsupported", input="docling",
+                                    field=f"pages.{number}.size.{name}", declared=size.get(name))
+    return size
+
+
 def box_leaf(at: str, box: Mapping[str, Any], number: int, document: Mapping[str, Any],
              q: float) -> tuple[Box, bool]:
     """(leaf box, outside the page) for the Docling box at path `at` on page `number`, which
     Docling's `pages` holds: the checks and the conversion of `prov_leaf`, for a provenance box
     or a table cell's own box (GC35 T7)."""
-    page = document["pages"][str(number)]
     origin = box.get("coord_origin")
     if origin not in COORD_ORIGINS:
         raise PerceptionRefused("perception-schema-unsupported", input="docling",
@@ -1326,11 +1437,7 @@ def box_leaf(at: str, box: Mapping[str, Any], number: int, document: Mapping[str
             corners[1] < corners[3] if origin == "BOTTOMLEFT" else corners[1] > corners[3]):
         raise PerceptionRefused("perception-schema-unsupported", input="docling",
                                 field=at, declared=dict(box))
-    size = page.get("size") or {}
-    for name in ("width", "height"):
-        if not (_number(size.get(name)) and size[name] > 0):
-            raise PerceptionRefused("perception-schema-unsupported", input="docling",
-                                    field=f"pages.{number}.size.{name}", declared=size.get(name))
+    size = page_size(document, number)
     leaf = to_leaf_box(corners, origin, size["height"], q)
     width, height = quantize(size["width"], q), quantize(size["height"], q)
     outside = (min(leaf[0], leaf[2]) < 0 or max(leaf[0], leaf[2]) > width
@@ -1896,19 +2003,167 @@ def read_records(pset: PerceivedSet, walk: Traversal, q: float) -> list[Mastaba]
     return records
 
 
+# --- pages (draft §3.7; INTERFACES §5.2, GC45) --------------------------------------------------
+
+#: The page entry's fields a page record carries verbatim (§5.2), in FREEZE_S2 :32's order.
+PAGE_VERBATIM = ("status", "page_box", "page_box_rect", "mediabox", "rotate", "rotation_applied",
+                 "confidence", "orientation", "orientation_agreement", "ocr_region_failed")
+#: A page record's facts, in FREEZE_S2 :32's order, pre-orientation's keys after
+#: `ocr_region_failed` (GC45 Q4 (i)).
+PAGE_FACTS = ("width", "height", *PAGE_VERBATIM, *PREORIENT_PAGE_KEYS, "osd", "osd_regions",
+              "reading2", "page_marks")
+#: An `osd_regions` entry: S1's OSD call without `image_px` (§5.2; X2). `content_rotation` and
+#: `confidence` are absent when the call lacks them (FREEZE_S1 :49), never filled in.
+OSD_REGION_FIELDS = ("region", "box", "status", "content_rotation", "confidence")
+#: The `reading2` page fact: the reading2/1 page entry's fields the tree keeps (§5.2), `reason`
+#: when the entry has one. `page` is the leaf's; `orientation_ref` is dropped, a copy of the page's
+#: `orientation` (FREEZE_S1 :63; GC45 Q5). The words join in the next slice (GC45 P3).
+READING2_PAGE_FIELDS = ("status", "reason", "frame", "tsv_sha256")
+#: The `page_marks` page fact: the marks/1 page entry without `marks[]` and `page` (FREEZE_S2 :32).
+PAGE_MARKS_FIELDS = ("frame", "undecided", "examined", "refusals")
+
+
+def _required(entry: Mapping[str, Any], names: Sequence[str], role: str, number: int) -> None:
+    for name in names:
+        if name not in entry:
+            raise PerceptionRefused("perception-schema-unsupported", input=role, page=number, field=name)
+
+
+def osd_regions(page: Mapping[str, Any], height: float | None, q: float) -> list[dict[str, Any]]:
+    """The page fact `osd_regions`: one entry per OSD call of S1's page entry, in S1's order; the
+    box, top-left pt in Docling's displayed page (`REGION_FRAME`), in the leaf convention with
+    Docling's page height `height` (FREEZE_S2 :17), quantized. `[]` when the page has no call;
+    a page not perceived has none (`check_page_entries`), so `height` is never None here."""
+    out = []
+    for call in page["osd"]["calls"]:
+        entry = {name: call[name] for name in OSD_REGION_FIELDS if name in call}
+        entry["box"] = list(to_leaf_box(call["box"], "TOPLEFT", height, q))  # type: ignore[arg-type]
+        out.append(entry)
+    return out
+
+
+def reading2_fact(entry: Mapping[str, Any], number: int) -> dict[str, Any]:
+    """The page fact `reading2` from the reading2/1 page entry (`READING2_PAGE_FIELDS`); a missing
+    `status`, `frame` or `tsv_sha256` refuses {input: reading2, page, field}."""
+    _required(entry, ("status", "frame", "tsv_sha256"), "reading2", number)
+    return {name: entry[name] for name in READING2_PAGE_FIELDS if name in entry}
+
+
+def page_marks_fact(entry: Mapping[str, Any], number: int, height_pt: float, q: float) -> dict[str, Any]:
+    """The page fact `page_marks` from the marks/1 page entry: `frame`, `examined` and `refusals`
+    verbatim, each `undecided[]` entry through `undecided_parts` (GC31 (2)), its boxes flipped with
+    S1's `height_pt` (FREEZE_S2 :17). A missing field refuses {input: marks, page, field}."""
+    _required(entry, PAGE_MARKS_FIELDS, "marks", number)
+    origin = entry["frame"]["origin"]
+    return {"frame": entry["frame"],
+            "undecided": [undecided_parts(u, origin, height_pt, q) for u in entry["undecided"]],
+            "examined": entry["examined"], "refusals": entry["refusals"]}
+
+
+def page_records(pset: PerceivedSet, walk: Traversal, q: float) -> list[Mastaba]:
+    """One `page` record per page entry of S1's manifest, every page, in page order (GC45 P1).
+
+    The locator is the page container's: no box, no `self_ref`, the leaf convention, and S1's
+    `page_box` and `rotation_applied` (P2). The facts are `PAGE_FACTS` (P3): `width` and `height`
+    are Docling's `pages[n].size`, verbatim and not quantized (a size is not a converted box);
+    S1's fields verbatim, null kept; `osd` without `calls`; `osd_regions`; `reading2` and
+    `page_marks` from the sidecars. A fact whose source is absent is absent (Q1; GC29 (4) R2):
+    `reading2` or `page_marks` when that artefact is not `written`, `width` and `height` on a page
+    Docling did not perceive. Such a page keeps its record, its `status` verbatim, and counts
+    `page-not-perceived` once, traced with its page (Q2). The facts are copies, so nothing built
+    from a record reaches back into the perceived set.
+    """
+    document = pset.docling
+    reading2 = {int(p["page"]): p for p in pset.reading2["pages"]} if pset.reading2 is not None else None
+    marks = {int(p["page"]): p for p in pset.marks["pages"]} if pset.marks is not None else None
+    records: list[Mastaba] = []
+    for page in sorted(pset.manifest["pages"], key=lambda p: int(p["page"])):
+        number = int(page["page"])
+        facts: dict[str, Any] = {}
+        height = None
+        if page["status"] == "perceived":
+            size = page_size(document, number)
+            facts["width"], facts["height"] = size["width"], size["height"]
+            height = float(size["height"])
+        else:
+            walk.count("page-not-perceived", "", page=number)
+        for name in PAGE_VERBATIM + PREORIENT_PAGE_KEYS:
+            if name in page:
+                facts[name] = page[name]
+        facts["osd"] = {name: value for name, value in page["osd"].items() if name != "calls"}
+        facts["osd_regions"] = osd_regions(page, height, q)
+        if reading2 is not None:
+            facts["reading2"] = reading2_fact(reading2[number], number)
+        if marks is not None:
+            facts["page_marks"] = page_marks_fact(marks[number], number, float(page["height_pt"]), q)
+        locator = PerceivedLocator(page=number, bbox=None, self_ref="", part=0, coord_origin=LEAF_ORIGIN,
+                                   page_box=page["page_box"], rotation_applied=page["rotation_applied"])
+        records.append(Mastaba(kind="page", locator=locator, facts=deepcopy(facts)))
+    return records
+
+
+def osd_region_of(box: Box, regions: Sequence[Mapping[str, Any]], tau: float) -> int | None:
+    """The `region` of the region in `regions` holding the largest share of `box`, when that share
+    is ≥ `tau`; a tie goes to the lowest `region` (GC45 Q3). The share is area(box ∩ region) /
+    area(box), both boxes in the leaf convention as the tree holds them, after quantization, so a
+    replay from the tree finds the same region. A box of zero area has no share: None."""
+    left, top, right, bottom = box
+    area = (right - left) * (top - bottom)
+    if area <= 0:
+        return None
+    best: tuple[float, int] | None = None
+    for region in regions:
+        r_left, r_top, r_right, r_bottom = region["box"]
+        width, height = min(right, r_right) - max(left, r_left), min(top, r_top) - max(bottom, r_bottom)
+        if width <= 0 or height <= 0:
+            continue
+        share = width * height / area
+        if share >= tau and (best is None or share > best[0] or (share == best[0] and region["region"] < best[1])):
+            best = (share, region["region"])
+    return None if best is None else best[1]
+
+
+def with_osd_region(pages: Sequence[Mastaba], items: Sequence[Mastaba],
+                    tau: float = COVERAGE_TAU) -> list[Mastaba]:
+    """`items` with the item fact `osd_region` (FREEZE_S2 :33; GC45 Q3) on each item part whose box
+    lies under a failed OSD region of its page by `tau` or more (`osd_region_of`). Items only: a
+    table cell or a graph cell shares its item's ref, so it carries none. The text and the box are
+    untouched (draft §3.7)."""
+    failed = {page.locator.page: [r for r in page.facts["osd_regions"] if r["status"] == "failed"]
+              for page in pages}
+    out = []
+    for record in items:
+        leaf = record.locator
+        region = None
+        if (leaf.bbox is not None and leaf.row is None and leaf.col is None and leaf.cell_id is None
+                and leaf.mark_id is None):
+            region = osd_region_of(leaf.bbox, failed.get(leaf.page, ()), tau)
+        out.append(record if region is None else replace(record, facts={**record.facts, "osd_region": region}))
+    return out
+
+
+def perceived_records(pset: PerceivedSet, walk: Traversal, q: float) -> list[Mastaba]:
+    """Every record of a perceived document: the page records in page order, then the items in
+    reading order (`read_records`), each part under a failed OSD region with its `osd_region`."""
+    pages = page_records(pset, walk, q)
+    return pages + with_osd_region(pages, read_records(pset, walk, q))
+
 
 # --- the reader's entry (INTERFACES GC15, GC42) -------------------------------------------------
 
 #: The reader's skip reasons, closed (draft §3.9, with GC37's `image-size-not-whole`), checked at
-#: the point of counting (`Adapter._skip`). `page-not-perceived` is counted by the pages (§3.7).
+#: the point of counting (`Adapter._skip`). `page-not-perceived` counts a page record, not a drop.
 SKIP_REASONS = ("unmapped-label", "orphan-item", "item-without-provenance", "bbox-outside-page",
                 "charspan-not-tiling", "empty-text", "empty-group", "image-not-retained",
                 "image-size-not-whole", "page-not-perceived", "furniture-root-used", "deprecated-annotations")
 
 #: The facts of each record kind the reader emits, one entry per kind (K10.7; GC15's K2.5 twin).
-#: `page` and `page_mark` join when the pages and the page marks are read (draft §3.7, §3.8).
-FACT_SETS: dict[str, tuple[str, ...]] = {**TEXT_FACT_SETS, **ITEM_FACT_SETS, "graph_cell": GRAPH_CELL_FACTS,
-                                         "table": TABLE_FACTS, "cell": CELL_FACTS, "picture": PICTURE_FACTS}
+#: Every item kind's set ends with `osd_region` (GC45 Q3); a cell's does not. `page_mark` joins
+#: when the page marks are read (draft §3.8).
+FACT_SETS: dict[str, tuple[str, ...]] = {
+    **{kind: facts + ("osd_region",) for kind, facts in {**TEXT_FACT_SETS, **ITEM_FACT_SETS}.items()},
+    "graph_cell": GRAPH_CELL_FACTS, "table": TABLE_FACTS + ("osd_region",), "cell": CELL_FACTS,
+    "picture": PICTURE_FACTS + ("osd_region",), "page": PAGE_FACTS}
 
 
 class DoclingJsonAdapter(Adapter):
@@ -1937,13 +2192,14 @@ class DoclingJsonAdapter(Adapter):
     def read_perceived(self, manifest_path: Path | str | None, source_sha256: str, *,
                        quantum: float = 0.01, artifact_retained: bool) -> Iterator[Mastaba]:
         """The records of the scan whose bytes hash to `source_sha256`, read from S1's manifest
-        at `manifest_path`, in reading order (`read_records`). `quantum` is the grid of every
-        coordinate; `artifact_retained` is the kernel's (FREEZE_S2 :9)."""
+        at `manifest_path`: the pages, then the items in reading order (`perceived_records`).
+        `quantum` is the grid of every coordinate; `artifact_retained` is the kernel's
+        (FREEZE_S2 :9)."""
         self.skips = {}
         pset = load_perceived_set(manifest_path, source_sha256)
         bridge = perception_bridge(pset, quantum, artifact_retained)
         walk = traverse(pset.docling)
-        records = read_records(pset, walk, quantum)
+        records = perceived_records(pset, walk, quantum)
         for reason, n in walk.counts.items():
             for _ in range(n):
                 self._skip(reason)

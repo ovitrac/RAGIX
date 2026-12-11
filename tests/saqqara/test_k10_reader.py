@@ -1818,12 +1818,32 @@ def test_a_malformed_item_provenance_refuses_the_document(change, field):
 
 # --- K10.7 in the reverse direction (GC29 R2; GC32) ----------------------------------------------
 
-def test_every_label_emits_every_declared_fact_of_each_text_and_item_kind(built):
-    """Each fact a kind's set declares is emitted by at least one record of that kind."""
-    pset = _loaded(built, "docling_every_label")
+def _under_failed_osd_and_preoriented(built, name: str, tmp_path: Path) -> Path:
+    """A copy of set `name` whose every page lies under one failed OSD region, the whole page, and
+    whose manifest is written after S1's pre-orientation (`pre_oriented` in the core, the three
+    page keys on every entry; GC45 Q4): so that every item kind can carry `osd_region`, and a page
+    every fact its set declares. Only the manifest changes; the hashed artefacts stay as built."""
+    copy = _copy(built, name, tmp_path)
+    manifest = _load(copy)
+    manifest["pre_oriented"] = False
+    for page in manifest["pages"]:
+        whole = [0.0, 0.0, page["width_pt"], page["height_pt"]]
+        page["osd"] = {**page["osd"], "regions": 1, "ok": 0, "failed": 1, "angles": {}, "osd_rotation": None,
+                       "osd_resolved": False,
+                       "calls": [{"region": 0, "box": whole, "image_px": [10, 10], "status": "failed"}]}
+        page.update(pre_rotation=0, word_order_rotation=None, word_order_check=None)
+    copy.write_text(json.dumps(manifest), encoding="utf-8")
+    return copy
+
+
+def test_every_label_emits_every_declared_fact_of_each_kind(built, tmp_path):
+    """Each fact a kind's set declares is emitted by at least one record of that kind, the pages'
+    and `osd_region` included (GC45), on `docling_every_label` under a failed whole-page OSD region
+    and with pre-orientation's page keys; and no record emits an undeclared fact."""
+    path = _under_failed_osd_and_preoriented(built, "docling_every_label", tmp_path)
+    pset = DJ.load_perceived_set(path, _source_sha(path))
     walk = DJ.traverse(pset.docling)
-    records = (DJ.text_records(pset, walk, Q) + DJ.field_item_records(pset, walk, Q) + DJ.table_records(pset, walk, Q)
-               + DJ.picture_records(pset, walk, Q))
+    records = DJ.perceived_records(pset, walk, Q)
     emitted: dict[str, set] = {}
     for record in records:
         emitted.setdefault(record.kind, set()).update(record.facts)
@@ -2447,23 +2467,32 @@ def test_the_reader_is_never_registered_and_reading_by_path_names_gc15(tmp_path)
 
 
 def test_fact_sets_hold_one_entry_per_emitted_kind_pinned_under_k10_7():
-    """GC15's K2.5 twin: `version` and `fact_sets`, one entry per record kind (page and page_mark
-    join with §3.7 and §3.8)."""
+    """GC15's K2.5 twin: `version` and `fact_sets`, one entry per record kind; every item kind's set
+    ends with `osd_region` and a cell's does not (GC45 Q3); `page` is `PAGE_FACTS` (GC45 P3, Q4);
+    `page_mark` joins with §3.8."""
+    osd = ("osd_region",)
     assert DJ.DoclingJsonAdapter.version == "0.1.0"
     assert DJ.DoclingJsonAdapter.fact_sets == {
-        **DJ.TEXT_FACT_SETS, **DJ.ITEM_FACT_SETS, "graph_cell": DJ.GRAPH_CELL_FACTS,
-        "table": DJ.TABLE_FACTS, "cell": DJ.CELL_FACTS, "picture": DJ.PICTURE_FACTS}
+        **{kind: facts + osd for kind, facts in DJ.TEXT_FACT_SETS.items()},
+        **{kind: facts + osd for kind, facts in DJ.ITEM_FACT_SETS.items()}, "graph_cell": DJ.GRAPH_CELL_FACTS,
+        "table": DJ.TABLE_FACTS + osd, "cell": DJ.CELL_FACTS, "picture": DJ.PICTURE_FACTS + osd,
+        "page": DJ.PAGE_FACTS}
     assert set(DJ.DoclingJsonAdapter.fact_sets) <= set(DJ.RECORD_KIND.values()) | set(DJ.OTHER_RECORD_KINDS)
+    assert DJ.PAGE_FACTS == (
+        "width", "height", "status", "page_box", "page_box_rect", "mediabox", "rotate", "rotation_applied",
+        "confidence", "orientation", "orientation_agreement", "ocr_region_failed",
+        "pre_rotation", "word_order_rotation", "word_order_check", "osd", "osd_regions", "reading2", "page_marks")
 
 
 def test_skip_reasons_are_the_closed_list_and_every_count_in_the_reader_is_declared():
-    """GC42 Q4: draft §3.9's reasons with GC37's; page-not-perceived is counted by the pages (§3.7)."""
+    """GC42 Q4: draft §3.9's reasons with GC37's; `page-not-perceived` is counted by the pages
+    (§3.7; GC45 Q2), so every reason is counted somewhere in the reader."""
     assert DJ.DoclingJsonAdapter.skip_reasons == DJ.SKIP_REASONS == (
         "unmapped-label", "orphan-item", "item-without-provenance", "bbox-outside-page",
         "charspan-not-tiling", "empty-text", "empty-group", "image-not-retained",
         "image-size-not-whole", "page-not-perceived", "furniture-root-used", "deprecated-annotations")
     counted = set(re.findall(r'\.count\("([a-z-]+)"', inspect.getsource(DJ)))
-    assert counted == set(DJ.SKIP_REASONS) - {"page-not-perceived"}
+    assert counted == set(DJ.SKIP_REASONS)
 
 
 @pytest.mark.parametrize("name", LOADABLE)
@@ -2472,7 +2501,7 @@ def test_the_reader_yields_every_record_in_order_each_carrying_the_bridge(built,
     records = list(reader.read_perceived(built[name], _source_sha(built[name]), artifact_retained=True))
     pset = _loaded(built, name)
     walk = DJ.traverse(pset.docling)
-    assert records and [replace(r, conversion=None) for r in records] == DJ.read_records(pset, walk, Q)
+    assert records and [replace(r, conversion=None) for r in records] == DJ.perceived_records(pset, walk, Q)
     assert {r.conversion for r in records} == {DJ.perception_bridge(pset, Q, artifact_retained=True)}
     assert reader.skips == walk.counts
     for record in records:                                                    # K2.19's twin (K10.12)
@@ -2485,7 +2514,7 @@ def test_skips_are_the_counts_of_the_last_document_only(built):
         list(reader.read_perceived(built[name], _source_sha(built[name]), artifact_retained=True))
         pset = _loaded(built, name)
         walk = DJ.traverse(pset.docling)
-        DJ.read_records(pset, walk, Q)
+        DJ.perceived_records(pset, walk, Q)
         assert reader.skips == walk.counts and reader.skips
     list(reader.read_perceived(built["docling_minimal"], _source_sha(built["docling_minimal"]), artifact_retained=True))
     assert reader.skips == {}
@@ -2515,3 +2544,444 @@ def test_a_records_bridge_round_trips_through_its_dict(built):
     for record in records:
         out = json.loads(json.dumps(record.to_dict(), **CANONICAL_JSON))
         assert locator_from_dict(out["conversion"]) == record.conversion
+
+
+# --- pages (draft §3.7; INTERFACES §5.2, GC45) ---------------------------------------------------
+
+from copy import deepcopy  # noqa: E402
+
+from ragix_kernels.saqqara.analyzers import contract as analyzer_contract  # noqa: E402
+
+#: `docling_scores`' first paragraph (leaf convention), which its failed OSD region 0 covers exactly.
+FIRST = (72.0, 720.0, 300.0, 700.0)
+
+
+def _pages(records) -> list:
+    return [r for r in records if r.kind == "page"]
+
+
+def _read_all(path) -> tuple[list, DJ.DoclingJsonAdapter]:
+    reader = DJ.DoclingJsonAdapter()
+    return list(reader.read_perceived(path, _source_sha(path), artifact_retained=True)), reader
+
+
+def _changed(built, name: str, tmp_path: Path, change) -> Path:
+    """A copy of set `name` whose manifest `change` edits; the hashed artefacts stay as built."""
+    copy = _copy(built, name, tmp_path)
+    manifest = _load(copy)
+    change(manifest)
+    copy.write_text(json.dumps(manifest), encoding="utf-8")
+    return copy
+
+
+def _refusal(path) -> tuple[str, dict]:
+    refusal = _refused(path, _source_sha(path))
+    return refusal.reason, refusal.signals
+
+
+def _preoriented(manifest: dict, **values) -> None:
+    """The manifest as S1 writes it after pre-orientation (GC41 (10)): `pre_oriented` in the core and
+    the three page keys on every entry, here with no page turned unless `values` say otherwise."""
+    manifest["pre_oriented"] = False
+    for page in manifest["pages"]:
+        page.update(pre_rotation=0, word_order_rotation=None, word_order_check=None)
+        page.update(values)
+
+
+def _page_two_not_perceived(tmp_path: Path, status: str = "not-perceived") -> Path:
+    """A two-page set as S1 writes it when Docling did not perceive page 2 (`perceive/runner.py`'s
+    page entry; GC30 (j)): page 2, on which no item lies, leaves Docling's `pages`, and its entry
+    gets `status` (`not-perceived` unless a test says otherwise), `size_pt` null, no OSD region and
+    null scores; the event counts it (GC5). The sidecars still read the page."""
+    doc = F.docling_doc([F.A4, F.A4], texts=[{"label": "text", "orig": "Page one", "bbox": FIRST}])
+    path = F.write_perceived_set(tmp_path / "not_perceived", doc)
+    manifest, store = _load(path), path.parent.parent
+    entry = next(a for a in manifest["artefacts"] if a["role"] == "docling")
+    held = store / f"{entry['sha256']}.json"
+    doc = json.loads(held.read_text(encoding="utf-8"))
+    del doc["pages"]["2"]
+    data = F.canonical_json(doc).encode("utf-8")
+    held.unlink()
+    entry.update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+    (store / f"{entry['sha256']}.json").write_bytes(data)
+    page = manifest["pages"][1]
+    assert page["osd"]["calls"] == []
+    page.update(status=status, size_pt=None, confidence=dict.fromkeys(page["confidence"]))
+    manifest["events"]["page-not-perceived"] = sum(p["status"] == "not-perceived" for p in manifest["pages"])
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_one_page_record_per_manifest_page_first_in_page_order(built, name):
+    """GC45 P1: every page entry of S1's manifest gives one record; the page records come first, in
+    page order, and none comes later."""
+    records, _ = _read_all(built[name])
+    numbers = [p["page"] for p in _load(built[name])["pages"]]
+    assert numbers == list(range(1, len(numbers) + 1))
+    assert [(r.kind, r.locator.page) for r in records[:len(numbers)]] == [("page", n) for n in numbers]
+    assert [r.kind for r in records].count("page") == len(numbers)
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_a_page_locator_is_the_page_container_in_s1s_frame(built, name):
+    """GC45 P2 (FREEZE_S2 :12): no box, no `self_ref`, part 0, no cell or mark, the leaf convention,
+    and S1's `page_box` and `rotation_applied`."""
+    entries = {p["page"]: p for p in _load(built[name])["pages"]}
+    for record in _pages(_read_all(built[name])[0]):
+        entry = entries[record.locator.page]
+        assert record.locator == PerceivedLocator(
+            page=record.locator.page, bbox=None, self_ref="", part=0, coord_origin="BOTTOMLEFT",
+            page_box=entry["page_box"], rotation_applied=entry["rotation_applied"])
+        assert record.text is None
+
+
+def test_a_page_locator_copies_a_turned_media_frame(built):
+    pset = _loaded(built, "docling_minimal")
+    manifest = deepcopy(pset.manifest)
+    manifest["pages"][0].update(page_box="media", rotation_applied=90)
+    [page] = DJ.page_records(replace(pset, manifest=manifest), DJ.traverse(pset.docling), Q)
+    assert (page.locator.page_box, page.locator.rotation_applied) == ("media", 90)
+
+
+def test_page_facts_are_the_frozen_list_in_order_from_their_sources(built):
+    """GC45 P3 on `docling_scores`: `width`, `height` = Docling's size; S1's ten fields verbatim, null
+    kept; `osd` without `calls`; `reading2` without `page`, `orientation_ref` (Q5) and, in this
+    slice, `words`; `page_marks` without `marks[]` and `page`, its undecided boxes converted."""
+    pset = _loaded(built, "docling_scores")
+    manifest = _load(built["docling_scores"])
+    pages = _pages(DJ.perceived_records(pset, DJ.traverse(pset.docling), Q))
+    assert len(pages) == 2
+    for record in pages:
+        n = record.locator.page
+        entry = manifest["pages"][n - 1]
+        size = pset.docling["pages"][str(n)]["size"]
+        assert list(record.facts) == [f for f in DJ.PAGE_FACTS if f not in DJ.PREORIENT_PAGE_KEYS]
+        assert (record.facts["width"], record.facts["height"]) == (size["width"], size["height"])
+        assert {f: record.facts[f] for f in DJ.PAGE_VERBATIM} == {f: entry[f] for f in DJ.PAGE_VERBATIM}
+        assert record.facts["osd"] == {k: v for k, v in entry["osd"].items() if k != "calls"}
+        sidecar = next(p for p in pset.reading2["pages"] if p["page"] == n)
+        assert {"page", "orientation_ref", "words"} <= set(sidecar)
+        assert record.facts["reading2"] == {k: sidecar[k] for k in ("status", "frame", "tsv_sha256")}
+        marks = next(p for p in pset.marks["pages"] if p["page"] == n)
+        assert record.facts["page_marks"] == {
+            "frame": marks["frame"], "examined": marks["examined"], "refusals": marks["refusals"],
+            "undecided": [DJ.undecided_parts(u, marks["frame"]["origin"], entry["height_pt"], Q)
+                          for u in marks["undecided"]]}
+    assert pages[1].facts["confidence"] == dict.fromkeys(("layout_score", "ocr_score", "parse_score", "table_score"))
+
+
+def test_undecided_candidates_reach_page_marks_in_the_leaf_convention(built):
+    pset = _loaded(built, "docling_full_set")
+    pages = _pages(DJ.page_records(pset, DJ.traverse(pset.docling), Q))
+    found = [(p.locator.page, u) for p in pages for u in p.facts["page_marks"]["undecided"]]
+    entries = {p["page"]: p for p in pset.marks["pages"]}
+    expected = [(n, DJ.undecided_parts(u, entries[n]["frame"]["origin"], pset.manifest["pages"][n - 1]["height_pt"], Q))
+                for n in sorted(entries) for u in entries[n]["undecided"]]
+    assert found == expected
+
+
+def test_osd_regions_are_the_calls_without_image_px_their_boxes_in_the_leaf_convention(built):
+    """GC45 P3: one entry per call, in S1's order; `image_px` dropped; the optional
+    `content_rotation`, `confidence` absent when the call lacks them; `[]` with no call."""
+    pset = _loaded(built, "docling_scores")
+    one, two = DJ.page_records(pset, DJ.traverse(pset.docling), Q)
+    assert one.facts["osd_regions"] == [
+        {"region": 0, "box": list(FIRST), "status": "failed"},
+        {"region": 1, "box": [72.0, 300.0, 300.0, 280.0], "status": "ok", "content_rotation": 0, "confidence": 17.32}]
+    calls = pset.manifest["pages"][0]["osd"]["calls"]
+    assert all("image_px" in c for c in calls) and "content_rotation" not in calls[0]
+    assert two.facts["osd_regions"] == []
+
+
+def test_osd_region_boxes_flip_with_doclings_page_height_and_sizes_stay_verbatim(built):
+    """FREEZE_S2 :17: an OSD box is flipped with Docling's page height, not S1's `height_pt`;
+    `width`, `height` are Docling's, not quantized (GC45 P3)."""
+    pset = _loaded(built, "docling_scores")
+    doc = deepcopy(pset.docling)
+    doc["pages"]["1"]["size"].update(width=595.276, height=800.0)
+    one, _ = DJ.page_records(replace(pset, docling=doc), DJ.traverse(doc), Q)
+    assert (one.facts["width"], one.facts["height"]) == (595.276, 800.0)
+    left, top, right, bottom = pset.manifest["pages"][0]["osd"]["calls"][0]["box"]
+    assert one.facts["osd_regions"][0]["box"] == [DJ.quantize(v, Q) for v in (left, 800.0 - top, right, 800.0 - bottom)]
+
+
+def test_a_perceived_page_with_a_size_docling_did_not_give_is_refused(built):
+    pset = _loaded(built, "docling_minimal")
+    doc = deepcopy(pset.docling)
+    doc["pages"]["1"]["size"]["width"] = 0.0
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.page_records(replace(pset, docling=doc), DJ.traverse(doc), Q)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "docling", "field": "pages.1.size.width", "declared": 0.0})
+
+
+def test_page_facts_are_copies_of_the_perceived_set(built):
+    pset = _loaded(built, "docling_scores")
+    before = [json.dumps(part, sort_keys=True) for part in (pset.manifest, pset.reading2, pset.marks)]
+    page = DJ.page_records(pset, DJ.traverse(pset.docling), Q)[0]
+    page.facts["osd"]["regions"] = 99
+    page.facts["confidence"]["ocr_score"] = 1.0
+    page.facts["osd_regions"][1]["status"] = "failed"
+    page.facts["reading2"]["frame"]["width_px"] = 1
+    page.facts["page_marks"]["examined"].clear()
+    assert [json.dumps(part, sort_keys=True) for part in (pset.manifest, pset.reading2, pset.marks)] == before
+
+
+def test_reading2_keeps_its_reason_and_drops_page_orientation_ref_and_words():
+    """GC45 P3, Q5; GC27 (g): a refused page has `reason`, a null `tsv_sha256`, and no words."""
+    frame = {"origin": "top-left", "unit": "px"}
+    entry = {"page": 1, "status": "refused", "reason": "resolution-guessed", "tsv_sha256": None, "frame": frame,
+             "orientation_ref": {"argv_sha256": "0" * 64, "content_rotation": None, "status": "failed"}, "words": []}
+    assert DJ.reading2_fact(entry, 1) == {"status": "refused", "reason": "resolution-guessed", "frame": frame,
+                                          "tsv_sha256": None}
+
+
+@pytest.mark.parametrize("missing", ["status", "frame", "tsv_sha256"])
+def test_a_reading2_page_entry_without_a_kept_field_is_refused(built, missing):
+    entry = dict(_loaded(built, "docling_scores").reading2["pages"][0])
+    del entry[missing]
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.reading2_fact(entry, 1)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "reading2", "page": 1, "field": missing})
+
+
+@pytest.mark.parametrize("missing", DJ.PAGE_MARKS_FIELDS)
+def test_a_marks_page_entry_without_a_kept_field_is_refused(built, missing):
+    entry = dict(_loaded(built, "docling_scores").marks["pages"][0])
+    del entry[missing]
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.page_marks_fact(entry, 1, F.A4[1], Q)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "marks", "page": 1, "field": missing})
+
+
+def test_a_fact_whose_source_is_absent_is_absent_not_null(built, tmp_path):
+    """GC45 Q1 (GC29 (4) R2): no `page_marks` when marks/1 is not written, no `reading2` when
+    reading2/1 is not; a page Docling did not perceive has no `width`, `height` (next test)."""
+    pages = _pages(_read_all(built["docling_marks_failed"])[0])
+    assert pages and all("page_marks" not in p.facts and "reading2" in p.facts for p in pages)
+    doc = F.docling_doc([F.A4], texts=[{"label": "text", "orig": "One", "bbox": FIRST}])
+    path = F.write_perceived_set(tmp_path / "no_reading2", doc,
+                                 artefact_status={"reading2": {"status": "not-run", "reason": "disabled"}})
+    pages = _pages(_read_all(path)[0])
+    assert pages and all("reading2" not in p.facts and "page_marks" in p.facts for p in pages)
+
+
+def test_a_page_docling_did_not_perceive_keeps_its_record_and_counts_once(tmp_path):
+    """GC45 Q2: the record stays, `status` verbatim, no `width`/`height` (Q1), no OSD region, null
+    scores; the sidecars still read the page (GC30 (j)); `page-not-perceived` is counted once,
+    traced with its page, and equals S1's event (GC5)."""
+    path = _page_two_not_perceived(tmp_path)
+    records, reader = _read_all(path)
+    one, two = _pages(records)
+    assert one.facts["status"] == "perceived" and "width" in one.facts
+    assert list(two.facts) == [f for f in DJ.PAGE_FACTS if f not in ("width", "height", *DJ.PREORIENT_PAGE_KEYS)]
+    assert two.facts["status"] == "not-perceived" and two.facts["osd_regions"] == []
+    assert set(two.facts["confidence"].values()) == {None}
+    assert two.facts["reading2"]["status"] == "read" and two.facts["page_marks"]["frame"]
+    assert reader.skips == {"page-not-perceived": _load(path)["events"]["page-not-perceived"]} == {"page-not-perceived": 1}
+    pset = DJ.load_perceived_set(path, _source_sha(path))
+    walk = DJ.traverse(pset.docling)
+    DJ.page_records(pset, walk, Q)
+    assert walk.trace == [("page-not-perceived", "", {"page": 2})]
+
+
+def test_a_status_doclings_pages_contradict_is_refused_either_way(built, tmp_path):
+    """GC45 Q2: `status` is `perceived` exactly when Docling's `pages` holds the page."""
+    path = _page_two_not_perceived(tmp_path / "a", status="perceived")
+    assert _refusal(path) == ("perception-frame-mismatch",
+                              {"input": "docling", "field": "pages", "page": 2, "declared": "perceived"})
+    path = _changed(built, "docling_minimal", tmp_path / "b",
+                    lambda m: m["pages"][0].update(status="not-perceived"))
+    assert _refusal(path) == ("perception-frame-mismatch",
+                              {"input": "docling", "field": "pages", "page": 1, "declared": "not-perceived"})
+
+
+def test_a_page_not_perceived_with_an_osd_call_is_refused(tmp_path):
+    """GC45 (Coord, v1.0.74): no Docling page height could convert the call's box (GC30 (j))."""
+    path = _page_two_not_perceived(tmp_path)
+    manifest = _load(path)
+    manifest["pages"][1]["osd"]["calls"] = [{"region": 0, "box": [0.0, 0.0, 10.0, 10.0], "image_px": [1, 1],
+                                             "status": "failed"}]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert _refusal(path) == ("perception-frame-mismatch",
+                              {"input": "osd", "page": 2, "field": "calls", "declared": 1, "expected": 0})
+
+
+@pytest.mark.parametrize("key", [k for k in DJ.PAGE_ENTRY_KEYS if k != "page"])
+def test_a_page_entry_without_a_placed_key_is_refused_by_name(built, tmp_path, key):
+    """GC45 Q4 (ii): every placed key is on every entry."""
+    path = _changed(built, "docling_minimal", tmp_path, lambda m: m["pages"][0].pop(key))
+    assert _refusal(path) == ("perception-schema-unsupported", {"input": "manifest", "field": f"pages.1.{key}"})
+
+
+@pytest.mark.parametrize(("value", "field", "declared"), [
+    ("absent", "pages[0].page", None), ("1", "pages[0].page", "1"), (True, "pages[0].page", True),
+    ("not-a-list", "pages", {}), ("entry", "pages[0].page", 3)])
+def test_a_page_entry_without_an_int_page_is_refused(built, tmp_path, value, field, declared):
+    def change(manifest):
+        if value == "absent":
+            del manifest["pages"][0]["page"]
+        elif value == "not-a-list":
+            manifest["pages"] = {}
+        elif value == "entry":
+            manifest["pages"][0] = 3
+        else:
+            manifest["pages"][0]["page"] = value
+    path = _changed(built, "docling_minimal", tmp_path, change)
+    assert _refusal(path) == ("perception-schema-unsupported", {"input": "manifest", "field": field, "declared": declared})
+
+
+@pytest.mark.parametrize("key", ["extra", *DJ.PREORIENT_PAGE_KEYS])
+def test_an_unplaced_page_key_is_refused_as_unknown(built, tmp_path, key):
+    """GC45 Q4 (ii): a key §5.2 does not place, or a pre-orientation key on a manifest whose core
+    has no `pre_oriented`, is `perception-unknown-field`."""
+    path = _changed(built, "docling_minimal", tmp_path, lambda m: m["pages"][0].update({key: 0}))
+    assert _refusal(path) == ("perception-unknown-field", {"input": "manifest", "field": f"pages.1.{key}", "declared": 0})
+
+
+@pytest.mark.parametrize("key", DJ.PREORIENT_PAGE_KEYS)
+def test_pre_orientation_keys_are_on_every_entry_when_the_core_says_pre_oriented(built, tmp_path, key):
+    """GC45 Q4, S1's (a): the three keys are present exactly when the core has `pre_oriented`."""
+    def change(manifest):
+        _preoriented(manifest)
+        del manifest["pages"][0][key]
+    path = _changed(built, "docling_minimal", tmp_path, change)
+    assert _refusal(path) == ("perception-schema-unsupported", {"input": "manifest", "field": f"pages.1.{key}"})
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("status", "done"), ("status", None), ("page_box", "trim"), ("rotation_applied", 45),
+    ("rotation_applied", 90.0), ("rotation_applied", True), ("pre_rotation", 45), ("pre_rotation", None),
+    ("pre_rotation", False), ("word_order_rotation", "90"), ("word_order_rotation", 0.0),
+    ("word_order_check", "maybe"), ("word_order_check", 0)])
+def test_a_page_value_outside_its_vocabulary_is_refused(built, tmp_path, key, value):
+    """GC45: the values the reader reads itself (FREEZE_S1 :45-46, :82) and pre-orientation's
+    (S1's `perceive/preorient.py`), by type as well as value."""
+    def change(manifest):
+        _preoriented(manifest)
+        manifest["pages"][0][key] = value
+    path = _changed(built, "docling_minimal", tmp_path, change)
+    assert _refusal(path) == ("perception-schema-unsupported",
+                              {"input": "manifest", "field": f"pages.1.{key}", "declared": value})
+
+
+def test_pre_orientation_keys_are_carried_verbatim_after_ocr_region_failed(built, tmp_path):
+    """GC45 Q4 (i)."""
+    path = _changed(built, "docling_scores", tmp_path, lambda m: _preoriented(
+        m, pre_rotation=180, word_order_rotation=180, word_order_check="agree"))
+    for page in _pages(_read_all(path)[0]):
+        assert list(page.facts) == list(DJ.PAGE_FACTS)
+        assert {k: page.facts[k] for k in DJ.PREORIENT_PAGE_KEYS} == {
+            "pre_rotation": 180, "word_order_rotation": 180, "word_order_check": "agree"}
+    path = _changed(built, "docling_scores", tmp_path / "null", _preoriented)
+    assert {(p.facts["pre_rotation"], p.facts["word_order_rotation"], p.facts["word_order_check"])
+            for p in _pages(_read_all(path)[0])} == {(0, None, None)}
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("region", "1"), ("region", True), ("region", None), ("box", [0.0, 0.0, 10.0]),
+    ("box", [10.0, 0.0, 0.0, 10.0]), ("box", [0.0, 10.0, 10.0, 0.0]), ("box", [0.0, 0.0, float("inf"), 10.0]),
+    ("box", "0 0 10 10"), ("status", "unknown"), ("status", None)])
+def test_an_osd_call_s1_would_not_write_is_refused_by_its_path(built, tmp_path, name, value):
+    """GC45 (Coord, v1.0.74): as S1's `osd_block` writes a call; GC29 (3) for the box order."""
+    path = _changed(built, "docling_scores", tmp_path,
+                    lambda m: m["pages"][0]["osd"]["calls"][1].update({name: value}))
+    assert _refusal(path) == ("perception-schema-unsupported",
+                              {"input": "manifest", "field": f"pages.1.osd.calls[1].{name}", "declared": value})
+
+
+@pytest.mark.parametrize(("osd", "field", "declared"), [
+    ([], "pages.1.osd.calls", None), ({"regions": 0}, "pages.1.osd.calls", None),
+    ({"calls": {}}, "pages.1.osd.calls", {}), ({"calls": [3]}, "pages.1.osd.calls[0]", 3)])
+def test_an_osd_block_without_a_list_of_calls_is_refused(built, tmp_path, osd, field, declared):
+    path = _changed(built, "docling_minimal", tmp_path, lambda m: m["pages"][0].update(osd=osd))
+    assert _refusal(path) == ("perception-schema-unsupported", {"input": "manifest", "field": field, "declared": declared})
+
+
+def test_an_osd_call_of_zero_width_or_height_is_kept(built, tmp_path):
+    path = _changed(built, "docling_scores", tmp_path,
+                    lambda m: m["pages"][0]["osd"]["calls"][1].update(box=[72.0, 541.92, 72.0, 561.92]))
+    one = _pages(_read_all(path)[0])[0]
+    assert one.facts["osd_regions"][1]["box"] == [72.0, 300.0, 72.0, 280.0]
+
+
+def test_an_item_under_a_failed_osd_region_carries_its_region(built):
+    """FREEZE_S2 :33; GC45 Q3 on `docling_scores`: the paragraph under the failed region 0 carries
+    `osd_region` 0; the one under the `ok` region 1 and the one on page 2 carry none."""
+    texts = [r for r in _read_all(built["docling_scores"])[0] if r.kind == "text"]
+    assert [(r.text, r.facts.get("osd_region", "absent")) for r in texts] == [
+        ("Under a failed OSD region", 0), ("Under a resolved OSD region", "absent"), ("Page two", "absent")]
+    assert list(texts[0].facts)[-1] == "osd_region" and texts[0].locator.bbox == FIRST
+
+
+def _region(number: int, box, status: str = "failed") -> dict:
+    return {"region": number, "box": list(box), "status": status}
+
+
+def test_osd_region_of_takes_the_largest_share_at_or_above_tau_and_ties_go_to_the_lowest_region():
+    """GC45 Q3: share = area(box ∩ region) / area(box); ≥ τ; largest share, then lowest `region`;
+    no share across an edge; none for a box of zero area."""
+    box = (0.0, 10.0, 10.0, 0.0)
+    left, right = (0.0, 10.0, 5.0, 0.0), (5.0, 10.0, 10.0, 0.0)
+    assert DJ.osd_region_of(box, [_region(3, left)], 0.5) == 3
+    assert DJ.osd_region_of(box, [_region(3, (0.0, 10.0, 4.99, 0.0))], 0.5) is None
+    assert DJ.osd_region_of(box, [_region(5, right), _region(3, left)], 0.5) == 3
+    assert DJ.osd_region_of(box, [_region(1, (0.0, 10.0, 3.0, 0.0)), _region(7, (0.0, 10.0, 8.0, 0.0))], 0.3) == 7
+    assert DJ.osd_region_of(box, [_region(1, (10.0, 10.0, 20.0, 0.0))], 0.0) is None
+    assert DJ.osd_region_of((5.0, 10.0, 5.0, 0.0), [_region(1, box)], 0.0) is None
+    assert DJ.osd_region_of((0.0, 5.0, 10.0, 5.0), [_region(1, box)], 0.0) is None
+    assert DJ.osd_region_of(box, [], 0.0) is None
+
+
+def test_each_part_of_an_item_is_placed_on_its_own_page(built, tmp_path):
+    """GC45 Q3, part by part: a failed region on page 2 over the second part of `#/texts/1`
+    (`docling_text`) places that part only."""
+    def change(manifest):
+        manifest["pages"][1]["osd"] = {**manifest["pages"][1]["osd"], "regions": 1, "ok": 0, "failed": 1, "calls": [
+            {"region": 4, "box": [70.0, 80.0, 302.0, 104.0], "image_px": [10, 10], "status": "failed"}]}
+    records = _read_all(_changed(built, "docling_text", tmp_path, change))[0]
+    placed = [(r.locator.self_ref, r.locator.part) for r in records if "osd_region" in r.facts]
+    assert placed == [("#/texts/1", 1)]
+
+
+def _independent_osd_region(box, regions, tau):
+    """The rule of GC45 Q3, written again here so that the reader's arithmetic is not its own proof."""
+    l, t, r, b = box
+    area = (r - l) * (t - b)
+    shares = []
+    for region in regions:
+        rl, rt, rr, rb = region["box"]
+        w, h = min(r, rr) - max(l, rl), min(t, rt) - max(b, rb)
+        if area > 0 and w > 0 and h > 0 and w * h / area >= tau:
+            shares.append((-(w * h / area), region["region"]))
+    return min(shares)[1] if shares else None
+
+
+@pytest.mark.parametrize("name", ["docling_scores", "docling_every_label", "docling_tables"])
+def test_osd_region_replays_from_the_boxes_the_tree_holds_on_items_only(built, tmp_path, name):
+    """GC45 Q3 (Coord's addition): the fact follows from the leaf boxes and the `osd_regions` boxes
+    as the records hold them; every item part carries it or not by that rule; no cell carries it."""
+    path = built[name] if name == "docling_scores" else _under_failed_osd_and_preoriented(built, name, tmp_path)
+    records = _read_all(path)[0]
+    failed = {p.locator.page: [r for r in p.facts["osd_regions"] if r["status"] == "failed"] for p in _pages(records)}
+    carried = 0
+    for record in records:
+        leaf = record.locator
+        if record.kind in ("page", "cell", "graph_cell"):
+            assert "osd_region" not in record.facts, record.kind
+            continue
+        expected = _independent_osd_region(leaf.bbox, failed[leaf.page], analyzer_contract.COVERAGE_TAU)
+        assert record.facts.get("osd_region") == expected and ("osd_region" in record.facts) == (expected is not None)
+        carried += expected is not None
+    assert carried and any(r.kind in ("cell", "graph_cell") for r in records) == (name != "docling_scores")
+
+
+def test_coverage_tau_is_one_constant_owned_by_the_analyzers_contract():
+    """FREEZE_S2 :33 (F11): one constant in `analyzers/contract.py`, 0.5 provisional, imported by the
+    reader and never redefined there."""
+    assert analyzer_contract.COVERAGE_TAU == 0.5 and DJ.COVERAGE_TAU is analyzer_contract.COVERAGE_TAU
+    assert "COVERAGE_TAU =" not in inspect.getsource(DJ)
+    assert inspect.signature(DJ.with_osd_region).parameters["tau"].default == 0.5
