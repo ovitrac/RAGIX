@@ -312,6 +312,16 @@ def tree_abstention_records(tree: dict[str, Any]) -> list[dict[str, Any]]:
     return records
 
 
+#: The share of a box that must lie inside a region for the box to count as under it:
+#: area(box ∩ region) / area(box) ≥ COVERAGE_TAU. One constant for two uses (WP-SCAN,
+#: INTERFACES F11): the perceived reader's item fact `osd_region` (an item under a failed
+#: OSD region, GC45 Q3), and the join of a second reading's words to perceived items. 0.5 is
+#: provisional; the value is fitted on calibration seeds from {0.3, 0.5, 0.7} and then tested
+#: once on disjoint test seeds (FREEZE_S2 §7 M4). Owned by the reader's lane; imported, never
+#: redefined, by the analyzers that join on it.
+COVERAGE_TAU = 0.5
+
+
 ABSTENTION_SOURCES = {
     "grid_tables": AbstentionSource(
         records="abstained", reason="rule", locator=("flow", "table_index")),
