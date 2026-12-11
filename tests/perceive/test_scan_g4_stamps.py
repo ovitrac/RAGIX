@@ -5,8 +5,9 @@ Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-
 
 FREEZE_S4 :29; S4 draft §7.2; INTERFACES GC39 (3), (6), P-S4.33. Every input is
 SYNTHETIC. The default run checks the recorded cells, the seed rule and a replay
-of the first test document per recipe; the full sizing replay (130 documents,
-646 pages, about 6 min) runs under SCAN_BASELINE=1.
+of the first test document per recipe, with its recorded hashes; the full sizing
+replay and every document's hashes, schema and labels (130 documents, 646 pages)
+run under SCAN_BASELINE=1.
 """
 
 from __future__ import annotations
@@ -34,6 +35,16 @@ def _n(recipe: str, split: str) -> int:
     return (G.G4_N_GREY if recipe == "G4G" else G.G4_N)[split]
 
 
+def _this_toolchain(fonts) -> dict:
+    """This toolchain's entry of expected_sha256.json; hashes compare only under an
+    equal fingerprint (Q-S4.10), so another toolchain skips."""
+    data = json.loads(G.EXPECTED_SHA256.read_text(encoding="utf-8"))
+    key = G.toolchain_key(G.toolchain_fingerprint(fonts))
+    if key not in data["toolchains"]:
+        pytest.skip(f"no expected hashes for this toolchain fingerprint ({key[:16]})")
+    return data["toolchains"][key]
+
+
 # ---------------------------------------------------------------- the seed rule
 
 
@@ -53,7 +64,7 @@ def test_every_test_split_uses_fresh_seeds(g4_set):
 def test_the_g4_splits_are_disjoint_and_unlike_g2(g4_set):
     keys = {s: {(d["recipe"], d["preset"], d["seed"]) for d in _docs(g4_set, s)} for s in G.SPLITS}
     assert keys["calibration"] and keys["test"] and not keys["calibration"] & keys["test"]
-    g2 = {d["recipe"] for name in G.EXPECTED_SETS for d in G.load_set(GT_DIR / name)["documents"]}
+    g2 = {d["recipe"] for name in G.G2_SETS for d in G.load_set(GT_DIR / name)["documents"]}
     assert not g2 & set(G.G4_CELLS)
     assert G.split_of("G4L", "office", G.G4_SEED0["test"]) == "test"
     assert G.split_of("G4C", "office", G.G4_SEED0["calibration"]) == "calibration"
@@ -201,9 +212,37 @@ def test_the_first_test_document_replays_as_recorded(scan_doc, g4_set, recipe):
     assert got == d["marks"]
 
 
+@pytest.mark.parametrize("recipe", tuple(G.G4_CELLS))
+def test_the_first_test_document_hashes_as_recorded(scan_doc, scan_fonts, g4_set, recipe):
+    """expected_sha256.json holds the same document's PDF and truth hashes (GC39)."""
+    entry = _this_toolchain(scan_fonts)
+    d = _docs(g4_set, "test", recipe)[0]
+    doc = scan_doc(d["doc_id"])
+    assert entry["documents"][d["doc_id"]] == {"pdf_sha256": doc.manifest["sha256"],
+                                               "gt_sha256": doc.manifest["gt_sha256"]}
+
+
 def test_the_full_sizing_replays_as_recorded(requires_scan_baseline, scan_fonts, g4_set):
     """size_g4_stamps() rebuilds every document of both splits and stops at the same seeds
     with the same marks (SCAN_BASELINE=1, about 6 min)."""
     got = json.loads(json.dumps(G.size_g4_stamps(fonts=scan_fonts), ensure_ascii=False))
     want = json.loads(G.SET_G4_STAMPS.read_text(encoding="utf-8"))
     assert got == want
+
+
+def test_full_g4_set_hashes_schema_and_labels(requires_scan_baseline, scan_fonts, tmp_path_factory, g4_set):
+    """Every G4 document: its hashes as recorded, its truth valid under the schema, its
+    split label and page count as the set file says (SCAN_BASELINE=1, as G2's)."""
+    jsonschema = pytest.importorskip("jsonschema")
+    validator = jsonschema.Draft202012Validator(
+        json.loads((GT_DIR / "scan_gt_v1.schema.json").read_text(encoding="utf-8")))
+    entry = _this_toolchain(scan_fonts)
+    listed = {d["doc_id"]: d for d in g4_set["documents"]}
+    out = tmp_path_factory.mktemp("g4_set")
+    for doc in G.generate_set(G.SET_G4_STAMPS, out, fonts=scan_fonts):
+        assert entry["documents"][doc.doc_id] == {"pdf_sha256": doc.manifest["sha256"],
+                                                  "gt_sha256": doc.manifest["gt_sha256"]}, doc.doc_id
+        errs = [e.message[:160] for e in validator.iter_errors(doc.gt)]
+        assert not errs, f"{doc.doc_id}: " + "\n".join(errs[:5])
+        assert doc.gt["document"]["split"] == listed[doc.doc_id]["split"]
+        assert doc.gt["source"]["pages_in_file"] == listed[doc.doc_id]["pages"]
