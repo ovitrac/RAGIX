@@ -60,9 +60,9 @@ READING2_PAGE_STATUSES = ("read", "failed", "refused")
 AGREEMENT_PAGE = ("agree", "disagree", "unresolved", None)  # null iff no OSD region (GC7)
 KERNEL_RUN_STATUSES = ("not-configured", "ran")
 
-ARTEFACT_ROLES = ("docling", "confidence", "reading2", "marks", "raster")
+ARTEFACT_ROLES = ("docling", "confidence", "reading2", "marks", "preoriented", "raster")
 ARTEFACT_REASONS = {"failed": ("library-error", "invalid-output"),
-                    "not-run": ("disabled", "component-missing")}
+                    "not-run": ("disabled", "component-missing", "nothing-to-turn", "copy-unsupported")}
 RASTER_ROLES = ("display-rgb", "display-l")
 
 #: The five page events, always all present (GC5).
@@ -146,6 +146,7 @@ CONFIG_KEYS: dict[str, frozenset[str] | None] = {
     "models": frozenset({"path", "lock"}),
     "runtime": frozenset({"python", "timeout_s"}),
     "reading2": frozenset({"enabled"}),
+    "orientation": frozenset({"pre_orient"}),
     "marks": frozenset({"enabled"}),
     "retain": frozenset({"rasters"}),
 }
@@ -247,6 +248,7 @@ def resolve_options(config: Mapping[str, Any]) -> dict[str, Any]:
     _check_keys(config)
     ocr, table, pages = _section(config, "ocr"), _section(config, "table"), _section(config, "pages")
     models, reading2, marks = _section(config, "models"), _section(config, "reading2"), _section(config, "marks")
+    orientation = _section(config, "orientation")
 
     psm = ocr.get("psm")
     if psm is not None:
@@ -261,6 +263,10 @@ def resolve_options(config: Mapping[str, Any]) -> dict[str, Any]:
     if last is not None and _int(last, "pages.last", first) < first:
         raise OptionsError("pages.last precedes pages.first")
     table_mode = _one_of(table.get("mode", "accurate"), "table.mode", TABLE_MODES)
+    reading2_enabled = _bool(reading2.get("enabled", True), "reading2.enabled")
+    pre_orient = _bool(orientation.get("pre_orient", True), "orientation.pre_orient")
+    if pre_orient and not reading2_enabled:  # GC41 (10) Q2: the word-order check reads reading2/1
+        raise OptionsError("orientation.pre_orient needs reading2.enabled: set pre_orient false, or enable reading2")
     lock = _lock(models.get("lock", model_lock.DEFAULT_LOCK))
     model_lock.require_table_weights(lock, table_mode)
 
@@ -278,10 +284,9 @@ def resolve_options(config: Mapping[str, Any]) -> dict[str, Any]:
                                                  "ocr.replace_broken_text_layer", (False,)),  # GC13
             "scale": float(scale),
         },
-        "orientation": {"argv_sha256": argv_sha256(ORIENTATION_ARGV)},
+        "orientation": {"argv_sha256": argv_sha256(ORIENTATION_ARGV), "pre_orient": pre_orient},
         "pages": {"first": first, "last": last},
-        "reading2": {"argv_sha256": argv_sha256(READING2_ARGV),
-                     "enabled": _bool(reading2.get("enabled", True), "reading2.enabled")},
+        "reading2": {"argv_sha256": argv_sha256(READING2_ARGV), "enabled": reading2_enabled},
         "table": {"mode": table_mode},
     }
 
@@ -511,7 +516,7 @@ def failed_runner_exit(code: int | None, last_lines: Sequence[str]) -> tuple[dic
 # ------------------------------------------------------------------ the manifest
 
 CORE_KEYS = ("schema", "kernel", "source", "engine", "components", "models", "model_files", "ocr",
-             "options", "options_sha256", "threads", "device", "status", "refusal", "artefacts",
+             "options", "options_sha256", "threads", "device", "status", "refusal", "pre_oriented", "artefacts",
              "pages", "events")
 RUN_KEYS = ("started_utc", "finished_utc", "timings_s", "peak_rss_kib", "loadavg_1min_at_start",
             "runner_exit", "private_dirs_after", "errors_raw")
@@ -528,8 +533,13 @@ def manifest_core(*, source: Mapping[str, Any], engine_version: str | None,
                   model_files: Sequence[Mapping[str, Any]], ocr: Mapping[str, Any],
                   options: Mapping[str, Any], status: str, refusal_: Mapping[str, Any] | None,
                   artefacts: Sequence[Mapping[str, Any]], pages: Sequence[Mapping[str, Any]],
-                  reading2_pages: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
-    """The hashed core. A refused document has no artefacts, no pages and zero events (GC6)."""
+                  reading2_pages: Sequence[Mapping[str, Any]] | None = None,
+                  pre_oriented: bool = False) -> dict[str, Any]:
+    """The hashed core. A refused document has no artefacts, no pages and zero events (GC6).
+
+    ``pre_oriented`` is true iff Docling read the pre-oriented copy, i.e. iff the ``preoriented``
+    artefact is written (GC41 (10)).
+    """
     _one_of(status, "document status", DOCUMENT_STATUSES)
     if (status == "refused") != (refusal_ is not None):
         raise ValueError("a refusal is given iff the status is refused")
@@ -539,6 +549,8 @@ def manifest_core(*, source: Mapping[str, Any], engine_version: str | None,
         written = {a["role"] for a in artefacts if a["status"] == "written"}
         if not {"docling", "confidence"} <= written:
             raise ValueError("docling and confidence are written unless the document is refused")
+    if bool(pre_oriented) != ("preoriented" in {a["role"] for a in artefacts if a["status"] == "written"}):
+        raise ValueError("pre_oriented is true iff the preoriented copy is written")
     source = dict(source)
     if set(source) != {"sha256", "bytes", "input_format", "pages_in_file"}:
         raise ValueError(f"source: expected sha256, bytes, input_format, pages_in_file; got {sorted(source)}")
@@ -557,6 +569,7 @@ def manifest_core(*, source: Mapping[str, Any], engine_version: str | None,
         "device": options["device"],
         "status": status,
         "refusal": dict(refusal_) if refusal_ is not None else None,
+        "pre_oriented": bool(pre_oriented),
         "artefacts": [dict(a) for a in artefacts],
         "pages": [dict(p) for p in pages],
         "events": events(pages, reading2_pages) if status != "refused" else dict.fromkeys(EVENT_NAMES, 0),

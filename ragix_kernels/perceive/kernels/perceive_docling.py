@@ -57,7 +57,7 @@ ASSETS = Path("assets") / "perception"
 WORK = Path("stage1") / "perceive_docling.work"
 #: The file name suffix of each artefact role (FREEZE_S1 §1); rasters go under `rasters/`.
 SUFFIXES = {"docling": ".json", "confidence": ".confidence.json", "reading2": ".reading2.json",
-            "marks": ".marks.json", "raster": ".png"}
+            "marks": ".marks.json", "preoriented": ".pdf", "raster": ".png"}
 
 
 def _utc() -> str:

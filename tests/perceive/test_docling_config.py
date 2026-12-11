@@ -80,7 +80,7 @@ def test_defaults_fill_every_hashed_key_nested():
         "ocr": {"engine": "tesseract-cli", "langs": ["fra", "eng"],
                 "mode": "pdf_aware_layout_regions", "psm": None,
                 "replace_broken_text_layer": False, "scale": 3.0},
-        "orientation": {"argv_sha256": argv_sha256(ORIENTATION_ARGV)},
+        "orientation": {"argv_sha256": argv_sha256(ORIENTATION_ARGV), "pre_orient": True},
         "pages": {"first": 1, "last": None},
         "reading2": {"argv_sha256": argv_sha256(READING2_ARGV), "enabled": True},
         "table": {"mode": "accurate"},
@@ -137,13 +137,36 @@ def test_p_s1_20_paths_and_runtime_never_enter_the_hash(path, value):
 HASHED = [
     ("device", "cuda"), ("threads", 2), ("ocr.psm", 6), ("ocr.scale", 2.0),
     ("ocr.langs", ["fra"]), ("table.mode", "fast"), ("pages.first", 2), ("pages.last", 3),
-    ("reading2.enabled", False), ("marks.enabled", False),
+    ("orientation.pre_orient", False), ("marks.enabled", False),
 ]
 
 
 @pytest.mark.parametrize("path,value", HASHED)
 def test_p_s1_20_every_hashed_key_changes_the_hash(path, value):
     assert options_sha256(resolve_options(_with(path, value))) != options_sha256(resolve_options(MINIMAL))
+
+
+def test_p_s1_20_reading2_off_changes_the_hash():
+    off = _with("reading2.enabled", False)
+    off["orientation"] = {"pre_orient": False}
+    assert options_sha256(resolve_options(off)) != options_sha256(resolve_options(_with("orientation.pre_orient", False)))
+
+
+@pytest.mark.parametrize("pre_orient", [None, True])
+def test_gc41_10_pre_orientation_needs_reading2(pre_orient):
+    # Q2 (v1.0.66): the word-order check reads reading2/1, so pre_orient (true by default) with
+    # reading2 off is refused, never resolved to a turn on orientation/1 alone.
+    config = _with("reading2.enabled", False)
+    if pre_orient is not None:
+        config["orientation"] = {"pre_orient": pre_orient}
+    with pytest.raises(OptionsError, match="pre_orient needs reading2"):
+        resolve_options(config)
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_gc41_10_pre_orient_is_a_boolean(value):
+    with pytest.raises(OptionsError):
+        resolve_options(_with("orientation.pre_orient", value))
 
 
 @pytest.mark.parametrize("config", [
