@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -34,7 +35,9 @@ SAMPLE = [("S01", "clean", 2), ("S04", "clean", 2), ("S05", "clean", 20), ("S06"
           ("S07", "hard", 7), ("S08", "clean", 20), ("S08", "fax", 8), ("S09", "clean", 20), ("S10", "office", 10),
           ("S11", "clean", 20), ("S12", "clean", 20), ("S14", "office", 20), ("S15", "office", 20),
           ("S16", "clean", 16), ("S01r", "clean", 2), ("S08s", "clean", 20)] + [
-    (k, "office", 20) for k in ("S13a", "S13ap", "S13b", "S13bp", "S13c", "S13cp", "S13d", "S13e")]
+    (k, "office", 20) for k in ("S13a", "S13ap", "S13b", "S13bp", "S13c", "S13cp", "S13d", "S13e")] + [
+    # The G4 stamp set's first test document per recipe (GC39), as test_scan_g4_stamps replays it.
+    (k, G.g4_preset(k, G.G4_SEED0["test"]), G.G4_SEED0["test"]) for k in G.G4_CELLS]
 
 # §7's set seeds (GC34 (10)): the rule the set files are checked against.
 R17_KEYS = ("S13a", "S13ap", "S13b", "S13bp", "S13c", "S13cp", "S13d", "S13e")
@@ -76,6 +79,17 @@ def test_truth_matches_the_schema(scan_doc, recipe, preset, seed):
     assert not errs, "\n".join(errs[:8])
 
 
+def test_every_registry_key_matches_the_schema():
+    """A recipe added to the registry cannot produce a truth the schema refuses: every key,
+    S and G4, matches $defs/registryKey, and the pattern still refuses other keys (GC39)."""
+    pattern = re.compile(GT_SCHEMA["$defs"]["registryKey"]["pattern"])
+    assert set(G.G4_CELLS) <= set(G.SCAN_RECIPES)
+    for key in G.SCAN_RECIPES:
+        assert pattern.search(key), key
+    for key in ("G4X", "G5L", "G4", "S1", "s01", "S01 ", "XS01"):
+        assert not pattern.search(key), key
+
+
 def test_the_sample_reaches_every_branch_of_the_schema(scan_doc):
     """Non-vacuity: the sample holds every mark kind, element list, degradation
     step, layer quality and injected-error type the generator writes today."""
@@ -105,7 +119,8 @@ def test_the_sample_reaches_every_branch_of_the_schema(scan_doc):
     assert errors == {"substitution", "word_drop", "merge", "garble", "unstruck", "misplace"}
     assert {"solid", "outline"} <= styles and clipped
     assert storages == {"upright", "rot90key", "sideways90"}
-    assert splits == {None, "calibration"}  # S07 hard 7 and S10 office 10 are set documents
+    # S07 hard 7 and S10 office 10 are set documents; the G4 sample is the test split's.
+    assert splits == {None, "calibration", "test"}
 
 
 def _first(gt, pred):
@@ -157,10 +172,19 @@ def _line_without_scan_box(gt):
     del gt["pages"][0]["lines"][0]["bbox_scan_pt"]
 
 
+def _unknown_recipe_key(gt):
+    gt["generator"]["recipe"] = "G4X"
+
+
+def _unknown_twin_key(gt):
+    gt["generator"]["twin_of"] = "G5L"
+
+
 MUTATIONS = {"undeclared-key": _add_key, "redaction-with-text": _redaction_text, "split-train": _bad_split,
              "split-missing": _no_split, "identifier-line-and-mark": _identifier_on_line_and_mark,
              "unknown-step": _bad_step, "unknown-mark-kind": _unknown_mark_kind,
-             "content-rotation-null": _null_content_rotation, "line-without-scan-box": _line_without_scan_box}
+             "content-rotation-null": _null_content_rotation, "line-without-scan-box": _line_without_scan_box,
+             "recipe-key-unknown": _unknown_recipe_key, "twin-key-unknown": _unknown_twin_key}
 
 
 @pytest.mark.parametrize("name", sorted(MUTATIONS))
