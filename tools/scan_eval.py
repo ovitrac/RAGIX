@@ -8,12 +8,15 @@ labelled SYNTHETIC (§6). This version implements:
 
     scan_eval.py generate --set FILE --out DIR [--font-dir DIR]
     scan_eval.py adapt    --from {tesseract-tsv,docling-json,marks1} --inputs PERCEPTION_DIR --out PRED_DIR
-    scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id,table] [--gate FILE]
+    scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id,table,marks] [--gate FILE]
     scan_eval.py selftest
 
-The metric families cer (§5.2), id (§5.3, the text-only reading) and table
-(§5.4) are implemented; any other family asked for is listed under
-``metrics_not_run`` in the report, never silently dropped. ``adapt`` reads S1's
+The metric families cer (§5.2), id (§5.3, the text-only reading), table (§5.4)
+and marks (§5.5, stage 6b: recall of stamps, redactions, strike-throughs and
+signatures, the G4 cells, text read, false positives and confusion; asked by
+name, since --metrics' default stays cer,id,table) are implemented; any other
+family asked for is listed under ``metrics_not_run`` in the report, never
+silently dropped. ``adapt`` reads S1's
 perception folder (manifests and content-addressed artefacts) and writes
 scan-pred/1: tesseract-tsv from S1's reading2/1 sidecar, which runs ocr-direct/1
 (§5.8); docling-json from S1's DoclingDocument; marks1 from S3's marks/1 sidecar
@@ -56,7 +59,9 @@ REFUSALS = ("missing-dependency", "schema-invalid", "unknown-recipe", "unknown-p
             "config-breach", "frame-undeclared", "perception-frame-mismatch", "region-frame-undeclared",
             "raster-undeclared", "config-mismatch")
 METRIC_FAMILIES = ("cer", "id", "table", "marks", "checkbox", "pages", "orientation", "route", "coverage")
-IMPLEMENTED = ("cer", "id", "table")
+IMPLEMENTED = ("cer", "id", "table", "marks")
+#: ``score``'s families when --metrics is not given: unchanged by stage 6b (C2).
+DEFAULT_METRICS = ("cer", "id", "table")
 Z95 = 1.959963984540054
 #: §5.3's confusion diagnosis: each class mapped to one representative.
 CONFUSION_CLASSES = {"O": "0", "I": "1", "l": "1", "S": "5", "B": "8", "Z": "2"}
@@ -645,7 +650,9 @@ ADAPTERS = ("tesseract-tsv", "docling-json", "marks1")
 #: and page counters only: its predictions carry no words and no tables, so scoring them for
 #: text or tables would score an absence (Coord's ruling on Q3, 2026-12-09).
 WITHHELD: dict[str, dict[str, str]] = {
-    "marks1": {fam: "marks/1 carries no words or tables" for fam in ("cer", "id", "table")}}
+    "marks1": {fam: "marks/1 carries no words or tables" for fam in ("cer", "id", "table")},
+    "tesseract-tsv": {"marks": "tesseract-tsv emits no marks"},
+    "docling-json": {"marks": "docling-json emits no marks"}}
 
 
 def _checked_json(path: Path, sha256: str) -> dict:
@@ -948,6 +955,472 @@ def adapt_marks1(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
 ADAPT = {"tesseract-tsv": adapt_tesseract_tsv, "docling-json": adapt_docling_json, "marks1": adapt_marks1}
 
 
+# ---------------------------------------------------------------- §5.5 marks
+
+#: The kinds whose recall this family scores (C1). checkbox and page_counter are matched here
+#: only to find their false positives: their recall is their own family's (FREEZE_S4 :49; Q7 d).
+MARK_KINDS = ("stamp", "redaction_box", "strike_through", "signature_zone")
+ALL_MARK_KINDS = MARK_KINDS + ("checkbox", "page_counter")
+MARKS_ELSEWHERE = {"checkbox": "recall scored in the checkbox family (§5.6)",
+                   "page_counter": "recall scored in the pages family (§5.7): per page, n and N exact"}
+STAMP_COVER_DET, STAMP_COVER_GT, STAMP_DALPHA_DEG = 0.5, 0.2, 5.0
+STAMP_IOUS = (0.5, 0.3)
+REDACTION_IOU = 0.7
+STRIKE_PERP_PT, STRIKE_OVERLAP = 2.0, 0.7
+CONFUSION_IOU = 0.5
+ROTATION_UNRESOLVED = "content-rotation-unresolved"
+#: GC40 d3: S3 types no strike_through or page_counter on a content-rotation-unresolved page.
+UNTYPED_ON_UNRESOLVED = ("strike_through", "page_counter")
+G4_RECIPES = ("G4L", "G4C", "G4G", "G4D")
+DL_BINS = (("0-10", 10.0), ("10-20", 20.0), ("20-30", 30.0), ("30+", math.inf))
+DL_FINE = (("0-10", 10.0), ("10-20", 20.0), ("20-30", 30.0), ("30-50", 50.0), ("50+", math.inf))
+ANGLE_BINS = (("0-15", 15.0), ("15-30", 30.0), ("30-45", 45.0), ("45-90", math.inf))
+#: FREEZE_S4 :29, :120 (GC39 (6)): 7 gated cells, 2 limit cells, R10 not gated (Q1), and the
+#: colour-lost-to-grey cells reported (GC34 (12)).
+G4_GATED = tuple(f"{layer}|{b}" for layer in ("light", "colour") for b in ("10-20", "20-30", "30+")) \
+    + ("dark-bordered|30+",)
+G4_LIMITS = ("light|0-10", "colour|0-10")
+G4_NOT_GATED = ("dark-unbordered|30+",)
+G4_N_MIN = 35
+MARKS_DEFINITION = {
+    "stamp": (f"coverage: area(det ∩ gt) / area(det) ≥ {STAMP_COVER_DET} and area(det ∩ gt) / area(gt) ≥ "
+              f"{STAMP_COVER_GT} and |Δα| ≤ {STAMP_DALPHA_DEG}° modulo 180°; polygon IoU ≥ 0.5 and ≥ 0.3 reported "
+              "beside, each its own one-to-one matching"),
+    "redaction_box": f"axis-aligned IoU ≥ {REDACTION_IOU}",
+    "strike_through": (f"both predicted endpoints within {STRIKE_PERP_PT} pt of the truth segment's line, and the "
+                       f"overlap of the two segments projected on that line / the LONGER of the two lengths ≥ "
+                       f"{STRIKE_OVERLAP} (symmetric: not overlap / truth length)"),
+    "signature_zone": "the centre of the predicted box lies in the truth box",
+    "checkbox": "centre-in-box (for its false positives only)",
+    "page_counter": "centre-in-box (for its false positives only)",
+    "matching": ("one-to-one, greedy by decreasing intersection (area; overlap length for strikes) among the pairs "
+                 "that pass the kind's rule; polygons intersected by convex clipping (Sutherland-Hodgman), a "
+                 "non-convex polygon on its hull (counted)"),
+    "duplicates": ("stamps only: an unmatched detection with area(det ∩ gt) / area(det) ≥ 0.5 on a matched truth "
+                   "stamp is a duplicate fragment, neither hit nor false positive"),
+    "abstained": ("a truth mark on a document or page the adapter abstained on, a refused page or a page absent "
+                  "from the prediction is out of recall's n, counted by reason; the scored share is beside every "
+                  "recall; on content-rotation-unresolved, strike_through truth is abstained (GC40 d3)"),
+}
+
+
+def _signed_area(poly) -> float:
+    return sum(poly[i - 1][0] * p[1] - p[0] * poly[i - 1][1] for i, p in enumerate(poly)) / 2.0
+
+
+def _hull(points) -> list[tuple[float, float]]:
+    """Convex hull (monotone chain), counter-clockwise in the algebraic sense."""
+    pts = sorted({(float(x), float(y)) for x, y in points})
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list = []
+    upper: list = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _convex(poly) -> tuple[list[tuple[float, float]], bool]:
+    """The polygon if it is convex and simple, else its hull; True when the hull was taken."""
+    pts = [(float(x), float(y)) for x, y in poly]
+    n, signs = len(pts), set()
+    for i in range(n):
+        a, b, c = pts[i], pts[(i + 1) % n], pts[(i + 2) % n]
+        z = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        if z:
+            signs.add(z > 0)
+    hull = _hull(pts)
+    area, hull_area = abs(_signed_area(pts)), abs(_signed_area(hull)) if len(hull) >= 3 else 0.0
+    if len(signs) <= 1 and abs(area - hull_area) <= 1e-9 * max(1.0, hull_area):
+        return pts, False
+    return hull, True
+
+
+def _clip_convex(subject, clip) -> list[tuple[float, float]]:
+    """Sutherland-Hodgman: ``subject`` clipped by the convex polygon ``clip``, any orientation."""
+    s = 1.0 if _signed_area(clip) > 0 else -1.0
+    out = list(subject)
+    n = len(clip)
+    for i in range(n):
+        if not out:
+            break
+        (ax, ay), (bx, by) = clip[i], clip[(i + 1) % n]
+        side = [s * ((bx - ax) * (p[1] - ay) - (by - ay) * (p[0] - ax)) for p in out]
+        pts, out = out, []
+        for j, cur in enumerate(pts):
+            prev, sp, sc = pts[j - 1], side[j - 1], side[j]
+            if sc >= 0:
+                if sp < 0:
+                    t = sp / (sp - sc)
+                    out.append((prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])))
+                out.append(cur)
+            elif sp >= 0:
+                t = sp / (sp - sc)
+                out.append((prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])))
+    return out
+
+
+def poly_intersection(a, b) -> float:
+    """Area of the intersection of two convex polygons."""
+    if len(a) < 3 or len(b) < 3:
+        return 0.0
+    out = _clip_convex(a, b)
+    return abs(_signed_area(out)) if len(out) >= 3 else 0.0
+
+
+def fold_angle(a: float) -> float:
+    """α folded modulo 180° into (−90, 90]."""
+    f = (float(a) + 90.0) % 180.0 - 90.0
+    return 90.0 if f == -90.0 else f
+
+
+def _bin(x: float | None, bins) -> str:
+    if x is None:
+        return "unmeasured"
+    return next(name for name, hi in bins if x < hi)
+
+
+def _box_inter(a, b) -> float:
+    return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def _segment(mark: dict, box) -> list[float]:
+    """A strike's segment; a mark or distractor without one gives its box's long axis."""
+    seg = mark.get("segment_pt") or mark.get("segment")
+    if seg:
+        return [float(v) for v in seg]
+    x0, y0, x1, y1 = box
+    if x1 - x0 >= y1 - y0:
+        return [x0, (y0 + y1) / 2.0, x1, (y0 + y1) / 2.0]
+    return [(x0 + x1) / 2.0, y0, (x0 + x1) / 2.0, y1]
+
+
+def strike_overlap(truth_seg, det_seg) -> tuple[float, float, float] | None:
+    """(largest perpendicular distance of the detection's endpoints from the truth line, projected
+    overlap, overlap / the longer length); None for a truth segment of length 0."""
+    ax, ay, bx, by = truth_seg
+    length = math.hypot(bx - ax, by - ay)
+    if length == 0:
+        return None
+    ux, uy = (bx - ax) / length, (by - ay) / length
+    ends = ((det_seg[0], det_seg[1]), (det_seg[2], det_seg[3]))
+    perp = max(abs(ux * (y - ay) - uy * (x - ax)) for x, y in ends)
+    t0, t1 = sorted(ux * (x - ax) + uy * (y - ay) for x, y in ends)
+    overlap = max(0.0, min(length, t1) - max(0.0, t0))
+    return perp, overlap, overlap / max(length, math.hypot(det_seg[2] - det_seg[0], det_seg[3] - det_seg[1]))
+
+
+def _geom(obj: dict, truth: bool, hulls: Counter) -> dict:
+    poly, box = (obj["polygon_scan_pt"], obj["bbox_scan_pt"]) if truth else (obj["polygon"], obj["bbox"])
+    cpoly, hulled = _convex(poly)
+    if hulled:
+        hulls["truth" if truth else "pred"] += 1
+    return {"poly": cpoly, "area": abs(_signed_area(cpoly)), "box": box, "seg": _segment(obj, box),
+            "angle": obj.get("angle_deg") if obj.get("kind") else None,
+            "centre": ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)}
+
+
+def mark_pair(kind: str, t: dict, p: dict) -> float | None:
+    """§5.5's rule for ``kind`` between truth geometry ``t`` and detection ``p``: the greedy key
+    (the intersection) when the pair passes, else None. A truth without an angle (a distractor)
+    drops the stamp's |Δα| condition."""
+    if kind == "stamp":
+        if t["area"] <= 0 or p["area"] <= 0:
+            return None
+        inter = poly_intersection(p["poly"], t["poly"])
+        ok = inter / p["area"] >= STAMP_COVER_DET and inter / t["area"] >= STAMP_COVER_GT
+        if ok and t["angle"] is not None:
+            ok = abs(fold_angle(t["angle"] - p["angle"])) <= STAMP_DALPHA_DEG
+        return inter if ok else None
+    if kind == "redaction_box":
+        return _box_inter(t["box"], p["box"]) if _iou_box(t["box"], p["box"]) >= REDACTION_IOU else None
+    if kind == "strike_through":
+        r = strike_overlap(t["seg"], p["seg"])
+        return r[1] if r and r[0] <= STRIKE_PERP_PT and r[2] >= STRIKE_OVERLAP else None
+    x, y = p["centre"]
+    b = t["box"]
+    return _box_inter(b, p["box"]) if b[0] <= x <= b[2] and b[1] <= y <= b[3] else None
+
+
+def _greedy(cands: Iterable[tuple[float, int, int]]) -> dict[int, int]:
+    """One-to-one, by decreasing key, ties by truth then detection index: {truth: detection}."""
+    used, pairs = set(), {}
+    for _, i, j in sorted(cands, key=lambda c: (-c[0], c[1], c[2])):
+        if i not in pairs and j not in used:
+            pairs[i] = j
+            used.add(j)
+    return pairs
+
+
+def mark_layer(mark: dict, page: dict) -> str | None:
+    """The stamp strata's layer: dark split by bordered, a design-colour mark on a page stored grey
+    as "colour, lost to grey" split by bordered (GC34 (12))."""
+    layer = mark.get("layer")
+    if layer == "colour" and any(d["step"] == "greyscale" for d in page["degradations"]):
+        return "colour-lost-to-grey-" + ("bordered" if mark["bordered"] else "unbordered")
+    if layer == "dark":
+        return "dark-" + ("bordered" if mark["bordered"] else "unbordered")
+    return layer
+
+
+def g4_cell(mark: dict, page: dict) -> str | None:
+    """A truth stamp's G4 cell, layer × measured ΔL* bin (GC39 (6)); None when unmeasured."""
+    if mark["kind"] != "stamp" or mark.get("contrast_dL_measured") is None:
+        return None
+    return f"{mark_layer(mark, page)}|{_bin(mark['contrast_dL_measured'], DL_BINS)}"
+
+
+def _mark_strata(gt: dict, page: dict, mark: dict) -> dict[str, list[str]]:
+    s = {"all": ["all"], **_strata(gt, page)}
+    layer = mark_layer(mark, page)
+    if layer:
+        s["layer"] = [layer]
+    m = mark.get("contrast_dL_measured")
+    s["dL_bin"], s["dL_fine"] = [_bin(m, DL_BINS)], [_bin(m, DL_FINE)]
+    s["angle_bin"] = [_bin(abs(fold_angle(mark["angle_deg"])), ANGLE_BINS)]
+    s["over_text"] = ["over-text" if mark["overlaps_text_ids"] else "clear"]
+    s["mark_recipe"] = [mark["recipe"]]
+    return s
+
+
+def _kind_block(kind: str, tally: _Tally, abstained: Counter) -> dict:
+    def cell(c):
+        k, k50, k30, n, a, d = c
+        out = {"recall": rate(k, n), "scored_share": rate(n, n + a)}
+        if kind == "stamp":
+            out.update({"recall_iou50": rate(k50, n), "recall_iou30": rate(k30, n), "duplicates": d})
+        return out
+
+    data = tally.data
+    head = cell(data.get("all", {}).get("all", [0] * 6))
+    return {**head, "abstained": dict(sorted(abstained.items())),
+            "strata": {name: {v: cell(c) for v, c in sorted(cells.items())}
+                       for name, cells in sorted(data.items()) if name != "all"}}
+
+
+def score_marks(gts: list[tuple[str, dict]], by_pdf: dict[str, list[dict]], tol: float) -> dict:
+    """§5.5 on the scored pages, under GC43 Q7 (a)-(e) and C1-C11 (INTERFACES v1.0.76)."""
+    tallies = {k: _Tally() for k in MARK_KINDS}  # per stratum: k, k_iou50, k_iou30, n, abstained, dups
+    abstained = {k: Counter() for k in MARK_KINDS}
+    g4, g4_weight, g4_unmeasured = _Tally(), _Tally(), 0  # g4: k, k_iou50, n, abstained
+    text, text_strata = Counter(), _Tally()  # text_strata: edits, chars, em_k, em_n
+    fp, fp_pages = {k: [0, 0, 0] for k in ALL_MARK_KINDS}, [0, 0, 0]
+    dis_n, dis_hit, attribution = Counter(), Counter(), {k: Counter() for k in ALL_MARK_KINDS}
+    confusion, unmatched_t, unmatched_p, hulls = Counter(), Counter(), Counter(), Counter()
+
+    def add(kind, gt, page, mark, nums, g4doc):
+        for name, values in _mark_strata(gt, page, mark).items():
+            for v in values:
+                tallies[kind].add(name, v, *nums)
+        if g4doc and kind == "stamp":
+            c = g4_cell(mark, page)
+            if c is None:
+                return 1
+            g4.add("cells", c, nums[0], nums[1], nums[3], nums[4])
+            if c in G4_NOT_GATED:
+                g4_weight.add(c, mark["glyph_weight"], nums[0], nums[3])
+        return 0
+
+    for _, gt in gts:
+        pred = by_pdf.get(gt["source"]["pdf_sha256"], [None])[0]
+        g4doc = gt["generator"]["recipe"] in G4_RECIPES and gt["document"].get("split") == "test"
+        abst = [a for a in (pred or {}).get("abstentions", []) if a.get("family", "marks") == "marks"]
+        doc_why = next((a["reason"] for a in abst if a.get("file_page") is None), None)
+        page_why: dict[int, list[str]] = {}
+        for a in abst:
+            if a.get("file_page") is not None:
+                page_why.setdefault(a["file_page"], []).append(a["reason"])
+        pred_pages = {p["file_page"]: p for p in pred["pages"]} if pred else {}
+        for page in gt["pages"]:
+            pp = pred_pages.get(page["file_page"])
+            reasons = page_why.get(page["file_page"], [])
+            why = ("no-prediction" if pred is None else doc_why if doc_why else
+                   (reasons[0] if reasons else "not-in-prediction") if pp is None else _page_refusal(page, pp, tol))
+            if why:
+                for mk in page["marks"]:
+                    if mk["kind"] in MARK_KINDS:
+                        abstained[mk["kind"]][why] += 1
+                        g4_unmeasured += add(mk["kind"], gt, page, mk, (0, 0, 0, 0, 1, 0), g4doc)
+                continue
+            unresolved = ROTATION_UNRESOLVED in reasons
+            tg = [_geom(mk, True, hulls) for mk in page["marks"]]
+            pg = [_geom(mk, False, hulls) for mk in pp["marks"]]
+            live = [i for i, mk in enumerate(page["marks"])
+                    if not (unresolved and mk["kind"] in UNTYPED_ON_UNRESOLVED)]
+            # The family abstains there for those kinds on both sides: a detection of one is not scored.
+            live_p = [j for j, mk in enumerate(pp["marks"])
+                      if not (unresolved and mk["kind"] in UNTYPED_ON_UNRESOLVED)]
+            fp_page = []
+            for kind in ALL_MARK_KINDS:
+                T = [i for i in live if page["marks"][i]["kind"] == kind]
+                P = [j for j in live_p if pp["marks"][j]["kind"] == kind]
+                pairs = _greedy((key, i, j) for i in T for j in P
+                                if (key := mark_pair(kind, tg[i], pg[j])) is not None)
+                matched = set(pairs.values())
+                dups: Counter = Counter()
+                iou_hits = [set(), set()]
+                if kind == "stamp":
+                    for x, thr in enumerate(STAMP_IOUS):
+                        cands = []
+                        for i in T:
+                            for j in P:
+                                inter = poly_intersection(pg[j]["poly"], tg[i]["poly"])
+                                union = tg[i]["area"] + pg[j]["area"] - inter
+                                if union > 0 and inter / union >= thr:
+                                    cands.append((inter, i, j))
+                        iou_hits[x] = set(_greedy(cands))
+                    for j in P:
+                        if j in matched or pg[j]["area"] <= 0:
+                            continue
+                        best = max(((poly_intersection(pg[j]["poly"], tg[i]["poly"]), i) for i in pairs),
+                                   default=(0.0, None))
+                        if best[1] is not None and best[0] / pg[j]["area"] >= STAMP_COVER_DET:
+                            dups[best[1]] += 1
+                            matched.add(j)
+                fp_page += [j for j in P if j not in matched]
+                if kind not in MARK_KINDS:
+                    continue
+                for i, mk in enumerate(page["marks"]):
+                    if mk["kind"] != kind:
+                        continue
+                    if i not in T:
+                        abstained[kind][ROTATION_UNRESOLVED] += 1
+                        add(kind, gt, page, mk, (0, 0, 0, 0, 1, 0), g4doc)
+                        continue
+                    hit = int(i in pairs)
+                    g4_unmeasured += add(kind, gt, page, mk, (hit, int(i in iou_hits[0]), int(i in iou_hits[1]),
+                                                              1, 0, dups[i]), g4doc)
+                    if kind == "stamp" and hit:
+                        det = pp["marks"][pairs[i]]
+                        if unresolved:
+                            text["rotation_unresolved"] += 1
+                            continue
+                        truth = norm_strict(mk.get("text") or "")
+                        if not truth:
+                            text["empty_truth"] += 1
+                            continue
+                        if det.get("text") is None:
+                            text["null_text"] += 1
+                        got = norm_strict(det.get("text") or "")
+                        e, exact = levenshtein(got, truth), int(got == truth)
+                        text["edits"] += e
+                        text["chars"] += len(truth)
+                        text["em_k"] += exact
+                        text["em_n"] += 1
+                        for v in ("all", mk["recipe"]):
+                            text_strata.add("mark_recipe" if v != "all" else "all", v, e, len(truth), exact, 1)
+            marked = 1 if page["marks"] else 2
+            fp_pages[0] += 1
+            fp_pages[marked] += 1
+            dgeo = [_geom(d, True, hulls) for d in page["distractors"]]
+            hit_here = set()
+            for d in page["distractors"]:
+                dis_n[d["distractor"]] += 1
+            for j in fp_page:
+                kind = pp["marks"][j]["kind"]
+                fp[kind][0] += 1
+                fp[kind][marked] += 1
+                target = next((x for x, d in enumerate(dgeo) if mark_pair(kind, d, pg[j]) is not None), None)
+                attribution[kind]["none" if target is None else page["distractors"][target]["distractor"]] += 1
+                if target is not None:
+                    hit_here.add(target)
+            for x in hit_here:
+                dis_hit[page["distractors"][x]["distractor"]] += 1
+            cands = []
+            for i in live:
+                for j in live_p:
+                    inter = poly_intersection(pg[j]["poly"], tg[i]["poly"])
+                    union = tg[i]["area"] + pg[j]["area"] - inter
+                    if union > 0 and inter / union >= CONFUSION_IOU:
+                        cands.append((inter, i, j))
+            pairs = _greedy(cands)
+            for i in live:
+                tk = page["marks"][i]["kind"]
+                if i in pairs:
+                    confusion[(tk, pp["marks"][pairs[i]]["kind"])] += 1
+                else:
+                    unmatched_t[tk] += 1
+            for j in live_p:
+                if j not in pairs.values():
+                    unmatched_p[pp["marks"][j]["kind"]] += 1
+
+    cells = g4.data.get("cells", {})
+
+    def g4_block(c):
+        k, k50, n, a = cells.get(c, [0, 0, 0, 0])
+        status = ("gated" if c in G4_GATED else "limit" if c in G4_LIMITS else
+                  "not gated (R10, Q1)" if c in G4_NOT_GATED else "reported")
+        return {**rate(k, n), "abstained": a, "recall_iou50": rate(k50, n), "status": status}
+
+    gated_k = sum(cells.get(c, [0])[0] for c in G4_GATED)
+    gated_n = sum(cells.get(c, [0, 0, 0])[2] for c in G4_GATED)
+    em_k, em_n = text["em_k"], text["em_n"]
+    per_page = {name: fp_pages[x] for x, name in enumerate(("all", "marked", "unmarked"))}
+    return {
+        "definition": MARKS_DEFINITION,
+        "kinds": {k: _kind_block(k, tallies[k], abstained[k]) for k in MARK_KINDS},
+        "elsewhere": MARKS_ELSEWHERE,
+        "g4": {
+            "scope": "documents of the G4 stamp set (generator.recipe G4L, G4C, G4G, G4D) in the test split",
+            "gated": list(G4_GATED), "limits": list(G4_LIMITS), "not_gated": list(G4_NOT_GATED),
+            "cells": {c: g4_block(c) for c in sorted(set(cells) | set(G4_GATED) | set(G4_LIMITS) | set(G4_NOT_GATED))},
+            "pooled": rate(gated_k, gated_n),
+            "n_below_35": [c for c in G4_GATED if cells.get(c, [0, 0, 0])[2] < G4_N_MIN],
+            "glyph_weight": {c: {w: rate(k, n) for w, (k, n) in sorted(ws.items())}
+                             for c, ws in sorted(g4_weight.data.items())},
+            "unmeasured": g4_unmeasured,
+            "note": "scored marks only (Q7 b); no gate file in this version",
+        },
+        "text_read": {
+            "definition": ("matched stamps (coverage rule): CER = Σ edits / Σ truth characters under strict "
+                           "normalisation, EM = strict equality; a truth text empty under strict normalisation is "
+                           "left out and counted; a null predicted text is scored as empty and counted; on "
+                           "content-rotation-unresolved a matched stamp's text is not read and is counted apart"),
+            "cer": {"edits": text["edits"], "chars": text["chars"],
+                    "value": q6(text["edits"] / text["chars"]) if text["chars"] else None},
+            "em": rate(em_k, em_n),
+            "null_text": text["null_text"], "empty_truth": text["empty_truth"],
+            "rotation_unresolved": text["rotation_unresolved"],
+            "strata": {v: {"cer": q6(e / c) if c else None, "edits": e, "chars": c, "em": rate(k, n)}
+                       for v, (e, c, k, n) in sorted(text_strata.data.get("mark_recipe", {}).items())},
+        },
+        "false_positives": {
+            "definition": ("per kind, unmatched detections that are not duplicates, over the scored pages: all, "
+                           "pages with a truth mark (marked) and without (unmarked). Each is attributed to the "
+                           "first distractor, in the truth's order, that it hits under its claimed kind's rule "
+                           "(the stamp rule without |Δα|), else to none: attribution explains a false positive, "
+                           "it does not score one"),
+            "pages": per_page,
+            "per_kind": {k: {name: {"fp": fp[k][x], "pages": fp_pages[x],
+                                    "per_page": q6(fp[k][x] / fp_pages[x]) if fp_pages[x] else None}
+                             for x, name in enumerate(("all", "marked", "unmarked"))} for k in ALL_MARK_KINDS},
+            "distractors": {t: rate(dis_hit[t], n) for t, n in sorted(dis_n.items())},
+            "attribution": {k: dict(sorted(c.items())) for k, c in attribution.items() if c},
+        },
+        "under_page_mark": "not computed: no adapter emits under-page-mark",
+        "confusion": {
+            "definition": f"kind-agnostic one-to-one matching at polygon IoU ≥ {CONFUSION_IOU} on the scored pages",
+            "matrix": {tk: {pk: c for (t2, pk), c in sorted(confusion.items()) if t2 == tk}
+                       for tk in sorted({t for t, _ in confusion})},
+            "unmatched_truth": dict(sorted(unmatched_t.items())),
+            "unmatched_pred": dict(sorted(unmatched_p.items())),
+            "note": "thin marks (strike_through) seldom reach IoU 0.5: their unmatched counts here say nothing "
+                    "about the strike recall",
+        },
+        "hull": dict(sorted(hulls.items())),
+    }
+
+
 # ------------------------------------------------------------------- scoring
 
 
@@ -991,6 +1464,7 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
                 for fam, why in WITHHELD.get(adapter, {}).items() if fam in metrics}
     do_cer, do_id = "cer" in metrics and "cer" not in withheld, "id" in metrics and "id" not in withheld
     do_table = "table" in metrics and "table" not in withheld
+    do_marks = "marks" in metrics and "marks" not in withheld
     tables = _Tally()
     item_stats: Counter = Counter()
 
@@ -1123,6 +1597,8 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
             "confusion_diagnosis": {"recovered": rate(diag_recovered, em[1] - em[0]),
                                     "pairs": dict(sorted(diag_pairs.items()))},
         }
+    if do_marks:
+        out["metrics"]["marks"] = score_marks(gts, by_pdf, tol)
     return out
 
 
@@ -1197,7 +1673,57 @@ def render_md(report: dict) -> str:
         d = ident["confusion_diagnosis"]
         out += ["", f"Confusion diagnosis (never a pass): {d['recovered']['k']}/{d['recovered']['n']} failures "
                 f"recovered; pairs {d['pairs'] or '—'}", ""]
+    marks = report["metrics"].get("marks")
+    if marks:
+        out += _marks_md(marks)
     return "\n".join(out) + "\n"
+
+
+def _kn(r: dict) -> str:
+    return f"{r['k']}/{r['n']} = {_fmt(r['value'])} {r['wilson95'] or ''}".rstrip()
+
+
+def _marks_md(marks: dict) -> list[str]:
+    out = ["## Marks (§5.5)", "", *(f"- {k}: {v}" for k, v in sorted(marks["definition"].items())),
+           *(f"- {k}: {v}" for k, v in sorted(marks["elsewhere"].items())), "",
+           "| kind | recall | IoU ≥ 0.5 | IoU ≥ 0.3 | scored share | duplicates | abstained |",
+           "|---|---|---|---|---|---|---|"]
+    for kind, b in sorted(marks["kinds"].items()):
+        iou = [_kn(b[x]) if x in b else "—" for x in ("recall_iou50", "recall_iou30")]
+        out.append(f"| {kind} | {_kn(b['recall'])} | {iou[0]} | {iou[1]} | {_kn(b['scored_share'])} | "
+                   f"{b.get('duplicates', '—')} | {b['abstained'] or '—'} |")
+    out += ["", "| kind | stratum | value | recall | IoU ≥ 0.5 | scored share | duplicates |", "|---|---|---|---|---|---|---|"]
+    for kind, b in sorted(marks["kinds"].items()):
+        for name, cells in b["strata"].items():
+            for v, c in cells.items():
+                out.append(f"| {kind} | {name} | {v} | {_kn(c['recall'])} | "
+                           f"{_kn(c['recall_iou50']) if 'recall_iou50' in c else '—'} | {_kn(c['scored_share'])} | "
+                           f"{c.get('duplicates', '—')} |")
+    g = marks["g4"]
+    out += ["", f"### G4 cells ({g['scope']}; {g['note']})", "",
+            f"Pooled over the gated cells: {_kn(g['pooled'])}; gated cells with n < 35: {g['n_below_35'] or 'none'}; "
+            f"unmeasured: {g['unmeasured']}", "", "| cell | status | recall | IoU ≥ 0.5 | abstained |", "|---|---|---|---|---|"]
+    for c, r in g["cells"].items():
+        out.append(f"| {c} | {r['status']} | {_kn(r)} | {_kn(r['recall_iou50'])} | {r['abstained']} |")
+    for c, ws in g["glyph_weight"].items():
+        out.append(f"\n{c} by glyph_weight: " + "; ".join(f"{w} {_kn(r)}" for w, r in ws.items()))
+    t = marks["text_read"]
+    out += ["", "### Stamp text read", "", t["definition"], "",
+            f"CER {_fmt(t['cer']['value'])} ({t['cer']['edits']}/{t['cer']['chars']}); EM {_kn(t['em'])}; "
+            f"null text {t['null_text']}; empty truth {t['empty_truth']}; rotation unresolved {t['rotation_unresolved']}"]
+    f = marks["false_positives"]
+    out += ["", "### False positives", "", f["definition"], "", "| kind | all | marked | unmarked |", "|---|---|---|---|"]
+    for kind, ways in sorted(f["per_kind"].items()):
+        out.append(f"| {kind} | " + " | ".join(f"{w['fp']}/{w['pages']} pages = {_fmt(w['per_page'])}"
+                                                 for w in (ways[x] for x in ("all", "marked", "unmarked"))) + " |")
+    out += ["", "Distractors hit: " + ("; ".join(f"{t} {_kn(r)}" for t, r in f["distractors"].items()) or "—"),
+            "Attribution: " + ("; ".join(f"{k} {v}" for k, v in sorted(f["attribution"].items())) or "—"),
+            "", f"under-page-mark: {marks['under_page_mark']}", ""]
+    c = marks["confusion"]
+    out += ["### Confusion", "", c["definition"] + "; " + c["note"], "",
+            f"matrix (truth → predicted): {c['matrix'] or '—'}; unmatched truth {c['unmatched_truth'] or '—'}; "
+            f"unmatched predicted {c['unmatched_pred'] or '—'}", "", f"Hulls taken: {marks['hull'] or 'none'}", ""]
+    return out
 
 
 def _walk(report: dict, path: str) -> Any:
@@ -1256,7 +1782,7 @@ def cmd_generate(args) -> int:
 def cmd_score(args) -> int:
     report_dir = Path(args.report)
     check_output_path(report_dir)
-    metrics = [m.strip() for m in (args.metrics or ",".join(IMPLEMENTED)).split(",") if m.strip()]
+    metrics = [m.strip() for m in (args.metrics or ",".join(DEFAULT_METRICS)).split(",") if m.strip()]
     unknown = [m for m in metrics if m not in METRIC_FAMILIES]
     if unknown:
         raise Refusal("schema-invalid", f"unknown metric families {unknown}")
