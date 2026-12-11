@@ -18,10 +18,12 @@ import copy
 import importlib.util
 import json
 import random
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from tests.perceive import scan_generators as G
 from tests.perceive.test_scan_text_layer import _route_a_words, _walk
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -176,9 +178,11 @@ def test_report_md_is_rendered_from_report_json_and_the_gate_fails(scan_doc, tmp
     gate = tmp_path / "gate.json"
     gate.write_text(json.dumps({"schema": "scan-gate/1", "rules": [
         {"path": "metrics.cer.strata.strict.all.all.cer", "max": -1.0}]}), encoding="utf-8")
-    code, rep = _run(tmp_path, [gt], [_self_pred(gt)], "--gate", str(gate), "--metrics", "cer,id,marks")
+    code, rep = _run(tmp_path, [gt], [_self_pred(gt)], "--gate", str(gate), "--metrics", "cer,id,marks,checkbox")
     assert code == 1 and rep["gate"]["failed"]
-    assert rep["metrics_not_run"] == ["marks"]
+    assert rep["metrics_not_run"] == ["checkbox"]
+    assert rep["metrics_withheld"] == {"marks": "tesseract-tsv: tesseract-tsv emits no marks"}
+    assert "marks" not in rep["metrics"]
     md = (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
     assert md == E.render_md(rep) and md.startswith("# SYNTHETIC")
 
@@ -715,3 +719,336 @@ def test_marks1_contributes_no_words_and_is_never_scored_for_text_or_tables(scan
     assert code == 0 and sorted(rep["metrics_withheld"]) == ["cer", "id", "table"]
     assert all(why.startswith("marks1: ") for why in rep["metrics_withheld"].values())
     assert rep["metrics"] == {} and "display-rgb" in rep["rasters"]["marks1"]
+
+
+# ----------------------------------------------------- 6b: the marks family (§5.5)
+
+
+def _as_detection(m: dict) -> dict:
+    """A detection that reads truth mark ``m`` exactly, under marks/1's field names."""
+    d = {"kind": m["kind"], "bbox": list(m["bbox_scan_pt"]), "polygon": [list(q) for q in m["polygon_scan_pt"]],
+         "angle_deg": m["angle_deg"]}
+    if m["kind"] == "stamp":
+        d["text"] = m["text"]
+    if m["kind"] == "strike_through":
+        d["segment"] = list(m["segment_pt"])
+    return d
+
+
+def _marks_pred(gt: dict) -> dict:
+    """A marks1 prediction that finds every truth mark (SYNTHETIC)."""
+    pred = _self_pred(gt, words_per_line=False)
+    pred["engine"] = {"adapter": "marks1", "configuration": "marks/options-0000000000000000"}
+    for pp, page in zip(pred["pages"], gt["pages"]):
+        pp["raster"] = {"role": "display-rgb", "mode": "RGB", "pixel_sha256": "0" * 64}
+        pp["marks"] = [_as_detection(m) for m in page["marks"]]
+    return pred
+
+
+def _scale(poly, f: float, dx: float = 0.0, dy: float = 0.0) -> list[list[float]]:
+    cx, cy = sum(q[0] for q in poly) / len(poly), sum(q[1] for q in poly) / len(poly)
+    return [[cx + f * (q[0] - cx) + dx, cy + f * (q[1] - cy) + dy] for q in poly]
+
+
+def _rect(x0, y0, x1, y1):
+    return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+
+def _truth_counts(gts) -> Counter:
+    return Counter(m["kind"] for gt in gts for p in gt["pages"] for m in p["marks"])
+
+
+def test_marks_geometry_known_answers():
+    sq = _rect(0, 0, 10, 10)
+    assert E.poly_intersection(sq, _rect(5, 5, 15, 15)) == pytest.approx(25.0)
+    assert E.poly_intersection(sq[::-1], _rect(5, 5, 15, 15)[::-1]) == pytest.approx(25.0)
+    assert E.poly_intersection(sq, _rect(20, 20, 30, 30)) == 0.0
+    diamond = [(5, -2), (12, 5), (5, 12), (-2, 5)]  # |x-5| + |y-5| <= 7: the square less four corners of 4.5
+    assert E.poly_intersection(sq, diamond) == pytest.approx(82.0)
+    hull, taken = E._convex([(0, 0), (10, 10), (10, 0), (0, 10)])  # a bow-tie
+    assert taken and abs(E._signed_area(hull)) == pytest.approx(100.0)
+    assert E._convex(sq) == ([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], False)
+    assert [E.fold_angle(a) for a in (-90, 90, 135, -135, 180, 45)] == [90, 90, -45, 45, 0, 45]
+    assert [E._bin(x, E.DL_BINS) for x in (None, 9.99, 10.0, 29.99, 30.0)] == \
+        ["unmeasured", "0-10", "10-20", "20-30", "30+"]
+    assert E._bin(50.0, E.DL_FINE) == "50+" and E._bin(45.0, E.ANGLE_BINS) == "45-90"
+    # C5: one-to-one by decreasing key; the larger intersection wins the shared detection
+    assert E._greedy([(1.0, 0, 0), (5.0, 1, 0), (3.0, 1, 1)]) == {1: 0}
+
+
+def test_marks_strike_rule_is_symmetric():
+    """C4: both endpoints within 2 pt of the truth line, projected overlap / the LONGER length ≥ 0.7."""
+    truth = {"seg": [0.0, 0.0, 100.0, 0.0]}
+
+    def ok(seg):
+        return E.mark_pair("strike_through", truth, {"seg": seg}) is not None
+
+    assert ok([0, 1, 75, 1]) and ok([100, -2, 25, -2])
+    assert E.strike_overlap(truth["seg"], [0, 1, 150, 1])[1] == pytest.approx(100.0)
+    assert not ok([0, 1, 150, 1])  # 100 / 150: refused (overlap / truth length would accept it)
+    assert not ok([0, 2.5, 100, 2.5]) and not ok([0, 0, 60, 0])
+    assert E.mark_pair("strike_through", {"seg": [5.0, 5.0, 5.0, 5.0]}, {"seg": [0, 0, 10, 0]}) is None
+
+
+def test_marks_stamp_rule():
+    """§5.5: coverage of the detection ≥ 0.5, of the truth ≥ 0.2, |Δα| ≤ 5° modulo 180°; a distractor
+    (no angle) is hit without the angle condition (C7)."""
+    hulls = Counter()
+
+    def geom(poly, angle=None, truth=False):
+        box = [min(q[0] for q in poly), min(q[1] for q in poly), max(q[0] for q in poly), max(q[1] for q in poly)]
+        key = ("polygon_scan_pt", "bbox_scan_pt") if truth else ("polygon", "bbox")
+        obj = {key[0]: poly, key[1]: box}
+        if angle is not None:
+            obj.update(kind="stamp", angle_deg=angle)
+        return E._geom(obj, truth, hulls)
+
+    t = geom(_rect(0, 0, 100, 40), 89.0, truth=True)
+    assert E.mark_pair("stamp", t, geom(_rect(0, 0, 100, 40), -89.0)) == pytest.approx(4000.0)  # Δα = 2°
+    assert E.mark_pair("stamp", t, geom(_rect(0, 0, 100, 40), 80.0)) is None
+    assert E.mark_pair("stamp", t, geom(_rect(0, 0, 25, 40), 89.0)) == pytest.approx(1000.0)  # a fragment
+    assert E.mark_pair("stamp", t, geom(_rect(0, 0, 15, 40), 89.0)) is None  # 0.15 of the truth
+    assert E.mark_pair("stamp", t, geom(_rect(-100, -100, 200, 140), 89.0)) is None  # 4000 / 72000 of the detection
+    distractor = geom(_rect(0, 0, 100, 40), truth=True)
+    assert E.mark_pair("stamp", distractor, geom(_rect(0, 0, 100, 40), 37.0)) is not None
+    assert not hulls
+
+
+def test_marks_g4_cells_equal_the_generators(scan_doc):
+    """C8: scan_eval's cells are its own code; they equal the generator's g4_cell on every layer,
+    border, grey or colour page and bin edge, and on the G4 set's first documents."""
+    for layer in ("light", "colour", "dark"):
+        for bordered in (True, False):
+            for grey in (True, False):
+                page = {"degradations": [{"step": "greyscale"}] if grey else []}
+                for dl in (None, 0.0, 9.99, 10.0, 19.99, 20.0, 29.99, 30.0, 84.0):
+                    for kind in ("stamp", "signature_zone"):
+                        mark = {"kind": kind, "layer": layer, "bordered": bordered, "contrast_dL_measured": dl}
+                        assert E.g4_cell(mark, page) == G.g4_cell(mark, page), (layer, bordered, grey, dl, kind)
+    seen = set()
+    g4 = G.load_set(G.SET_G4_STAMPS)["documents"]
+    for recipe in G.G4_CELLS:
+        for split in G.SPLITS:
+            d = next(d for d in g4 if d["recipe"] == recipe and d["split"] == split)
+            for p in scan_doc(d["doc_id"]).gt["pages"]:
+                for m in p["marks"]:
+                    assert E.g4_cell(m, p) == G.g4_cell(m, p)
+                    seen.add(E.g4_cell(m, p))
+    assert {c.split("|")[0] for c in seen} >= {"light", "colour", "dark-bordered", "dark-unbordered",
+                                                "colour-lost-to-grey-bordered", "colour-lost-to-grey-unbordered"}
+
+
+MARK_DOCS = (("S11", "clean", 20), ("S09", "clean", 20), ("S08", "clean", 20), ("S10", "office", 10))
+
+
+def test_marks_self_score_is_perfect(scan_doc):
+    _needs_raster()
+    gts = [scan_doc(*k).gt for k in MARK_DOCS]
+    rep = E.score([("x", gt) for gt in gts], [("y", _marks_pred(gt)) for gt in gts], ["marks"])
+    assert rep["metrics_not_run"] == [] and rep["metrics_withheld"] == {}
+    mk = rep["metrics"]["marks"]
+    want = _truth_counts(gts)
+    # C1: recall for the four kinds; checkbox and page_counter are scored in their own families
+    assert list(mk["kinds"]) == ["stamp", "redaction_box", "strike_through", "signature_zone"]
+    assert set(mk["elsewhere"]) == {"checkbox", "page_counter"} and want["checkbox"] > 0
+    assert {k for k in E.MARK_KINDS if want[k]} == set(E.MARK_KINDS)  # non-vacuous: every kind is drawn
+    for kind in E.MARK_KINDS:
+        b = mk["kinds"][kind]
+        assert (b["recall"]["k"], b["recall"]["n"], b["scored_share"]["k"], b["scored_share"]["n"]) == (want[kind],) * 4
+        assert b["abstained"] == {}
+    st = mk["kinds"]["stamp"]
+    assert st["recall_iou50"]["k"] == st["recall_iou30"]["k"] == want["stamp"] and st["duplicates"] == 0
+    assert all(w["fp"] == 0 for ways in mk["false_positives"]["per_kind"].values() for w in ways.values())
+    assert mk["false_positives"]["distractors"] and all(r["k"] == 0 for r in mk["false_positives"]["distractors"].values())
+    t = mk["text_read"]
+    assert t["em"]["k"] == t["em"]["n"] == want["stamp"] and t["cer"]["value"] == 0.0 and t["null_text"] == 0
+    assert mk["confusion"]["matrix"] == {k: {k: want[k]} for k in want} and mk["confusion"]["unmatched_pred"] == {}
+    assert mk["g4"]["pooled"]["n"] == 0 and mk["g4"]["n_below_35"] == list(E.G4_GATED)
+    assert mk["under_page_mark"].startswith("not computed")
+    assert mk["kinds"]["stamp"]["strata"]["mark_recipe"] and mk["kinds"]["stamp"]["strata"]["angle_bin"]
+
+
+def test_marks_duplicate_is_neither_hit_nor_false_positive(scan_doc):
+    """C6: a fragment inside a matched stamp is a duplicate; the same fragment elsewhere is a false positive."""
+    _needs_raster()
+    gt = scan_doc("S09", "clean", 20).gt
+    n = _truth_counts([gt])["stamp"]
+    for shift, dup, fp in ((0.0, 1, 0), (400.0, 0, 1)):
+        pred = _marks_pred(gt)
+        frag = copy.deepcopy(pred["pages"][0]["marks"][0])
+        frag["polygon"] = _scale(frag["polygon"], 0.5, dy=shift)
+        xs, ys = [q[0] for q in frag["polygon"]], [q[1] for q in frag["polygon"]]
+        frag["bbox"] = [min(xs), min(ys), max(xs), max(ys)]
+        pred["pages"][0]["marks"].append(frag)
+        mk = E.score([("x", gt)], [("y", pred)], ["marks"])["metrics"]["marks"]
+        st = mk["kinds"]["stamp"]
+        assert (st["recall"]["k"], st["recall"]["n"], st["duplicates"]) == (n, n, dup), shift
+        assert mk["false_positives"]["per_kind"]["stamp"]["all"]["fp"] == fp, shift
+        assert sum(c["duplicates"] for c in st["strata"]["mark_recipe"].values()) == dup
+    # C5: the IoU recalls are their own matchings: a fragment alone is a coverage hit, never an IoU hit
+    pred = _marks_pred(gt)
+    det = pred["pages"][0]["marks"][0]
+    det["polygon"] = _scale(det["polygon"], 0.5)
+    xs, ys = [q[0] for q in det["polygon"]], [q[1] for q in det["polygon"]]
+    det["bbox"] = [min(xs), min(ys), max(xs), max(ys)]
+    st = E.score([("x", gt)], [("y", pred)], ["marks"])["metrics"]["marks"]["kinds"]["stamp"]
+    assert (st["recall"]["k"], st["recall_iou50"]["k"], st["recall_iou30"]["k"]) == (n, n - 1, n - 1)
+
+
+def test_marks_abstentions_are_out_of_n_and_counted(scan_doc):
+    """C3 and GC40 d3: a document or page abstention, a page absent from the prediction, and on
+    content-rotation-unresolved the strike truth abstained while stamps are matched, their text apart."""
+    _needs_raster()
+    s11, s09, s10 = (scan_doc(*k).gt for k in (("S11", "clean", 20), ("S09", "clean", 20), ("S10", "office", 10)))
+    strike_page = next(p["file_page"] for p in s11["pages"] if any(m["kind"] == "strike_through" for m in p["marks"]))
+    p11 = _marks_pred(s11)
+    p11["abstentions"].append({"file_page": strike_page, "family": "marks", "reason": E.ROTATION_UNRESOLVED})
+    p09 = _marks_pred(s09)
+    p09["abstentions"] += [{"file_page": 1, "family": "marks", "reason": E.ROTATION_UNRESOLVED},
+                           {"file_page": 2, "family": "marks", "reason": "component-limit"}]
+    p09["pages"] = [pp for pp in p09["pages"] if pp["file_page"] not in (2, 3)]
+    p10 = _marks_pred(s10)
+    p10["pages"] = []
+    p10["abstentions"].append({"file_page": None, "family": "marks", "reason": "marks-not-run: component-missing"})
+    rep = E.score([("a", s11), ("b", s09), ("c", s10)], [("x", p11), ("y", p09), ("z", p10)], ["marks"])
+    mk = rep["metrics"]["marks"]
+
+    def on(gt, n, kind):
+        return sum(m["kind"] == kind for m in gt["pages"][n - 1]["marks"])
+
+    stamp_abst = {"component-limit": on(s09, 2, "stamp"), "not-in-prediction": on(s09, 3, "stamp"),
+                  "marks-not-run: component-missing": _truth_counts([s10])["stamp"]}
+    assert mk["kinds"]["stamp"]["abstained"] == {k: v for k, v in stamp_abst.items() if v}
+    scored = _truth_counts([s09])["stamp"] - on(s09, 2, "stamp") - on(s09, 3, "stamp")
+    st = mk["kinds"]["stamp"]
+    assert st["recall"]["k"] == st["recall"]["n"] == scored
+    assert st["scored_share"]["n"] == scored + sum(stamp_abst.values())
+    struck = on(s11, strike_page, "strike_through")
+    sk = mk["kinds"]["strike_through"]
+    assert sk["abstained"] == {E.ROTATION_UNRESOLVED: struck} and struck > 0
+    assert sk["recall"]["n"] == _truth_counts([s11])["strike_through"] - struck
+    assert mk["text_read"]["rotation_unresolved"] == on(s09, 1, "stamp") > 0
+    assert mk["text_read"]["em"]["n"] == scored - on(s09, 1, "stamp")
+    assert mk["false_positives"]["per_kind"]["strike_through"]["all"]["fp"] == 0
+
+
+def test_marks_text_read_counts_empty_truth_and_null_apart(scan_doc):
+    """C9: CER = Σ edits / Σ truth characters; a strict-empty truth text is left out and counted;
+    a null predicted text is scored as empty and counted."""
+    _needs_raster()
+    gt = copy.deepcopy(scan_doc("S09", "clean", 20).gt)
+    stamps = [m for p in gt["pages"] for m in p["marks"] if m["kind"] == "stamp"]
+    assert len(stamps) >= 3
+    stamps[0]["text"] = " \t "
+    pred = _marks_pred(gt)
+    dets = [m for pp in pred["pages"] for m in pp["marks"] if m["kind"] == "stamp"]
+    dets[1]["text"] = None
+    dets[2]["text"] = "#" + dets[2]["text"][1:]
+    t = E.score([("x", gt)], [("y", pred)], ["marks"])["metrics"]["marks"]["text_read"]
+    truths = [E.norm_strict(m["text"]) for m in stamps[1:]]
+    assert (t["empty_truth"], t["null_text"]) == (1, 1)
+    assert t["em"]["n"] == len(stamps) - 1 and t["em"]["k"] == len(stamps) - 3
+    assert t["cer"]["chars"] == sum(len(x) for x in truths) and t["cer"]["edits"] == len(truths[0]) + 1
+
+
+def test_marks_false_positives_are_attributed_in_the_truths_order(scan_doc):
+    """C7: unmatched detections per kind on marked and unmarked pages; each attributed to the first
+    distractor in the truth's order that it hits under its kind's rule (stamps without |Δα|), else none."""
+    _needs_raster()
+    gt = copy.deepcopy(scan_doc("S08", "clean", 20).gt)
+    page = next(p for p in gt["pages"] if p["distractors"])
+    d0 = page["distractors"][0]
+    other = next(t for t in ("hatching", "punched_hole") if t != d0["distractor"])
+    clone = {**copy.deepcopy(d0), "id": f"p{page['file_page']}-d99", "distractor": other}
+    for order, expect in (("after", d0["distractor"]), ("before", other)):
+        g = copy.deepcopy(gt)
+        pg = next(p for p in g["pages"] if p["file_page"] == page["file_page"])
+        pg["distractors"].insert(1 if order == "after" else 0, copy.deepcopy(clone))
+        pred = _marks_pred(g)
+        pp = next(p for p in pred["pages"] if p["file_page"] == page["file_page"])
+        box, poly = d0["bbox_scan_pt"], d0["polygon_scan_pt"]
+        pp["marks"] += [{"kind": "redaction_box", "bbox": list(box), "polygon": [list(q) for q in poly], "angle_deg": 0.0},
+                        {"kind": "stamp", "bbox": list(box), "polygon": [list(q) for q in poly], "angle_deg": 37.0,
+                         "text": "X"},
+                        {"kind": "signature_zone", "bbox": [1.0, 1.0, 3.0, 3.0], "polygon": [[1, 1], [3, 1], [3, 3], [1, 3]],
+                         "angle_deg": 0.0}]
+        fpb = E.score([("x", g)], [("y", pred)], ["marks"])["metrics"]["marks"]["false_positives"]
+        assert fpb["attribution"] == {"redaction_box": {expect: 1}, "stamp": {expect: 1},
+                                      "signature_zone": {"none": 1}}, order
+        assert fpb["distractors"][expect]["k"] == 1
+        way = "marked" if pg["marks"] else "unmarked"
+        assert fpb["per_kind"]["redaction_box"][way]["fp"] == fpb["per_kind"]["redaction_box"]["all"]["fp"] == 1
+
+
+def test_marks_confusion_is_kind_agnostic(scan_doc):
+    """C11: a redaction read as a stamp is a confusion pair, a redaction miss and a stamp false positive."""
+    _needs_raster()
+    gt = scan_doc("S11", "clean", 20).gt
+    pred = _marks_pred(gt)
+    det = next(m for pp in pred["pages"] for m in pp["marks"] if m["kind"] == "redaction_box")
+    det.update(kind="stamp", text="X")
+    mk = E.score([("x", gt)], [("y", pred)], ["marks"])["metrics"]["marks"]
+    n = _truth_counts([gt])["redaction_box"]
+    assert mk["confusion"]["matrix"]["redaction_box"] == {"redaction_box": n - 1, "stamp": 1}
+    assert mk["kinds"]["redaction_box"]["recall"]["k"] == n - 1
+    assert mk["false_positives"]["per_kind"]["stamp"]["all"]["fp"] == 1
+    assert "seldom reach IoU 0.5" in mk["confusion"]["note"]
+
+
+def test_marks_g4_block_counts_the_test_split_only(scan_doc):
+    """C8 and Q7 (b): the G4 cells over the G4 set's test documents, scored marks only, pooled over
+    the 7 gated cells; a calibration document stays out; a missed stamp lowers its cell."""
+    _needs_raster()
+    assert E.G4_GATED == ("light|10-20", "light|20-30", "light|30+", "colour|10-20", "colour|20-30", "colour|30+",
+                          "dark-bordered|30+")  # FREEZE_S4 :29: 7 gated cells
+    assert (E.G4_LIMITS, E.G4_NOT_GATED, E.G4_N_MIN) == (("light|0-10", "colour|0-10"), ("dark-unbordered|30+",), 35)
+    g4 = G.load_set(G.SET_G4_STAMPS)["documents"]
+    tests = [scan_doc(next(d for d in g4 if d["recipe"] == r and d["split"] == "test")["doc_id"]).gt for r in G.G4_CELLS]
+    calib = scan_doc(next(d for d in g4 if d["recipe"] == "G4L" and d["split"] == "calibration")["doc_id"]).gt
+    want = Counter(E.g4_cell(m, p) for gt in tests for p in gt["pages"] for m in p["marks"])
+    preds = [_marks_pred(gt) for gt in tests + [calib]]
+    cells = E.score([("x", gt) for gt in tests + [calib]], [("y", p) for p in preds], ["marks"])["metrics"]["marks"]["g4"]
+    got = {c: r["n"] for c, r in cells["cells"].items() if r["n"]}
+    assert got == dict(want) and all(cells["cells"][c]["k"] == n for c, n in want.items())
+    gated = sum(n for c, n in want.items() if c in E.G4_GATED)
+    assert (cells["pooled"]["k"], cells["pooled"]["n"]) == (gated, gated) and gated > 0
+    assert set(cells["n_below_35"]) == set(E.G4_GATED)
+    assert cells["cells"]["dark-unbordered|30+"]["status"] == "not gated (R10, Q1)"
+    assert cells["cells"]["light|0-10"]["status"] == "limit"
+    miss = next(c for c in want if c in E.G4_GATED)
+    for gt, pred in zip(tests, preds):
+        for pp, page in zip(pred["pages"], gt["pages"]):
+            keep = [d for d, m in zip(pp["marks"], page["marks"]) if E.g4_cell(m, page) != miss]
+            if len(keep) < len(pp["marks"]):
+                pp["marks"] = keep
+                break
+        else:
+            continue
+        break
+    cells = E.score([("x", gt) for gt in tests], [("y", p) for p in preds[:-1]], ["marks"])["metrics"]["marks"]["g4"]
+    assert cells["cells"][miss]["k"] == want[miss] - 1 and cells["pooled"]["k"] == gated - 1
+
+
+def test_marks_report_md_and_gate_paths(scan_doc, tmp_path):
+    _needs_raster()
+    gt = scan_doc("S09", "clean", 20).gt
+    gate = tmp_path / "gate.json"
+    gate.write_text(json.dumps({"schema": "scan-gate/1", "rules": [
+        {"path": "metrics.marks.kinds.stamp.recall.value", "min": 0.95}]}), encoding="utf-8")
+    code, rep = _run(tmp_path, [gt], [_marks_pred(gt)], "--metrics", "marks", "--gate", str(gate))
+    assert code == 0 and rep["gate"]["failed"] == []
+    md = (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
+    assert md == E.render_md(rep) and "## Marks (§5.5)" in md and "LONGER" in md
+    gate.write_text(json.dumps({"schema": "scan-gate/1", "rules": [
+        {"path": "metrics.marks.g4.pooled.value", "min": 0.95}]}), encoding="utf-8")
+    code, rep = _run(tmp_path / "2", [gt], [_marks_pred(gt)], "--metrics", "marks", "--gate", str(gate))
+    assert code == 1 and rep["gate"]["failed"] == ["metrics.marks.g4.pooled.value: no value"]
+
+
+def test_marks_are_not_a_default_family(scan_doc, tmp_path):
+    """C2: without --metrics, score runs cer, id and table only, even on a prediction that carries marks."""
+    _needs_raster()
+    assert E.DEFAULT_METRICS == ("cer", "id", "table")
+    gt = scan_doc("S09", "clean", 20).gt
+    code, rep = _run(tmp_path, [gt], [_marks_pred(gt)])
+    assert code == 0 and rep["metrics_asked"] == ["cer", "id", "table"] and "marks" not in rep["metrics"]
