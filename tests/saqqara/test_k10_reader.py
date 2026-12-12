@@ -1818,11 +1818,33 @@ def test_a_malformed_item_provenance_refuses_the_document(change, field):
 
 # --- K10.7 in the reverse direction (GC29 R2; GC32) ----------------------------------------------
 
+def _with_reading2(path: Path, change) -> Path:
+    """The set at `path`, a private copy, with its reading2/1 sidecar edited by `change` and stored
+    again under the hash of its new bytes; the manifest's artefact entry follows."""
+    manifest = _load(path)
+    entry = next(a for a in manifest["artefacts"] if a["role"] == "reading2" and a["status"] == "written")
+    store = path.parent.parent
+    held = store / f"{entry['sha256']}{F._ARTEFACT_SUFFIX['reading2']}"
+    sidecar = _load(held)
+    change(sidecar)
+    data = F.canonical_json(sidecar).encode("utf-8")
+    held.unlink()
+    entry.update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+    (store / f"{entry['sha256']}{F._ARTEFACT_SUFFIX['reading2']}").write_bytes(data)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+#: A reading2/1 word as S1 writes it (`perceive/reading2.py`), top-left px.
+WORD = {"block": 1, "par": 1, "line": 1, "word": 1, "text": "Word", "conf": 90.0, "bbox": [100, 100, 200, 130]}
+
+
 def _under_failed_osd_and_preoriented(built, name: str, tmp_path: Path) -> Path:
-    """A copy of set `name` whose every page lies under one failed OSD region, the whole page, and
-    whose manifest is written after S1's pre-orientation (`pre_oriented` in the core, the three
-    page keys on every entry; GC45 Q4): so that every item kind can carry `osd_region`, and a page
-    every fact its set declares. Only the manifest changes; the hashed artefacts stay as built."""
+    """A copy of set `name` whose every page lies under one failed OSD region, the whole page, whose
+    manifest is written after S1's pre-orientation (`pre_oriented` in the core, the three page keys
+    on every entry; GC45 Q4), and whose reading2/1 reads one word on page 1: so that every item
+    kind can carry `osd_region`, and a page and a word every fact their sets declare. The Docling
+    JSON stays as built."""
     copy = _copy(built, name, tmp_path)
     manifest = _load(copy)
     manifest["pre_oriented"] = False
@@ -1833,7 +1855,7 @@ def _under_failed_osd_and_preoriented(built, name: str, tmp_path: Path) -> Path:
                        "calls": [{"region": 0, "box": whole, "image_px": [10, 10], "status": "failed"}]}
         page.update(pre_rotation=0, word_order_rotation=None, word_order_check=None)
     copy.write_text(json.dumps(manifest), encoding="utf-8")
-    return copy
+    return _with_reading2(copy, lambda sidecar: sidecar["pages"][0]["words"].append(dict(WORD)))
 
 
 def test_every_label_emits_every_declared_fact_of_each_kind(built, tmp_path):
@@ -2469,14 +2491,15 @@ def test_the_reader_is_never_registered_and_reading_by_path_names_gc15(tmp_path)
 def test_fact_sets_hold_one_entry_per_emitted_kind_pinned_under_k10_7():
     """GC15's K2.5 twin: `version` and `fact_sets`, one entry per record kind; every item kind's set
     ends with `osd_region` and a cell's does not (GC45 Q3); `page` is `PAGE_FACTS` (GC45 P3, Q4);
-    `page_mark` joins with §3.8."""
+    `reading2_word` is `READING2_WORD_FACTS` (GC45 P3); `page_mark` joins with §3.8."""
     osd = ("osd_region",)
     assert DJ.DoclingJsonAdapter.version == "0.1.0"
     assert DJ.DoclingJsonAdapter.fact_sets == {
         **{kind: facts + osd for kind, facts in DJ.TEXT_FACT_SETS.items()},
         **{kind: facts + osd for kind, facts in DJ.ITEM_FACT_SETS.items()}, "graph_cell": DJ.GRAPH_CELL_FACTS,
         "table": DJ.TABLE_FACTS + osd, "cell": DJ.CELL_FACTS, "picture": DJ.PICTURE_FACTS + osd,
-        "page": DJ.PAGE_FACTS}
+        "page": DJ.PAGE_FACTS, "reading2_word": DJ.READING2_WORD_FACTS}
+    assert DJ.READING2_WORD_FACTS == ("block", "par", "line", "word", "text", "conf", "bbox")
     assert set(DJ.DoclingJsonAdapter.fact_sets) <= set(DJ.RECORD_KIND.values()) | set(DJ.OTHER_RECORD_KINDS)
     assert DJ.PAGE_FACTS == (
         "width", "height", "status", "page_box", "page_box_rect", "mediabox", "rotate", "rotation_applied",
@@ -2646,8 +2669,9 @@ def test_a_page_locator_copies_a_turned_media_frame(built):
 
 def test_page_facts_are_the_frozen_list_in_order_from_their_sources(built):
     """GC45 P3 on `docling_scores`: `width`, `height` = Docling's size; S1's ten fields verbatim, null
-    kept; `osd` without `calls`; `reading2` without `page`, `orientation_ref` (Q5) and, in this
-    slice, `words`; `page_marks` without `marks[]` and `page`, its undecided boxes converted."""
+    kept; `osd` without `calls`; `reading2` without `page` and `orientation_ref` (Q5), `words: []` on
+    a `read` page (the words are records); `page_marks` without `marks[]` and `page`, its undecided
+    boxes converted."""
     pset = _loaded(built, "docling_scores")
     manifest = _load(built["docling_scores"])
     pages = _pages(DJ.perceived_records(pset, DJ.traverse(pset.docling), Q))
@@ -2662,7 +2686,8 @@ def test_page_facts_are_the_frozen_list_in_order_from_their_sources(built):
         assert record.facts["osd"] == {k: v for k, v in entry["osd"].items() if k != "calls"}
         sidecar = next(p for p in pset.reading2["pages"] if p["page"] == n)
         assert {"page", "orientation_ref", "words"} <= set(sidecar)
-        assert record.facts["reading2"] == {k: sidecar[k] for k in ("status", "frame", "tsv_sha256")}
+        assert sidecar["status"] == "read"
+        assert record.facts["reading2"] == {**{k: sidecar[k] for k in ("status", "frame", "tsv_sha256")}, "words": []}
         marks = next(p for p in pset.marks["pages"] if p["page"] == n)
         assert record.facts["page_marks"] == {
             "frame": marks["frame"], "examined": marks["examined"], "refusals": marks["refusals"],
@@ -2963,14 +2988,15 @@ def _independent_osd_region(box, regions, tau):
 @pytest.mark.parametrize("name", ["docling_scores", "docling_every_label", "docling_tables"])
 def test_osd_region_replays_from_the_boxes_the_tree_holds_on_items_only(built, tmp_path, name):
     """GC45 Q3 (Coord's addition): the fact follows from the leaf boxes and the `osd_regions` boxes
-    as the records hold them; every item part carries it or not by that rule; no cell carries it."""
+    as the records hold them; every item part carries it or not by that rule; no cell, page or
+    reading2/1 word carries it."""
     path = built[name] if name == "docling_scores" else _under_failed_osd_and_preoriented(built, name, tmp_path)
     records = _read_all(path)[0]
     failed = {p.locator.page: [r for r in p.facts["osd_regions"] if r["status"] == "failed"] for p in _pages(records)}
     carried = 0
     for record in records:
         leaf = record.locator
-        if record.kind in ("page", "cell", "graph_cell"):
+        if record.kind in ("page", "cell", "graph_cell", "reading2_word"):
             assert "osd_region" not in record.facts, record.kind
             continue
         expected = _independent_osd_region(leaf.bbox, failed[leaf.page], analyzer_contract.COVERAGE_TAU)
@@ -2985,3 +3011,166 @@ def test_coverage_tau_is_one_constant_owned_by_the_analyzers_contract():
     assert analyzer_contract.COVERAGE_TAU == 0.5 and DJ.COVERAGE_TAU is analyzer_contract.COVERAGE_TAU
     assert "COVERAGE_TAU =" not in inspect.getsource(DJ)
     assert inspect.signature(DJ.with_osd_region).parameters["tau"].default == 0.5
+
+
+# --- reading2/1 words (draft §3.11; INTERFACES GC45 P3) ------------------------------------------
+
+def _words(records) -> list:
+    return [r for r in records if r.kind == "reading2_word"]
+
+
+def _expected_word_box(word: dict, frame: dict, height_pt: float) -> list:
+    """FREEZE_S2 :23 then :17, written again here: px → pt per axis by the frame, flipped with S1's
+    `height_pt`, quantized."""
+    sx, sy = frame["width_pt"] / frame["width_px"], frame["height_pt"] / frame["height_px"]
+    left, top, right, bottom = word["bbox"]
+    return [DJ.quantize(v, Q) for v in (left * sx, height_pt - top * sy, right * sx, height_pt - bottom * sy)]
+
+
+def test_a_read_page_carries_words_empty_and_a_page_not_read_none():
+    """FREEZE_S2 :32 ("words only when `status` = read") and GC45 P3: the words are records, so the
+    page fact holds `words: []` on a `read` page, and no `words` key otherwise."""
+    frame = {"origin": "top-left", "unit": "px"}
+    read = {"page": 1, "status": "read", "tsv_sha256": "0" * 64, "frame": frame, "words": [dict(WORD)]}
+    assert DJ.reading2_fact(read, 1) == {"status": "read", "frame": frame, "tsv_sha256": "0" * 64, "words": []}
+    for status in ("refused", "failed"):
+        entry = {"page": 1, "status": status, "reason": "r", "tsv_sha256": None, "frame": frame, "words": []}
+        assert "words" not in DJ.reading2_fact(entry, 1)
+        assert list(DJ.reading2_fact(entry, 1)) == ["status", "reason", "frame", "tsv_sha256"]
+
+
+def test_reading2_words_are_records_after_the_pages_by_page_in_the_sidecars_order(built):
+    """GC45 P3 on `docling_full_set` (three words on page 1, none on page 2): one `reading2_word`
+    per word, right after the page records and before the items, with its page record's locator
+    and the word's facts in FREEZE_S2 :32's order."""
+    records, _ = _read_all(built["docling_full_set"])
+    sidecar = _sidecar(built["docling_full_set"], "reading2")
+    kinds = [r.kind for r in records]
+    assert kinds[:5] == ["page", "page", "reading2_word", "reading2_word", "reading2_word"]
+    assert "reading2_word" not in kinds[5:]
+    one = records[0]
+    words = _words(records)
+    assert [w.facts["text"] for w in words] == [w["text"] for w in sidecar["pages"][0]["words"]] == [
+        "Inspection", "report", "SYN-2026-0O42"]
+    for record, word in zip(words, sidecar["pages"][0]["words"]):
+        assert record.locator == one.locator and record.text is None
+        assert list(record.facts) == list(DJ.READING2_WORD_FACTS)
+        assert {k: record.facts[k] for k in ("block", "par", "line", "word", "text", "conf")} == {
+            k: word[k] for k in ("block", "par", "line", "word", "text", "conf")}
+        assert "osd_region" not in record.facts
+    assert one.facts["reading2"]["words"] == [] == records[1].facts["reading2"]["words"]
+
+
+def test_a_words_box_is_scaled_per_axis_by_its_frame_then_flipped_with_s1s_height(built):
+    """FREEZE_S2 :23 (no dpi assumed) and :17 (S1's `height_pt` for the sidecars): replayed, and within
+    a pixel of the points the fixture drew the words at."""
+    pset = _loaded(built, "docling_full_set")
+    words = _words(DJ.perceived_records(pset, DJ.traverse(pset.docling), Q))
+    entry = pset.reading2["pages"][0]
+    height_pt = pset.manifest["pages"][0]["height_pt"]
+    assert [w.facts["bbox"] for w in words] == [_expected_word_box(w, entry["frame"], height_pt) for w in entry["words"]]
+    pixel = entry["frame"]["width_pt"] / entry["frame"]["width_px"]
+    for got, drawn in zip([w.facts["bbox"] for w in words][:2], [(72.0, 760.0, 200.0, 740.0), (205.0, 760.0, 300.0, 740.0)]):
+        assert all(abs(a - b) <= pixel for a, b in zip(got, drawn))
+
+
+def test_a_words_box_uses_s1s_height_not_the_frames_and_scales_each_axis_on_its_own(built):
+    pset = _loaded(built, "docling_full_set")
+    reading2, manifest = deepcopy(pset.reading2), deepcopy(pset.manifest)
+    frame = reading2["pages"][0]["frame"]
+    frame.update(width_px=1000, height_px=4000, width_pt=500.0, height_pt=1000.0)
+    reading2["pages"][0]["words"] = [dict(WORD, bbox=[100, 200, 300, 400])]
+    manifest["pages"][0]["height_pt"] = 800.0
+    changed = replace(pset, reading2=reading2, manifest=manifest)
+    [word] = DJ.reading2_word_records(changed, DJ.page_records(changed, DJ.traverse(pset.docling), Q), Q)
+    assert word.facts["bbox"] == [50.0, 750.0, 150.0, 700.0]
+
+
+def test_no_word_record_without_reading2_or_on_a_page_not_read(built, tmp_path):
+    """No `reading2_word` when reading2/1 is not written (GC45 Q1), nor for a `refused` or `failed`
+    page, whose words list is empty (GC27 (g))."""
+    doc = F.docling_doc([F.A4], texts=[{"label": "text", "orig": "One", "bbox": FIRST}])
+    path = F.write_perceived_set(tmp_path / "no_reading2", doc,
+                                 artefact_status={"reading2": {"status": "not-run", "reason": "disabled"}})
+    assert _words(_read_all(path)[0]) == []
+    pset = _loaded(built, "docling_full_set")
+    reading2 = deepcopy(pset.reading2)
+    reading2["pages"][0].update(status="refused", reason="resolution-guessed", tsv_sha256=None, words=[])
+    changed = replace(pset, reading2=reading2)
+    pages = DJ.page_records(changed, DJ.traverse(pset.docling), Q)
+    assert DJ.reading2_word_records(changed, pages, Q) == []
+    assert "words" not in pages[0].facts["reading2"]
+
+
+def test_a_word_record_holds_copies_and_leaves_the_sidecar_as_read(built):
+    pset = _loaded(built, "docling_full_set")
+    before = json.dumps(pset.reading2, sort_keys=True)
+    words = DJ.reading2_word_records(pset, DJ.page_records(pset, DJ.traverse(pset.docling), Q), Q)
+    words[0].facts["bbox"][0] = -1.0
+    words[0].facts["text"] = "changed"
+    assert json.dumps(pset.reading2, sort_keys=True) == before
+
+
+def _word_refusal(built, tmp_path, change) -> tuple[str, dict]:
+    return _refusal(_with_reading2(_copy(built, "docling_full_set", tmp_path), change))
+
+
+def _first_word(change):
+    def edit(sidecar):
+        change(sidecar["pages"][0]["words"][0])
+    return edit
+
+
+@pytest.mark.parametrize(("change", "signals"), [
+    (lambda p: p.pop("status"), {"field": "status"}),
+    (lambda p: p.update(status="done"), {"field": "status", "declared": "done"}),
+    (lambda p: p.pop("words"), {"field": "words"}),
+    (lambda p: p.update(words={}), {"field": "words", "declared": {}}),
+    (lambda p: p.update(status="refused", reason="resolution-guessed", tsv_sha256=None),
+     {"field": "words", "declared": 3, "expected": 0}),
+    (lambda p: p["words"].__setitem__(0, 3), {"field": "words[0]", "declared": 3})])
+def test_a_reading2_page_s1_would_not_write_is_refused(built, tmp_path, change, signals):
+    """`check_reading2_page`: a status of reading2/1's three, a list of words, empty unless `read`."""
+    assert _word_refusal(built, tmp_path, lambda s: change(s["pages"][0])) == (
+        "perception-schema-unsupported", {"input": "reading2", "page": 1, **signals})
+
+
+@pytest.mark.parametrize("value", [0, -1, 10.0, True, "10"])
+def test_a_frame_whose_pixels_cannot_scale_is_refused(built, tmp_path, value):
+    """`scale_px` divides by the frame's pixels: ints > 0, once the frame agrees with its raster."""
+    def change(sidecar):
+        sidecar["pages"][0]["frame"]["width_px"] = value
+    copy = _copy(built, "docling_full_set", tmp_path)
+    manifest = _load(copy)
+    raster = next(r for r in manifest["pages"][0]["rasters"] if r["role"] == "display-l")
+    raster["width_px"] = value
+    copy.write_text(json.dumps(manifest), encoding="utf-8")
+    assert _refusal(_with_reading2(copy, change)) == (
+        "perception-schema-unsupported", {"input": "reading2", "page": 1, "field": "frame.width_px", "declared": value})
+
+
+@pytest.mark.parametrize("key", DJ.READING2_WORD_FACTS)
+def test_a_word_without_a_field_is_refused_by_name(built, tmp_path, key):
+    assert _word_refusal(built, tmp_path, _first_word(lambda w: w.pop(key))) == (
+        "perception-schema-unsupported", {"input": "reading2", "page": 1, "field": f"words[0].{key}"})
+
+
+def test_a_word_key_s1_does_not_write_is_refused_as_unknown(built, tmp_path):
+    assert _word_refusal(built, tmp_path, _first_word(lambda w: w.update(extra=1))) == (
+        "perception-unknown-field", {"input": "reading2", "page": 1, "field": "words[0].extra", "declared": 1})
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("block", "1"), ("par", True), ("line", 1.0), ("word", None), ("text", None), ("text", 5),
+    ("conf", "95"), ("conf", True), ("conf", None), ("bbox", [1, 2, 3]), ("bbox", [30, 0, 10, 10]),
+    ("bbox", [0, 30, 10, 10]), ("bbox", "0 0 10 10"), ("bbox", [0, 0, 10, None])])
+def test_a_word_value_s1_would_not_write_is_refused(built, tmp_path, name, value):
+    assert _word_refusal(built, tmp_path, _first_word(lambda w: w.update({name: value}))) == (
+        "perception-schema-unsupported", {"input": "reading2", "page": 1, "field": f"words[0].{name}", "declared": value})
+
+
+def test_a_word_of_zero_width_and_an_empty_text_are_kept_verbatim(built, tmp_path):
+    path = _with_reading2(_copy(built, "docling_full_set", tmp_path),
+                          _first_word(lambda w: w.update(text="", conf=-1.0, bbox=[10, 10, 10, 20])))
+    word = _words(_read_all(path)[0])[0]
+    assert (word.facts["text"], word.facts["conf"], word.facts["bbox"][0] == word.facts["bbox"][2]) == ("", -1.0, True)

@@ -16,9 +16,10 @@ never clamped); the page marks' fields; the loading of a perceived set with its 
 refusals (draft §3.1); the closed key table of the Docling JSON, generated from the pinned
 docling-core; the bridge from the perception manifest; the traversal and the records of text,
 key-value, form, field, table and picture items; the page records, with their facts and the
-item fact `osd_region` (draft §3.7, INTERFACES GC45); and the reader's entry,
-`DoclingJsonAdapter`, which the kernel's route constructs (INTERFACES GC15, GC42). The second
-reading's words and the page marks' records come in later slices. "Workspace run R<n>" cites a
+item fact `osd_region` (draft §3.7, INTERFACES GC45); the second reading's words, as
+`reading2_word` records (draft §3.11; GC45 P3); and the reader's entry, `DoclingJsonAdapter`,
+which the kernel's route constructs (INTERFACES GC15, GC42). The page marks' records come in a
+later slice. "Workspace run R<n>" cites a
 G2 measurement kept in the workspace (`base/WP_SCAN/G2_prep/S2_docling_roundtrip/`), not in the
 repository.
 """
@@ -428,6 +429,9 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
             raise PerceptionRefused("perception-hash-mismatch", input=role, field="source_sha256",
                                     declared=sidecar.get("source_sha256"), expected=source_sha256)
         check_sidecar_frames(role, sidecar, pages)
+    if texts.get("reading2") is not None:
+        for entry in texts["reading2"]["pages"]:
+            check_reading2_page(entry, int(entry["page"]))
     if texts.get("marks") is not None:
         for entry in texts["marks"]["pages"]:
             for mark in entry.get("marks", ()):
@@ -529,6 +533,64 @@ def check_sidecar_frames(role: str, sidecar: Mapping[str, Any], pages: Mapping[i
             if not ok:
                 raise PerceptionRefused("perception-frame-mismatch", input=role, page=number,
                                         field=name, declared=declared, expected=expected)
+
+
+#: A reading2/1 page's statuses (FREEZE_S1 §1; GC27 (g)): only a `read` page has words.
+READING2_STATUSES = ("read", "refused", "failed")
+#: A reading2/1 word, as S1 writes it from Tesseract's TSV (`perceive/reading2.py`), in
+#: FREEZE_S2 :32's order; the facts of a `reading2_word` record, its `bbox` converted.
+READING2_WORD_FACTS = ("block", "par", "line", "word", "text", "conf", "bbox")
+
+
+def check_reading2_page(entry: Mapping[str, Any], number: int) -> None:
+    """One reading2/1 page entry, as S1 writes it, before any word becomes a record.
+
+    `status` is one of `READING2_STATUSES`; the frame's `width_px` and `height_px` are ints > 0,
+    which `scale_px` divides by; `words` is a list, empty unless the page is `read`. Each word has
+    exactly the keys of `READING2_WORD_FACTS`: ints `block`, `par`, `line`, `word` (never bool), a
+    str `text`, a finite `conf`, and a `bbox` of four finite numbers, top-left px, left ≤ right and
+    top ≤ bottom (GC29 (3)). A missing field is `perception-schema-unsupported` {input: reading2,
+    page, field}; a bad value adds `declared`; a key the word does not have is
+    `perception-unknown-field` (GC45 Q4 (ii)'s rule for S1's page entry, applied to its words).
+    """
+    def refuse(field: str, *value: object) -> PerceptionRefused:
+        extra = {"declared": value[0]} if value else {}
+        return PerceptionRefused("perception-schema-unsupported", input="reading2", page=number,
+                                 field=field, **extra)
+    for name in ("status", "words"):
+        if name not in entry:
+            raise refuse(name)
+    if entry["status"] not in READING2_STATUSES:
+        raise refuse("status", entry["status"])
+    frame = entry.get("frame") or {}
+    for name in ("width_px", "height_px"):
+        if not (_int(frame.get(name)) and frame[name] > 0):
+            raise refuse(f"frame.{name}", frame.get(name))
+    words = entry["words"]
+    if not isinstance(words, list):
+        raise refuse("words", words)
+    if words and entry["status"] != "read":
+        raise PerceptionRefused("perception-schema-unsupported", input="reading2", page=number,
+                                field="words", declared=len(words), expected=0)
+    for index, word in enumerate(words):
+        at = f"words[{index}]"
+        if not isinstance(word, Mapping):
+            raise refuse(at, word)
+        for key in word:
+            if key not in READING2_WORD_FACTS:
+                raise PerceptionRefused("perception-unknown-field", input="reading2", page=number,
+                                        field=f"{at}.{key}", declared=word[key])
+        for name in READING2_WORD_FACTS:
+            if name not in word:
+                raise refuse(f"{at}.{name}")
+        box = word["bbox"]
+        checks = (*((name, _int(word[name])) for name in ("block", "par", "line", "word")),
+                  ("text", isinstance(word["text"], str)), ("conf", _number(word["conf"])),
+                  ("bbox", isinstance(box, list) and len(box) == 4 and all(_number(v) for v in box)
+                   and box[0] <= box[2] and box[1] <= box[3]))
+        for name, ok in checks:
+            if not ok:
+                raise refuse(f"{at}.{name}", word[name])
 
 
 def check_page_count(manifest: Mapping[str, Any], docling: Mapping[str, Any],
@@ -1292,8 +1354,9 @@ RECORD_KIND = {**{label: label for label in _SAME}, "marker": "marker_text",
                "picture": "picture", "chart": "picture", "table": "table", "document_index": "table"}
 
 #: Record kinds not named by an item label: a table cell, a key-value or form graph cell
-#: (GC26), a page, a marks/1 mark; `reading2_word` is attached, not a record of its own.
-OTHER_RECORD_KINDS = ("cell", "graph_cell", "page", "page_mark")
+#: (GC26), a page, a marks/1 mark, a reading2/1 word. The plan attaches a `reading2_word` to
+#: its page, as `drawing` → `drawings` (`builder.py:246-262`; GC45 P3); it is never a node.
+OTHER_RECORD_KINDS = ("cell", "graph_cell", "page", "page_mark", "reading2_word")
 
 #: `GroupLabel` of the pinned schema. Groups are not records: each member carries `group` and
 #: `groups` (draft §3.3); a group's `name` and `meta` are ignored (GC21 i, GC22 (1)).
@@ -2017,7 +2080,8 @@ PAGE_FACTS = ("width", "height", *PAGE_VERBATIM, *PREORIENT_PAGE_KEYS, "osd", "o
 OSD_REGION_FIELDS = ("region", "box", "status", "content_rotation", "confidence")
 #: The `reading2` page fact: the reading2/1 page entry's fields the tree keeps (§5.2), `reason`
 #: when the entry has one. `page` is the leaf's; `orientation_ref` is dropped, a copy of the page's
-#: `orientation` (FREEZE_S1 :63; GC45 Q5). The words join in the next slice (GC45 P3).
+#: `orientation` (FREEZE_S1 :63; GC45 Q5). A `read` page adds `words: []`: its words are
+#: `reading2_word` records, which the builder attaches there (GC45 P3; FREEZE_S2 :32).
 READING2_PAGE_FIELDS = ("status", "reason", "frame", "tsv_sha256")
 #: The `page_marks` page fact: the marks/1 page entry without `marks[]` and `page` (FREEZE_S2 :32).
 PAGE_MARKS_FIELDS = ("frame", "undecided", "examined", "refusals")
@@ -2043,10 +2107,14 @@ def osd_regions(page: Mapping[str, Any], height: float | None, q: float) -> list
 
 
 def reading2_fact(entry: Mapping[str, Any], number: int) -> dict[str, Any]:
-    """The page fact `reading2` from the reading2/1 page entry (`READING2_PAGE_FIELDS`); a missing
-    `status`, `frame` or `tsv_sha256` refuses {input: reading2, page, field}."""
+    """The page fact `reading2` from the reading2/1 page entry (`READING2_PAGE_FIELDS`), with
+    `words: []` on a `read` page (FREEZE_S2 :32: words only when `status` = read; GC45 P3). A
+    missing `status`, `frame` or `tsv_sha256` refuses {input: reading2, page, field}."""
     _required(entry, ("status", "frame", "tsv_sha256"), "reading2", number)
-    return {name: entry[name] for name in READING2_PAGE_FIELDS if name in entry}
+    fact = {name: entry[name] for name in READING2_PAGE_FIELDS if name in entry}
+    if entry["status"] == "read":
+        fact["words"] = []
+    return fact
 
 
 def page_marks_fact(entry: Mapping[str, Any], number: int, height_pt: float, q: float) -> dict[str, Any]:
@@ -2142,11 +2210,35 @@ def with_osd_region(pages: Sequence[Mastaba], items: Sequence[Mastaba],
     return out
 
 
+def reading2_word_records(pset: PerceivedSet, pages: Sequence[Mastaba], q: float) -> list[Mastaba]:
+    """One `reading2_word` record per word of each `read` page of reading2/1, by page, in the
+    sidecar's order (draft §3.11; GC45 P3). Its locator is its page record's (GC45 P2); its facts
+    are `READING2_WORD_FACTS`, verbatim but for `bbox`: top-left px, scaled per axis by the page's
+    frame (`scale_px`; FREEZE_S2 :23, no dpi), flipped with S1's `height_pt` (FREEZE_S2 :17),
+    quantized. None when reading2/1 is not written; none for a refused or failed page."""
+    if pset.reading2 is None:
+        return []
+    locators = {page.locator.page: page.locator for page in pages}
+    heights = {entry["page"]: entry["height_pt"] for entry in pset.manifest["pages"]}
+    out = []
+    for entry in sorted(pset.reading2["pages"], key=lambda e: int(e["page"])):
+        if entry["status"] != "read":
+            continue
+        number = int(entry["page"])
+        for word in entry["words"]:
+            facts = {name: word[name] for name in READING2_WORD_FACTS}
+            facts["bbox"] = list(to_leaf_box(scale_px(word["bbox"], entry["frame"]), "TOPLEFT",
+                                             float(heights[number]), q))
+            out.append(Mastaba(kind="reading2_word", locator=locators[number], facts=facts))
+    return out
+
+
 def perceived_records(pset: PerceivedSet, walk: Traversal, q: float) -> list[Mastaba]:
-    """Every record of a perceived document: the page records in page order, then the items in
-    reading order (`read_records`), each part under a failed OSD region with its `osd_region`."""
+    """Every record of a perceived document: the page records in page order, then the reading2/1
+    words by page, then the items in reading order (`read_records`), each part under a failed OSD
+    region with its `osd_region`."""
     pages = page_records(pset, walk, q)
-    return pages + with_osd_region(pages, read_records(pset, walk, q))
+    return pages + reading2_word_records(pset, pages, q) + with_osd_region(pages, read_records(pset, walk, q))
 
 
 # --- the reader's entry (INTERFACES GC15, GC42) -------------------------------------------------
@@ -2158,12 +2250,12 @@ SKIP_REASONS = ("unmapped-label", "orphan-item", "item-without-provenance", "bbo
                 "image-size-not-whole", "page-not-perceived", "furniture-root-used", "deprecated-annotations")
 
 #: The facts of each record kind the reader emits, one entry per kind (K10.7; GC15's K2.5 twin).
-#: Every item kind's set ends with `osd_region` (GC45 Q3); a cell's does not. `page_mark` joins
-#: when the page marks are read (draft §3.8).
+#: Every item kind's set ends with `osd_region` (GC45 Q3); a cell's and a word's do not.
+#: `page_mark` joins when the page marks are read (draft §3.8).
 FACT_SETS: dict[str, tuple[str, ...]] = {
     **{kind: facts + ("osd_region",) for kind, facts in {**TEXT_FACT_SETS, **ITEM_FACT_SETS}.items()},
     "graph_cell": GRAPH_CELL_FACTS, "table": TABLE_FACTS + ("osd_region",), "cell": CELL_FACTS,
-    "picture": PICTURE_FACTS + ("osd_region",), "page": PAGE_FACTS}
+    "picture": PICTURE_FACTS + ("osd_region",), "page": PAGE_FACTS, "reading2_word": READING2_WORD_FACTS}
 
 
 class DoclingJsonAdapter(Adapter):
@@ -2192,7 +2284,8 @@ class DoclingJsonAdapter(Adapter):
     def read_perceived(self, manifest_path: Path | str | None, source_sha256: str, *,
                        quantum: float = 0.01, artifact_retained: bool) -> Iterator[Mastaba]:
         """The records of the scan whose bytes hash to `source_sha256`, read from S1's manifest
-        at `manifest_path`: the pages, then the items in reading order (`perceived_records`).
+        at `manifest_path`: the pages, the reading2/1 words, then the items in reading order
+        (`perceived_records`).
         `quantum` is the grid of every coordinate; `artifact_retained` is the kernel's
         (FREEZE_S2 :9)."""
         self.skips = {}
