@@ -219,20 +219,32 @@ def check_mark_values(mark: Mapping[str, Any], page: int | None, frame_origin: s
     a strike's `segment` four finite numbers. Otherwise `perception-schema-unsupported` {input:
     marks, page, field, declared}, so that no unnamed `GeometryError` or `LocatorError` reaches the
     caller. The page's `frame.origin` has passed `check_sidecar_frames`."""
-    def four(value: object) -> bool:
-        return isinstance(value, list) and len(value) == 4 and all(_number(v) for v in value)
-    box, polygon = mark["bbox"], mark["polygon"]
-    down = SIDECAR_ORIGINS[frame_origin] == "TOPLEFT"
     checks = [("mark_id", isinstance(mark["mark_id"], str) and bool(MARK_ID.fullmatch(mark["mark_id"]))),
-              ("bbox", four(box) and box[0] <= box[2] and (box[1] <= box[3] if down else box[3] <= box[1])),
-              ("polygon", isinstance(polygon, list) and len(polygon) == 4
-               and all(isinstance(p, list) and len(p) == 2 and all(_number(v) for v in p) for p in polygon))]
+              ("bbox", _sidecar_box(mark["bbox"], frame_origin)), ("polygon", _sidecar_polygon(mark["polygon"]))]
     if "segment" in mark:
-        checks.append(("segment", four(mark["segment"])))
+        checks.append(("segment", _four_numbers(mark["segment"])))
     for name, ok in checks:
         if not ok:
             raise PerceptionRefused("perception-schema-unsupported", input="marks", page=page, field=name,
                                     declared=mark[name])
+
+
+def _four_numbers(value: object) -> bool:
+    return isinstance(value, list) and len(value) == 4 and all(_number(v) for v in value)
+
+
+def _sidecar_box(box: object, frame_origin: str) -> bool:
+    """A sidecar box the reader can convert: four finite numbers, left ≤ right, and ordered for the
+    page's declared origin (top ≤ bottom in a top-left frame, bottom ≤ top in a bottom-left one)."""
+    down = SIDECAR_ORIGINS[frame_origin] == "TOPLEFT"
+    return (_four_numbers(box) and box[0] <= box[2]                                  # type: ignore[index]
+            and (box[1] <= box[3] if down else box[3] <= box[1]))                     # type: ignore[index]
+
+
+def _sidecar_polygon(polygon: object) -> bool:
+    """Four [x, y] pairs of finite numbers (FREEZE_S3 :15)."""
+    return isinstance(polygon, list) and len(polygon) == 4 and all(
+        isinstance(p, list) and len(p) == 2 and all(_number(v) for v in p) for p in polygon)
 
 
 #: An `undecided[]` entry of a marks/1 page (S3 v0.6 §2.2; GC31 (1)): exactly these eight fields,
@@ -271,6 +283,18 @@ def check_undecided(entry: Mapping[str, Any], page: int | None, index: int) -> N
     for name, allowed in UNDECIDED_VOCABULARY.items():
         if entry[name] not in allowed:
             refuse("perception-schema-unsupported", f".{name}", entry[name])
+
+
+def check_undecided_values(entry: Mapping[str, Any], page: int | None, index: int, frame_origin: str) -> None:
+    """The values of an `undecided[]` entry that `undecided_parts` converts, after `check_undecided`,
+    as `check_mark_values` checks a mark's (INTERFACES GC47 M5, extended by Coord at v1.0.95): `bbox`
+    four finite numbers ordered for the page's declared origin, left ≤ right; `polygon` four [x, y]
+    pairs of finite numbers. Otherwise `perception-schema-unsupported` {input: marks, page, field:
+    `undecided[<index>].bbox` or `.polygon`, declared}."""
+    for name, ok in (("bbox", _sidecar_box(entry["bbox"], frame_origin)), ("polygon", _sidecar_polygon(entry["polygon"]))):
+        if not ok:
+            raise PerceptionRefused("perception-schema-unsupported", input="marks", page=page,
+                                    field=f"undecided[{index}].{name}", declared=entry[name])
 
 
 def undecided_parts(entry: Mapping[str, object], frame_origin: str, height_pt: float,
@@ -484,6 +508,7 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
                 seen.add(mark["mark_id"])
             for index, candidate in enumerate(entry.get("undecided", ())):
                 check_undecided(candidate, int(entry["page"]), index)
+                check_undecided_values(candidate, int(entry["page"]), index, entry["frame"]["origin"])
     for number, page in pages.items():
         frame = (page.get("osd") or {}).get("region_frame")
         if frame != REGION_FRAME:

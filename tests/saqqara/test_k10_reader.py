@@ -3434,3 +3434,28 @@ def test_a_bottom_left_frame_orders_the_box_the_other_way_and_gives_the_same_lea
     def unflipped(sidecar):
         sidecar["pages"][0]["frame"]["origin"] = "bottom-left"
     assert _refusal(_with_sidecar(_copy(built, "docling_every_label", tmp_path / "b"), "marks", unflipped))[1]["field"] == "bbox"
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("bbox", [1.0, 2.0, 3.0]), ("bbox", [114.0, 200.0, 100.0, 214.0]), ("bbox", [100.0, 214.0, 114.0, 200.0]),
+    ("bbox", [100.0, 200.0, None, 214.0]), ("bbox", "box"), ("bbox", [100.0, 200.0, True, 214.0]),
+    ("polygon", [[100.0, 200.0]] * 3), ("polygon", [[100.0, 200.0, 0.0]] * 4), ("polygon", [[100.0, "2"]] * 4),
+    ("polygon", "square")])
+def test_an_undecided_entry_whose_coordinates_cannot_convert_is_refused(built, tmp_path, name, value):
+    """GC47 M5, extended by Coord (v1.0.95) to `undecided[]`: `undecided_parts` converts `bbox` and
+    `polygon`, so no unnamed `GeometryError` reaches the caller."""
+    path = _with_sidecar(_copy(built, "docling_every_label", tmp_path), "marks",
+                         lambda sidecar: sidecar["pages"][0]["undecided"].extend([_undecided(), _undecided(**{name: value})]))
+    assert _refusal(path) == ("perception-schema-unsupported",
+                              {"input": "marks", "page": 1, "field": f"undecided[1].{name}", "declared": value})
+
+
+def test_a_bottom_left_undecided_box_is_ordered_the_other_way(built, tmp_path):
+    def flip(sidecar):
+        page = sidecar["pages"][0]
+        page["frame"]["origin"] = "bottom-left"
+        page["marks"] = []
+        page["undecided"] = [_undecided(bbox=[100.0, 214.0, 114.0, 200.0])]
+    path = _with_sidecar(_copy(built, "docling_every_label", tmp_path), "marks", flip)
+    [entry] = _pages(_read_all(path)[0])[0].facts["page_marks"]["undecided"]
+    assert entry["bbox"] == [100.0, 214.0, 114.0, 200.0]
