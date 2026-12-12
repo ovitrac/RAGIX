@@ -51,7 +51,7 @@ __all__ = ["CHUNKABLE_KINDS", "NON_CHUNKABLE_KINDS", "ChunkPlan", "chunk_tree"]
 #: matched to the question it answers, which is the whole task here.
 CHUNKABLE_KINDS = (
     "paragraph", "heading", "list", "list_item", "table", "caption", "block",
-    "slide", "shape", "note", "cell", "marker",
+    "slide", "shape", "note", "cell", "marker", "field",
 )
 
 #: Kinds a builder can produce that are deliberately NOT chunked, each with the
@@ -64,6 +64,16 @@ NON_CHUNKABLE_KINDS = {
     "section": "a section names a roll-up and is the context of its chunks, never a chunk",
     "page": "a container; the paragraphs and figures on the page carry its text",
     "figure": "an object placement; what it shows is text only through its caption",
+    # WP-SCAN FREEZE_S2 :47, draft §3.3; INTERFACES GC48 P6, QS4. The three relation and account
+    # kinds are S3's and registered by S3's analyzers; this table needs only their names.
+    "page_mark": "a perceived overlay. Its words, when read, are evidence about the document's "
+                 "status, consumed through facts and objects, not retrieved as body text",
+    "continuation": "an analyzer's relation or account, carried as an edge or a document fact, "
+                    "not retrievable text",
+    "mark_relation": "an analyzer's relation or account, carried as an edge or a document fact, "
+                     "not retrievable text",
+    "completeness": "an analyzer's relation or account, carried as an edge or a document fact, "
+                    "not retrievable text",
 }
 
 #: Kinds that AGGREGATE their descendants' text into their own chunk. A cell

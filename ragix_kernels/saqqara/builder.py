@@ -37,15 +37,22 @@ from typing import Any, Iterable, Sequence
 from .adapters.contract import Mastaba
 from .model import DocumentLocator, Locator, Node, Provenance, Tree, kind_registry
 
-__all__ = ["BuildResult", "Builder", "FORMAT_PLANS", "FormatPlan", "build_tree"]
+__all__ = ["BuildResult", "Builder", "FORMAT_PLANS", "FormatPlan", "PERCEIVED_CONFIDENCE", "build_tree"]
 
 BUILDER_VERSION = "0.2.0"
 
 #: Kinds this layer needs that the standard vocabulary does not declare.
-#: Registered deliberately rather than by widening the core (K1.3).
+#: Registered deliberately rather than by widening the core (K1.3). `field` and `page_mark`
+#: are the docling plan's (WP-SCAN draft §3.3, §3.8; INTERFACES GC48).
 for _kind in ("cell", "marker", "note", "shape", "page", "slide", "sheet",
-              "vector_region"):
+              "vector_region", "field", "page_mark"):
     kind_registry.register(_kind)
+
+#: The confidence of every node built from a perceived record (rule `perception/1`; WP-SCAN
+#: FREEZE_S2 :15, Q3; INTERFACES GC48 QS2). A declared constant, as the analyzers declare
+#: theirs (`analyzers/tables.py:298`): no model score becomes `Node.confidence`. A `page_mark`
+#: node takes its mark's per-rule declared `confidence` instead.
+PERCEIVED_CONFIDENCE = 0.5
 
 
 @dataclass
@@ -71,6 +78,11 @@ class FormatPlan:
     `node_kinds` maps every remaining observation kind to its node kind.
     `attach` names the observation kinds that are not nodes at all: they are
     folded into a node, or into the tree's metadata.
+    `origin` and `confidence` are what every node built from an observation declares;
+    `confidence_facts` names, per observation kind, the fact that holds that node's
+    confidence instead. The root is the builder's own node and keeps the defaults.
+    `bridge_meta` is the metadata key the observations' bridge is copied to. A plan whose
+    key is `perception` builds only from observations that carry the bridge.
     """
 
     format: str
@@ -78,6 +90,10 @@ class FormatPlan:
     container_key: str | None = None
     node_kinds: dict[str, str] = field(default_factory=dict)
     attach: frozenset[str] = frozenset()
+    origin: str = "read"
+    confidence: float = 1.0
+    confidence_facts: dict[str, str] = field(default_factory=dict)
+    bridge_meta: str = "conversion"
 
 
 #: One entry per reader. Adding a format is adding a plan, not a branch.
@@ -116,6 +132,34 @@ FORMAT_PLANS: dict[str, FormatPlan] = {
         node_kinds={"heading": "heading", "paragraph": "paragraph"},
         attach=frozenset({"metadata"}),
     ),
+    # A perceived scan, read from S1's Docling JSON and its sidecars (WP-SCAN draft §3.3;
+    # INTERFACES GC16, GC48). The record kind is Docling's label; the plan names its node.
+    # Pages and tables open containers at the root; every other node sits under its page,
+    # and a cell under its table. The reading2/1 words are page facts, not nodes.
+    "docling": FormatPlan(
+        format="docling",
+        containers={"page": "page", "table": "table"},
+        container_key="docling_key",
+        node_kinds={
+            "title": "heading", "section_header": "heading",
+            "text": "paragraph", "paragraph": "paragraph", "reference": "paragraph",
+            "footnote": "paragraph", "code": "paragraph", "formula": "paragraph",
+            "page_header": "paragraph", "page_footer": "paragraph",
+            "handwritten_text": "paragraph", "marker_text": "paragraph",
+            "caption": "caption", "list_item": "list_item",
+            "checkbox_selected": "marker", "checkbox_unselected": "marker",
+            "empty_value": "field", "field_key": "field", "field_hint": "field",
+            "field_heading": "field", "field_value": "field", "field_region": "field",
+            "field_item": "field", "key_value_region": "field", "form": "field",
+            "graph_cell": "field",
+            "picture": "figure", "cell": "cell", "page_mark": "page_mark",
+        },
+        attach=frozenset({"reading2_word"}),
+        origin="inferred",
+        confidence=PERCEIVED_CONFIDENCE,
+        confidence_facts={"page_mark": "confidence"},
+        bridge_meta="perception",
+    ),
 }
 
 
@@ -146,6 +190,11 @@ class Builder:
             if kind in ("table", "cell"):
                 return (slide, getattr(locator, "shape", None))
             return (slide, None)
+        if key == "docling_key":                      # a perceived table is (page, its ref)
+            page = getattr(locator, "page", None)
+            if kind in ("table", "cell"):
+                return (page, getattr(locator, "self_ref", None))
+            return (page, "")
         return getattr(locator, key, None)
 
     @staticmethod
@@ -175,9 +224,12 @@ class Builder:
         conversion = next(iter(conversions)) if len(conversions) == 1 else None
         if len(conversions) > 1 or (conversion and conversion.output_format != plan.format):
             raise ValueError("inconsistent Office conversion provenance")
+        if conversion is None and plan.bridge_meta == "perception":
+            raise ValueError(f"the {plan.format} plan builds only from observations that carry "
+                             "the perception bridge")
         prefix = (conversion,) if conversion else ()
         if conversion:
-            meta["conversion"] = conversion.to_dict()
+            meta[plan.bridge_meta] = conversion.to_dict()
 
         def provenance(locator: Locator) -> Provenance:
             """Derived from the observation's own coordinate (K3.48)."""
@@ -189,6 +241,11 @@ class Builder:
                 kernel=reader,
                 kernel_version=reader_version,
             )
+
+        def confidence(observation: Mastaba) -> float:
+            """The plan's, or the observation's own fact where the plan names one."""
+            name = plan.confidence_facts.get(observation.kind)
+            return plan.confidence if name is None else observation.facts[name]
 
         root = Node(
             kind="document",
@@ -211,6 +268,7 @@ class Builder:
 
         containers: dict[Any, Node] = {}
         matched_borders: set[tuple] = set()
+        copied: set[int] = set()                      # pages whose `reading2` is the node's own
         nodes = 0
 
         # Containers first, in a pass of their own. Doing this inline would make
@@ -224,6 +282,8 @@ class Builder:
                     provenance=provenance(observation.locator),
                     text=observation.text,
                     facts=dict(observation.facts),
+                    origin=plan.origin,
+                    confidence=confidence(observation),
                 )
                 containers[self._container_key(observation.locator, observation.kind)] = node
                 root.children.append(node)
@@ -262,6 +322,26 @@ class Builder:
                 attached += 1
                 continue
 
+            if kind == "reading2_word" and "reading2_word" in plan.attach:
+                # The second reading's words, as the ink: thousands nobody cites one by one,
+                # attached to the page they were read on (WP-SCAN draft §3.11). Only a read
+                # page holds a `words` list. The page's `reading2` is copied before the first
+                # word, since a node's facts are a shallow copy of its record's.
+                container = containers.get(
+                    self._container_key(observation.locator, kind))
+                reading2 = container.facts.get("reading2") if container is not None else None
+                if not (isinstance(reading2, dict) and isinstance(reading2.get("words"), list)):
+                    drops.append({"reason": "reading2-word-without-a-read-page",
+                                  "kind": kind,
+                                  "locator": observation.locator.to_dict()})
+                    continue
+                if id(container) not in copied:
+                    container.facts["reading2"] = reading2 = dict(reading2, words=list(reading2["words"]))
+                    copied.add(id(container))
+                reading2["words"].append(dict(observation.facts))
+                attached += 1
+                continue
+
             node_kind = plan.node_kinds.get(kind)
             if node_kind is None:
                 drops.append(
@@ -286,6 +366,8 @@ class Builder:
                 provenance=provenance(observation.locator),
                 text=observation.text,
                 facts=facts,
+                origin=plan.origin,
+                confidence=confidence(observation),
             )
             parent = containers.get(
                 self._container_key(observation.locator, observation.kind), root)

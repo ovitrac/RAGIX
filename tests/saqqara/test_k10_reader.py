@@ -3459,3 +3459,223 @@ def test_a_bottom_left_undecided_box_is_ordered_the_other_way(built, tmp_path):
     path = _with_sidecar(_copy(built, "docling_every_label", tmp_path), "marks", flip)
     [entry] = _pages(_read_all(path)[0])[0].facts["page_marks"]["undecided"]
     assert entry["bbox"] == [100.0, 214.0, 114.0, 200.0]
+
+
+# --- the builder's docling plan (slice B; INTERFACES GC16, GC48) ------------------------------
+
+from ragix_kernels.saqqara.builder import FORMAT_PLANS, PERCEIVED_CONFIDENCE, build_tree  # noqa: E402
+from ragix_kernels.saqqara.model import DocumentLocator, Tree  # noqa: E402
+
+PLAN = FORMAT_PLANS["docling"]
+
+
+def _built_tree(records):
+    return build_tree(records, "scan.pdf", "docling", "docling", DJ.DoclingJsonAdapter.version)
+
+
+def _tree_of(path):
+    records, _ = _read_all(path)
+    return records, _built_tree(records)
+
+
+def _parents(tree) -> dict:
+    return {id(child): node for node in tree.walk() for child in node.children}
+
+
+def test_the_docling_plan_names_a_node_kind_for_every_record_kind_the_reader_emits():
+    """GC48 P1 (draft §3.3): 2 containers, 29 node kinds and 1 attached kind are the reader's 32
+    `FACT_SETS` keys, so no record kind reaches the builder unmapped."""
+    kinds = [*PLAN.containers, *PLAN.node_kinds, *PLAN.attach]
+    assert (len(PLAN.containers), len(PLAN.node_kinds), len(PLAN.attach)) == (2, 29, 1)
+    assert len(kinds) == len(set(kinds)) == 32 and set(kinds) == set(DJ.FACT_SETS)
+    by_node: dict[str, set] = {}
+    for record_kind, node_kind in {**PLAN.containers, **PLAN.node_kinds}.items():
+        by_node.setdefault(node_kind, set()).add(record_kind)
+    assert by_node == {
+        "page": {"page"}, "table": {"table"}, "cell": {"cell"}, "figure": {"picture"},
+        "page_mark": {"page_mark"}, "caption": {"caption"}, "list_item": {"list_item"},
+        "heading": {"title", "section_header"},
+        "paragraph": {"text", "paragraph", "reference", "footnote", "code", "formula", "page_header",
+                      "page_footer", "handwritten_text", "marker_text"},
+        "marker": {"checkbox_selected", "checkbox_unselected"},
+        "field": {"empty_value", "field_key", "field_hint", "field_heading", "field_value",
+                  "field_region", "field_item", "key_value_region", "form", "graph_cell"}}
+    assert PLAN.attach == {"reading2_word"} and PLAN.container_key == "docling_key"
+    assert (PLAN.origin, PLAN.confidence, PLAN.confidence_facts, PLAN.bridge_meta) == (
+        "inferred", PERCEIVED_CONFIDENCE, {"page_mark": "confidence"}, "perception")
+    assert PERCEIVED_CONFIDENCE == 0.5
+
+
+def test_the_five_other_plans_keep_the_defaults_and_the_builder_its_version():
+    """GC48 P3, P4, P9 (QS5): the new plan fields default to what the builder wrote before, so
+    the five plans' nodes stay `read` at 1.0 and their bridge stays under `conversion`."""
+    from ragix_kernels.saqqara.builder import BUILDER_VERSION
+    assert BUILDER_VERSION == "0.2.0"
+    for name in ("xlsx", "docx", "pdf", "pptx", "md"):
+        plan = FORMAT_PLANS[name]
+        assert (plan.origin, plan.confidence, plan.confidence_facts, plan.bridge_meta) == (
+            "read", 1.0, {}, "conversion")
+
+
+@pytest.mark.parametrize(("fixture", "suffix"), [
+    ("mixed_workbook", ".xlsx"), ("docx_two_tier", ".docx"), ("docx_markers", ".docx"),
+    ("pdf_outline", ".pdf"), ("pdf_caption_below", ".pdf"), ("slide_deck", ".pptx"),
+    ("markdown_document", ".md")])
+def test_a_native_tree_holds_only_read_nodes_and_no_perception_meta(tmp_path, fixture, suffix):
+    """GC48 P9: the five plans build as before; byte identity of the whole run is K10.27's."""
+    import generators as G
+    from ragix_kernels.saqqara.adapters import adapter_for, read_path
+    path = G.FIXTURES[fixture](tmp_path / f"{fixture}{suffix}")
+    adapter = adapter_for(path)
+    result = build_tree(read_path(path), str(path), adapter.format, adapter.format, adapter.version)
+    assert {(n.origin, n.confidence) for n in result.tree.walk()} == {("read", 1.0)}
+    assert "perception" not in result.tree.meta and result.reconciles
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_every_loadable_set_builds_and_reconciles_with_nothing_dropped(built, name):
+    """K10.8 (GC48): every record is a node, or a word attached to its page."""
+    records, result = _tree_of(built[name])
+    words = sum(r.kind == "reading2_word" for r in records)
+    assert result.reconciles and result.trace["dropped"] == 0
+    assert (result.trace["observations"], result.trace["nodes"], result.trace["attached"]) == (
+        len(records), len(records) - words, words)
+    assert result.trace["format"] == "docling"
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_one_bridge_first_in_every_chain_and_copied_to_meta_perception(built, name):
+    """K10.3 (GC48 P4): the root's chain is (bridge, DocumentLocator), every other node's
+    (bridge, its leaf); `tree.meta.perception` is the bridge's dict; no `conversion` key."""
+    records, result = _tree_of(built[name])
+    tree, bridge = result.tree, records[0].conversion
+    assert isinstance(bridge, PerceptionLocator)
+    assert tree.root.provenance.chain == (bridge, DocumentLocator())
+    for node in tree.walk():
+        assert node.provenance.chain[0] == bridge and len(node.provenance.chain) == 2
+        assert (node.provenance.source_sha256, node.provenance.source_format) == (bridge.source_sha256, "docling")
+    assert tree.meta["perception"] == bridge.to_dict() and "conversion" not in tree.meta
+
+
+def test_the_docling_plan_builds_only_with_one_bridge(built):
+    """K10.3 (GC48 P4): records without the bridge, or with two bridges, never make a tree."""
+    records, _ = _read_all(built["docling_minimal"])
+    with pytest.raises(ValueError, match="perception bridge"):
+        _built_tree([replace(r, conversion=None) for r in records])
+    other = replace(records[0].conversion, threads=records[0].conversion.threads + 1)
+    with pytest.raises(ValueError, match="inconsistent"):
+        _built_tree([records[0], *[replace(r, conversion=other) for r in records[1:]]])
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_every_node_built_from_a_record_is_inferred_and_the_root_is_read(built, name):
+    """K10.9 (FREEZE_S2 :15; GC48 P3, QS1): 0.5 on every node built from a record, a page mark's
+    own declared confidence on its node, and the root, built from none, `read` at 1.0."""
+    _, result = _tree_of(built[name])
+    root = result.tree.root
+    assert (root.origin, root.confidence) == ("read", 1.0)
+    for node in result.tree.walk():
+        if node is root:
+            continue
+        expected = node.facts["confidence"] if node.kind == "page_mark" else PERCEIVED_CONFIDENCE
+        assert (node.origin, node.confidence) == ("inferred", expected)
+
+
+@pytest.mark.parametrize("name", ["docling_every_label", "docling_full_set"])
+def test_one_page_mark_node_per_mark_under_its_page_with_the_marks_confidence(built, name):
+    """K10.18 (FREEZE_S2 :34; GC47 M2, GC48): the leaf box in the chain, the rest in facts,
+    `Node.confidence` the mark's declared one, no text."""
+    records, result = _tree_of(built[name])
+    parents = _parents(result.tree)
+    marks = [r for r in records if r.kind == "page_mark"]
+    nodes = [n for n in result.tree.walk() if n.kind == "page_mark"]
+    assert marks and len(nodes) == len(marks)
+    for record, node in zip(marks, nodes):
+        assert node.provenance.chain[-1] == record.locator and node.facts == record.facts
+        assert node.confidence == record.facts["confidence"] < 1.0 and node.text is None
+        page = parents[id(node)]
+        assert page.kind == "page" and page.provenance.chain[-1].page == record.locator.page
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_the_words_sit_in_their_read_pages_reading2_and_the_records_keep_theirs(built, name):
+    """K10.22 (draft §3.11; GC45 P3, GC48 P5): each read page's `reading2.words` holds its words'
+    facts in the sidecar's order; the reader's page record still holds `words: []`."""
+    records, result = _tree_of(built[name])
+    pages = {n.provenance.chain[-1].page: n for n in result.tree.root.children if n.kind == "page"}
+    for record in _pages(records):
+        number, reading2 = record.locator.page, record.facts.get("reading2")
+        words = [w.facts for w in records if w.kind == "reading2_word" and w.locator.page == number]
+        node = pages[number].facts.get("reading2")
+        if isinstance(reading2, dict) and "words" in reading2:
+            assert reading2["words"] == [] and node["words"] == words
+            assert (node is not reading2) == bool(words)              # copied before the first word
+            assert {k: v for k, v in node.items() if k != "words"} == {
+                k: v for k, v in reading2.items() if k != "words"}
+        else:
+            assert words == [] and node == reading2
+
+
+def test_a_word_with_no_read_page_is_dropped_with_its_reason(built):
+    """GC48 P5, QS3: the builder accounts for a word it cannot attach, as it does for ink."""
+    records, _ = _read_all(built["docling_full_set"])
+    words = [r for r in records if r.kind == "reading2_word"]
+    first = next(r for r in records if r.kind == "page" and r.locator.page == words[0].locator.page)
+    unread = replace(first, facts={**first.facts, "reading2": {
+        k: v for k, v in first.facts["reading2"].items() if k != "words"}})
+    result = _built_tree([unread if r is first else r for r in records])
+    lost = [w for w in words if w.locator.page == first.locator.page]
+    assert result.reconciles and result.trace["dropped"] == len(lost) > 0
+    assert {d["reason"] for d in result.trace["drops"]} == {"reading2-word-without-a-read-page"}
+    without_page = _built_tree([r for r in records if r is not first])
+    assert [d["reason"] for d in without_page.trace["drops"]] == ["reading2-word-without-a-read-page"] * len(lost)
+
+
+@pytest.mark.parametrize("name", ["docling_every_label", "docling_full_set", "docling_tables", "docling_figures"])
+def test_pages_then_tables_at_the_root_items_under_their_page_cells_under_their_table(built, name):
+    """GC48 P2 (Q-S2-9: tables at the root for G3; GC35 T3)."""
+    records, result = _tree_of(built[name])
+    tree, parents = result.tree, _parents(result.tree)
+    kinds = [n.kind for n in tree.root.children]
+    assert kinds == ["page"] * kinds.count("page") + ["table"] * kinds.count("table")
+    assert [n.provenance.chain[-1].page for n in tree.root.children if n.kind == "page"] == [
+        r.locator.page for r in _pages(records)]
+    for node in tree.walk():
+        if node is tree.root or node.kind in ("page", "table"):
+            continue
+        leaf, parent = node.provenance.chain[-1], parents[id(node)]
+        if node.kind == "cell":
+            assert parent.kind == "table" and parent.provenance.chain[-1].self_ref == leaf.self_ref
+        else:
+            assert parent.kind == "page"
+        assert parent.provenance.chain[-1].page == leaf.page
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_each_node_has_its_record_kinds_node_kind(built, name):
+    """GC48 P1: every node built from a record, by its leaf, has the plan's kind for the record's."""
+    records, result = _tree_of(built[name])
+    by_leaf = {r.locator: r.kind for r in records if r.kind != "reading2_word"}
+    assert len(by_leaf) == sum(r.kind != "reading2_word" for r in records)
+    mapping = {**PLAN.containers, **PLAN.node_kinds}
+    nodes = [n for n in result.tree.walk() if n is not result.tree.root]
+    assert len(nodes) == len(by_leaf)
+    for node in nodes:
+        assert node.kind == mapping[by_leaf[node.provenance.chain[-1]]]
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_a_perceived_tree_round_trips_through_json(built, name):
+    """GC48: both locators restore from the tree's dict; the JSON is a fixed point."""
+    _, result = _tree_of(built[name])
+    once = result.tree.to_json()
+    again = Tree.from_json(once)
+    assert again.to_json() == once
+    assert again.root.provenance.chain[0] == result.tree.root.provenance.chain[0]
+
+
+@pytest.mark.parametrize("value", [1.0, 0, 0.0, -0.1, 1.5, "0.8", True])
+def test_a_mark_confidence_no_inferred_node_may_hold_is_refused(built, tmp_path, value):
+    """GC48 P8 (model.py:701-715): strictly between 0 and 1, a number, not a bool."""
+    assert _mark_refusal(built, tmp_path, lambda marks: marks[0].update(confidence=value)) == (
+        "perception-schema-unsupported", {"input": "marks", "page": 1, "field": "confidence", "declared": value})
