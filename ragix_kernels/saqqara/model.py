@@ -368,6 +368,9 @@ class PerceptionLocator(Locator):
 
     `marks_sha256` and `reading2_sha256` are "" exactly when the perception manifest
     says the artefact was not written: a pass that did not run has no bytes to hash.
+    `pre_oriented` is the manifest's flag that Docling read a copy whose turned pages are
+    upright, and `preoriented_sha256` that copy's hash, "" exactly when the flag is false
+    (WP-SCAN INTERFACES GC41 (10); F9).
 
     `to_dict` writes tuples as lists, and `locator_from_dict` restores only `bbox`. The
     three tuple fields are therefore restored here, before validation: a bridge that
@@ -388,6 +391,8 @@ class PerceptionLocator(Locator):
     derived_sha256: str = ""
     marks_sha256: str = ""
     reading2_sha256: str = ""
+    pre_oriented: bool = False
+    preoriented_sha256: str = ""
     engine: str = ""
     engine_version: str = ""
     components: tuple[str, ...] = ()
@@ -417,6 +422,9 @@ class PerceptionLocator(Locator):
             ("derived_sha256", _is_hex64(self.derived_sha256)),
             ("marks_sha256", _is_hex64(self.marks_sha256, empty=True)),
             ("reading2_sha256", _is_hex64(self.reading2_sha256, empty=True)),
+            ("pre_oriented", type(self.pre_oriented) is bool),
+            ("preoriented_sha256", _is_hex64(self.preoriented_sha256, empty=True)
+             and (self.preoriented_sha256 == "") == (self.pre_oriented is not True)),
             ("engine", _is_text(self.engine)),
             ("engine_version", _is_text(self.engine_version)),
             ("components", bool(self.components) and _is_sorted_unique(self.components, _COMPONENT)),

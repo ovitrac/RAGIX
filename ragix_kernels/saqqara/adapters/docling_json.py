@@ -318,8 +318,10 @@ MANIFEST_SECTIONS = ("source", "engine", "ocr")
 DOCLING_SCHEMA = ("DoclingDocument", "1.11.0")
 SIDECAR_SCHEMA = {"reading2": "reading2/1", "marks": "marks/1"}
 #: Each artefact file is named by the SHA-256 of its own bytes plus its role's suffix (FREEZE_S1 §1).
+#: The pre-oriented copy Docling read is a PDF (S1's `perceive/runner.py` `_write`): hashed, never
+#: parsed (INTERFACES GC41 (10), QB2).
 ARTEFACT_SUFFIX = {"docling": ".json", "confidence": ".confidence.json",
-                   "reading2": ".reading2.json", "marks": ".marks.json"}
+                   "reading2": ".reading2.json", "marks": ".marks.json", "preoriented": ".pdf"}
 #: The raster each sidecar was read from (FREEZE_S1 §1 `rasters[]`; FREEZE_S3 :11).
 SIDECAR_RASTER = {"reading2": "display-l", "marks": "display-rgb"}
 REGION_FRAME = {"origin": "top-left", "unit": "pt", "frame": "docling-page (displayed)"}
@@ -361,7 +363,9 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
     `manifest_path` is S1's manifest for the scan (None or missing: no manifest);
     `source_sha256` is the SHA-256 of the scan's bytes, from the kernel. The checks, in order:
     the derivative exists (`perception-absent`), the manifest's `source`, `engine` and `ocr` are
-    objects, the source and every written artefact match their hashes, the schemas are the pinned ones, every key of the Docling JSON is one the
+    objects, the source and every written artefact match their hashes (the pre-oriented copy
+    included), `pre_oriented` is a bool that is true exactly when that copy is written, the
+    schemas are the pinned ones, every key of the Docling JSON is one the
     pinned schema declares, the manifest lists every page once (each entry an object with an
     int `page`), every page entry holds exactly its placed keys, with a status Docling's pages
     agree with (`check_page_entries`), every page of every sidecar has S1's frame, and every
@@ -401,7 +405,14 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
         if found != entry.get("sha256"):
             raise PerceptionRefused("perception-hash-mismatch", input=role, field="sha256",
                                     declared=entry.get("sha256"), expected=found)
-        texts[role] = _json(data)
+        if role != "preoriented":
+            texts[role] = _json(data)
+    # GC41 (10), QB3, QB4: S1's own invariant (`perceive/manifest.py`); a manifest written before
+    # pre-orientation has no `pre_oriented`, which reads as false.
+    pre_oriented = manifest.get("pre_oriented", False)
+    if type(pre_oriented) is not bool or pre_oriented != ("preoriented" in written):
+        raise PerceptionRefused("perception-schema-unsupported", input="manifest", field="pre_oriented",
+                                declared=manifest.get("pre_oriented"))
     docling = texts["docling"]
     pin = (docling.get("schema_name"), docling.get("version"))
     if pin != DOCLING_SCHEMA or written["docling"].get("schema") != "/".join(DOCLING_SCHEMA):
@@ -452,11 +463,13 @@ def perception_bridge(pset: PerceivedSet, q: float, artifact_retained: bool) -> 
     """The bridge of a checked perceived set: one per document, first in every chain (draft §2.2;
     FREEZE_S2 :9, :76, K10.1–K10.4; its sources are FREEZE_S1 :107).
 
-    From S1's manifest, verbatim: `source.input_format`, `source.sha256`, `engine.name` and
-    `.version`, `components`, `models`, `ocr.engine`, `.version` and `.langs`, `options_sha256`,
-    `threads` and `device`. From the artefacts `load_perceived_set` checked: `derived_sha256` is
-    the Docling JSON's hash, and `marks_sha256` and `reading2_sha256` are their sidecars' hashes,
-    or "" when the manifest says the sidecar was not written (FREEZE_S2 :9, F9). `schema` is the
+    From S1's manifest, verbatim: `source.input_format`, `source.sha256`, `pre_oriented` (false
+    when a manifest written before pre-orientation lacks it), `engine.name` and `.version`,
+    `components`, `models`, `ocr.engine`, `.version` and `.langs`, `options_sha256`, `threads`
+    and `device`. From the artefacts `load_perceived_set` checked: `derived_sha256` is the Docling
+    JSON's hash, and `marks_sha256`, `reading2_sha256` and `preoriented_sha256` are the sidecars'
+    and the pre-oriented copy's hashes, or "" when the manifest says the artefact was not written
+    (FREEZE_S2 :9, F9; INTERFACES GC41 (10)). `schema` is the
     pin the JSON was checked against. From the reader: `quantum` = `q`. From the kernel:
     `artifact_retained`.
 
@@ -473,6 +486,7 @@ def perception_bridge(pset: PerceivedSet, q: float, artifact_retained: bool) -> 
             input_format=source.get("input_format"), schema="/".join(DOCLING_SCHEMA),
             source_sha256=source.get("sha256"), derived_sha256=pset.hashes.get("docling"),
             marks_sha256=pset.hashes.get("marks", ""), reading2_sha256=pset.hashes.get("reading2", ""),
+            pre_oriented=manifest.get("pre_oriented", False), preoriented_sha256=pset.hashes.get("preoriented", ""),
             engine=engine.get("name"), engine_version=engine.get("version"),
             components=manifest.get("components"), models=manifest.get("models"),
             ocr_engine=ocr.get("engine"), ocr_version=ocr.get("version"), ocr_langs=ocr.get("langs"),
@@ -489,8 +503,9 @@ def perception_bridge(pset: PerceivedSet, q: float, artifact_retained: bool) -> 
 #: The bridge's fields read from S1's manifest (FREEZE_S1 :107), in the locator's check order.
 #: The others are the reader's (`output_format`, `schema`, the checked hashes, `quantum`,
 #: `rule`) or the kernel's (`artifact_retained`).
-MANIFEST_BRIDGE_FIELDS = ("input_format", "source_sha256", "engine", "engine_version", "components", "models",
-                          "ocr_engine", "ocr_version", "ocr_langs", "options_sha256", "threads", "device")
+MANIFEST_BRIDGE_FIELDS = ("input_format", "source_sha256", "pre_oriented", "engine", "engine_version",
+                          "components", "models", "ocr_engine", "ocr_version", "ocr_langs", "options_sha256",
+                          "threads", "device")
 _LOCATOR_REFUSAL = "invalid perception provenance: "
 
 
@@ -1354,8 +1369,9 @@ RECORD_KIND = {**{label: label for label in _SAME}, "marker": "marker_text",
                "picture": "picture", "chart": "picture", "table": "table", "document_index": "table"}
 
 #: Record kinds not named by an item label: a table cell, a key-value or form graph cell
-#: (GC26), a page, a marks/1 mark, a reading2/1 word. The plan attaches a `reading2_word` to
-#: its page, as `drawing` → `drawings` (`builder.py:246-262`; GC45 P3); it is never a node.
+#: (GC26), a page, a marks/1 mark, a reading2/1 word. The builder's docling plan (slice B, not
+#: yet written) is to attach a `reading2_word` to its page, as `drawing` → `drawings`
+#: (`builder.py:246-262`; GC45 P3); it is never a node.
 OTHER_RECORD_KINDS = ("cell", "graph_cell", "page", "page_mark", "reading2_word")
 
 #: `GroupLabel` of the pinned schema. Groups are not records: each member carries `group` and
@@ -2081,7 +2097,8 @@ OSD_REGION_FIELDS = ("region", "box", "status", "content_rotation", "confidence"
 #: The `reading2` page fact: the reading2/1 page entry's fields the tree keeps (§5.2), `reason`
 #: when the entry has one. `page` is the leaf's; `orientation_ref` is dropped, a copy of the page's
 #: `orientation` (FREEZE_S1 :63; GC45 Q5). A `read` page adds `words: []`: its words are
-#: `reading2_word` records, which the builder attaches there (GC45 P3; FREEZE_S2 :32).
+#: `reading2_word` records, which the builder's docling plan (slice B) is to attach there
+#: (GC45 P3; FREEZE_S2 :32).
 READING2_PAGE_FIELDS = ("status", "reason", "frame", "tsv_sha256")
 #: The `page_marks` page fact: the marks/1 page entry without `marks[]` and `page` (FREEZE_S2 :32).
 PAGE_MARKS_FIELDS = ("frame", "undecided", "examined", "refusals")
