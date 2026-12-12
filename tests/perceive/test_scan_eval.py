@@ -178,11 +178,11 @@ def test_report_md_is_rendered_from_report_json_and_the_gate_fails(scan_doc, tmp
     gate = tmp_path / "gate.json"
     gate.write_text(json.dumps({"schema": "scan-gate/1", "rules": [
         {"path": "metrics.cer.strata.strict.all.all.cer", "max": -1.0}]}), encoding="utf-8")
-    code, rep = _run(tmp_path, [gt], [_self_pred(gt)], "--gate", str(gate), "--metrics", "cer,id,marks,checkbox")
+    code, rep = _run(tmp_path, [gt], [_self_pred(gt)], "--gate", str(gate), "--metrics", "cer,id,marks,checkbox,pages")
     assert code == 1 and rep["gate"]["failed"]
-    assert rep["metrics_not_run"] == ["checkbox"]
-    assert rep["metrics_withheld"] == {"marks": "tesseract-tsv: tesseract-tsv emits no marks"}
-    assert "marks" not in rep["metrics"]
+    assert rep["metrics_not_run"] == ["pages"]
+    assert rep["metrics_withheld"] == {fam: "tesseract-tsv: tesseract-tsv emits no marks" for fam in ("marks", "checkbox")}
+    assert "marks" not in rep["metrics"] and "checkbox" not in rep["metrics"]
     md = (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
     assert md == E.render_md(rep) and md.startswith("# SYNTHETIC")
 
@@ -813,6 +813,8 @@ def _as_detection(m: dict) -> dict:
         d["text"] = m["text"]
     if m["kind"] == "strike_through":
         d["segment"] = list(m["segment_pt"])
+    if m["kind"] == "checkbox":
+        d["state"] = m["state"]
     return d
 
 
@@ -1133,3 +1135,143 @@ def test_marks_are_not_a_default_family(scan_doc, tmp_path):
     gt = scan_doc("S09", "clean", 20).gt
     code, rep = _run(tmp_path, [gt], [_marks_pred(gt)])
     assert code == 0 and rep["metrics_asked"] == ["cer", "id", "table"] and "marks" not in rep["metrics"]
+
+
+# ------------------------------------------------- 6c: the checkbox family (§5.6)
+
+
+def _held(m: dict, reason: str = "checkbox-state-undecided", detector: str = "checkbox") -> dict:
+    """A scan-pred/1 undecided entry on truth mark ``m``'s box (GC46 D1)."""
+    return {"kind": None, "reason": reason, "detector": detector, "detector_version": "1",
+            "bbox": list(m["bbox_scan_pt"]), "polygon": [list(q) for q in m["polygon_scan_pt"]], "layer": "dark",
+            "signals": {}}
+
+
+def _shifted(d: dict, dx: float) -> dict:
+    out = dict(d)
+    out["bbox"] = [d["bbox"][0] + dx, d["bbox"][1], d["bbox"][2] + dx, d["bbox"][3]]
+    out["polygon"] = [[q[0] + dx, q[1]] for q in d["polygon"]]
+    return out
+
+
+def _boxes_page(gt: dict) -> tuple[int, list[dict]]:
+    page = next(p for p in gt["pages"] if sum(m["kind"] == "checkbox" for m in p["marks"]) >= 4)
+    return page["file_page"], [m for m in page["marks"] if m["kind"] == "checkbox"]
+
+
+def test_checkbox_two_pass_known_answers():
+    """GC46 N58: the decided pass is the marks family's matching; undecided entries take the boxes still
+    free, so an undecided entry in a box a decided mark holds is a duplicate, whatever its intersection."""
+    def g(x0, y0, x1, y1):
+        return {"box": [x0, y0, x1, y1], "centre": ((x0 + x1) / 2, (y0 + y1) / 2)}
+    tg = [g(0, 0, 10, 10), g(20, 0, 30, 10), g(40, 0, 50, 10)]
+    dg = [g(2, 2, 12, 12), g(21, 1, 29, 9), g(100, 0, 110, 10)]  # truth 0 (inter 64), truth 1 (64), none
+    ug = [g(0, 0, 10, 10), g(40, 0, 50, 10), g(41, 1, 49, 9)]  # truth 0 (100, taken), truth 2 (100), truth 2 (64)
+    dec, und = E.match_two_pass(tg, dg, ug, "checkbox")
+    assert dec == {0: 0, 1: 1} and und == {2: 1}
+    assert dec == E._greedy((k, i, j) for i in range(3) for j in range(3)
+                            if (k := E.mark_pair("checkbox", tg[i], dg[j])) is not None)
+    side = Counter()
+    boxes = [tg[i]["box"] for i in (*dec, *und)]
+    E._beside(side, "decided", dg, set(dec.values()), boxes)
+    E._beside(side, "undecided", ug, set(und.values()), boxes)
+    assert side == {"decided_unmatched": 1, "undecided_duplicate": 2}
+
+
+def test_checkbox_self_score_is_perfect(scan_doc):
+    _needs_raster()
+    gts = [scan_doc(*k).gt for k in MARK_DOCS]
+    rep = E.score([("x", gt) for gt in gts], [("y", _marks_pred(gt)) for gt in gts], ["checkbox"])
+    cb = rep["metrics"]["checkbox"]
+    n = _truth_counts(gts)["checkbox"]
+    sel = sum(m["state"] == "selected" for gt in gts for p in gt["pages"] for m in p["marks"] if m["kind"] == "checkbox")
+    assert n >= 16 and 0 < sel < n
+    assert cb["detection_recall"] == E.rate(n, n) and cb["state_accuracy"] == E.rate(n, n) and cb["undecided"] == 0
+    assert cb["scored_share"] == E.rate(n, n) and cb["abstained"] == {}
+    assert cb["confusion"] == {"selected": {"selected": sel, "unselected": 0, "undecided": 0, "unmatched": 0},
+                               "unselected": {"selected": 0, "unselected": n - sel, "undecided": 0, "unmatched": 0}}
+    assert cb["beside"] == dict.fromkeys(E.CHECKBOX_BESIDE, 0)
+    st = cb["strata"]
+    assert sum(c["detection_recall"]["n"] for c in st["tick_style"].values()) == n
+    assert set(st["tick_style"]) == {"check", "cross", "fill", "scribble", "none"}
+    assert st["touching"]["touching"]["detection_recall"]["n"] >= 1 and st["truth_state"]["selected"]["detection_recall"]["n"] == sel
+
+
+def test_checkbox_undecided_counts_as_detected_never_as_a_state(scan_doc):
+    """D3 and N58: a box held only by an undecided entry is detected and undecided, out of the accuracy;
+    a decided wrong state is scored even when an undecided entry sits in the same box (a duplicate);
+    an undecided entry whose centre lies in no box is unmatched."""
+    _needs_raster()
+    gt = scan_doc("S08", "clean", 20).gt
+    n_page, boxes = _boxes_page(gt)
+    pred = _marks_pred(gt)
+    pp = next(p for p in pred["pages"] if p["file_page"] == n_page)
+    dets = [m for m in pp["marks"] if m["kind"] == "checkbox"]
+    pp["marks"] = [m for m in pp["marks"] if m is not dets[0]]  # box 0: undecided only
+    flip = {"selected": "unselected", "unselected": "selected"}
+    dets[1]["state"] = flip[boxes[1]["state"]]  # box 1: decided, wrong, with an undecided entry beside
+    far = _held(boxes[2])
+    far["bbox"] = [b + 500.0 if k % 2 == 0 else b for k, b in enumerate(far["bbox"])]
+    pp["undecided"] = [_held(boxes[0]), _held(boxes[1]), far, _held(boxes[3], "counter-unparsed", "counter")]
+    rep = E.score([("x", gt)], [("y", pred)], ["checkbox"])
+    cb = rep["metrics"]["checkbox"]
+    n = _truth_counts([gt])["checkbox"]
+    assert cb["detection_recall"] == E.rate(n, n) and cb["undecided"] == 1
+    assert cb["state_accuracy"] == E.rate(n - 2, n - 1)
+    assert cb["confusion"][boxes[0]["state"]]["undecided"] == 1
+    assert cb["confusion"][boxes[1]["state"]][flip[boxes[1]["state"]]] == 1
+    assert cb["beside"] == {"decided_unmatched": 0, "decided_duplicate": 0, "undecided_unmatched": 1,
+                            "undecided_duplicate": 1}
+
+
+def test_checkbox_abstentions_are_out_of_n_and_unresolved_is_matched(scan_doc):
+    """D4: a page abstention and a page absent from the prediction leave the checkboxes out of n,
+    counted by reason; on content-rotation-unresolved a checkbox is matched."""
+    _needs_raster()
+    gt = scan_doc("S08", "clean", 20).gt
+    pages = [p["file_page"] for p in gt["pages"] if any(m["kind"] == "checkbox" for m in p["marks"])]
+    assert len(pages) >= 2
+    pred = _marks_pred(gt)
+    pred["abstentions"] += [{"file_page": pages[0], "family": "marks", "reason": E.ROTATION_UNRESOLVED},
+                            {"file_page": pages[1], "family": "marks", "reason": "component-limit"}]
+    pred["pages"] = [p for p in pred["pages"] if p["file_page"] != pages[1]]
+    on = {p["file_page"]: sum(m["kind"] == "checkbox" for m in p["marks"]) for p in gt["pages"]}
+    cb = E.score([("x", gt)], [("y", pred)], ["checkbox"])["metrics"]["checkbox"]
+    n = _truth_counts([gt])["checkbox"]
+    assert cb["abstained"] == {"component-limit": on[pages[1]]}
+    assert cb["detection_recall"] == E.rate(n - on[pages[1]], n - on[pages[1]])
+    assert cb["scored_share"] == E.rate(n - on[pages[1]], n)
+
+
+def test_checkbox_agrees_with_the_marks_false_positives(scan_doc):
+    """GC46 N58: the decided pass is the marks family's matching, so the marks family's checkbox false
+    positives = decided_unmatched + decided_duplicate, on every page way."""
+    _needs_raster()
+    gt = scan_doc("S08", "clean", 20).gt
+    n_page, boxes = _boxes_page(gt)
+    pred = _marks_pred(gt)
+    pp = next(p for p in pred["pages"] if p["file_page"] == n_page)
+    dets = [m for m in pp["marks"] if m["kind"] == "checkbox"]
+    pp["marks"] += [_shifted(dets[0], 1.0), _shifted(dets[1], 0.5), _shifted(dets[2], 400.0)]
+    pp["undecided"] = [_held(boxes[3])]
+    rep = E.score([("x", gt)], [("y", pred)], ["marks", "checkbox"])
+    fp = rep["metrics"]["marks"]["false_positives"]["per_kind"]["checkbox"]["all"]["fp"]
+    beside = rep["metrics"]["checkbox"]["beside"]
+    assert (beside["decided_duplicate"], beside["decided_unmatched"]) == (2, 1)
+    assert fp == beside["decided_unmatched"] + beside["decided_duplicate"] == 3
+    assert beside["undecided_duplicate"] == 1
+
+
+def test_checkbox_report_md_and_gate_paths(scan_doc, tmp_path):
+    _needs_raster()
+    gt = scan_doc("S08", "clean", 20).gt
+    gate = tmp_path / "gate.json"
+    gate.write_text(json.dumps({"schema": "scan-gate/1", "rules": [
+        {"path": "metrics.checkbox.detection_recall.value", "min": 0.95},
+        {"path": "metrics.checkbox.state_accuracy.value", "min": 0.98}]}), encoding="utf-8")
+    code, rep = _run(tmp_path, [gt], [_marks_pred(gt)], "--metrics", "marks,checkbox", "--gate", str(gate))
+    assert code == 0 and rep["gate"]["failed"] == []
+    md = (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
+    assert md == E.render_md(rep) and "## Checkboxes (§5.6)" in md and "N58" in md
+    ref = rep["metrics"]["checkbox"]["reference"]
+    assert (ref["detection_recall"], ref["state_accuracy"]) == (0.95, 0.98) and "no gate" in ref["note"]

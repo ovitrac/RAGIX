@@ -8,19 +8,21 @@ labelled SYNTHETIC (§6). This version implements:
 
     scan_eval.py generate --set FILE --out DIR [--font-dir DIR]
     scan_eval.py adapt    --from {tesseract-tsv,docling-json,marks1} --inputs PERCEPTION_DIR --out PRED_DIR
-    scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id,table,marks] [--gate FILE]
+    scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id,table,marks,checkbox] [--gate FILE]
     scan_eval.py selftest
 
 The metric families cer (§5.2), id (§5.3, the text-only reading), table (§5.4)
 and marks (§5.5, stage 6b: recall of stamps, redactions, strike-throughs and
-signatures, the G4 cells, text read, false positives and confusion; asked by
-name, since --metrics' default stays cer,id,table) are implemented; any other
+signatures, the G4 cells, text read, false positives and confusion) and checkbox
+(§5.6, stage 6c: detection recall, state accuracy, undecided, GC46) are
+implemented, marks and checkbox asked by name since --metrics' default stays
+cer,id,table; any other
 family asked for is listed under ``metrics_not_run`` in the report, never
 silently dropped. ``adapt`` reads S1's
 perception folder (manifests and content-addressed artefacts) and writes
 scan-pred/1: tesseract-tsv from S1's reading2/1 sidecar, which runs ocr-direct/1
 (§5.8); docling-json from S1's DoclingDocument; marks1 from S3's marks/1 sidecar
-(marks and page counters only, no words). The subcommands baseline and private
+(marks, undecided candidates and page counters, no words). The subcommands baseline and private
 are not in this version.
 
 Exit codes: 0 done; 1 a --gate threshold failed; 2 refusal (whole run).
@@ -59,7 +61,7 @@ REFUSALS = ("missing-dependency", "schema-invalid", "unknown-recipe", "unknown-p
             "config-breach", "frame-undeclared", "perception-frame-mismatch", "region-frame-undeclared",
             "raster-undeclared", "config-mismatch")
 METRIC_FAMILIES = ("cer", "id", "table", "marks", "checkbox", "pages", "orientation", "route", "coverage")
-IMPLEMENTED = ("cer", "id", "table", "marks")
+IMPLEMENTED = ("cer", "id", "table", "marks", "checkbox")
 #: ``score``'s families when --metrics is not given: unchanged by stage 6b (C2).
 DEFAULT_METRICS = ("cer", "id", "table")
 Z95 = 1.959963984540054
@@ -651,8 +653,8 @@ ADAPTERS = ("tesseract-tsv", "docling-json", "marks1")
 #: text or tables would score an absence (Coord's ruling on Q3, 2026-12-09).
 WITHHELD: dict[str, dict[str, str]] = {
     "marks1": {fam: "marks/1 carries no words or tables" for fam in ("cer", "id", "table")},
-    "tesseract-tsv": {"marks": "tesseract-tsv emits no marks"},
-    "docling-json": {"marks": "docling-json emits no marks"}}
+    "tesseract-tsv": {fam: "tesseract-tsv emits no marks" for fam in ("marks", "checkbox")},
+    "docling-json": {fam: "docling-json emits no marks" for fam in ("marks", "checkbox")}}
 
 
 def _checked_json(path: Path, sha256: str) -> dict:
@@ -1424,6 +1426,126 @@ def score_marks(gts: list[tuple[str, dict]], by_pdf: dict[str, list[dict]], tol:
     }
 
 
+# ------------------------------------------------------------- §5.6 checkbox
+
+CHECKBOX_UNDECIDED = "checkbox-state-undecided"
+#: S3's proposed thresholds (§5.6), printed as reference: no gate at G2 (GC46 D6).
+CHECKBOX_REFERENCE = {"detection_recall": 0.95, "state_accuracy": 0.98}
+CHECKBOX_OUTCOMES = ("selected", "unselected", "undecided", "unmatched")
+CHECKBOX_BESIDE = ("decided_unmatched", "decided_duplicate", "undecided_unmatched", "undecided_duplicate")
+CHECKBOX_DEFINITION = {
+    "matching": ("centre-in-box (the centre of the candidate's bbox lies in the truth bbox), one-to-one, in two "
+                 "passes (GC46 N58): first the decided checkbox marks, greedy by decreasing box intersection, ties "
+                 "by truth then candidate order, which is the marks family's matching for the kind; then the "
+                 "checkbox-state-undecided entries, on the truth boxes still free, in the same order"),
+    "detection_recall": "truth checkboxes matched, by a decided mark or an undecided entry / scored truth checkboxes",
+    "state_accuracy": ("correct states / truth checkboxes matched by a decided mark; the undecided count is reported "
+                       "beside, never folded in"),
+    "beside": ("candidates left unmatched: a duplicate when its centre lies in a matched truth box, else "
+               "unmatched; decided and undecided apart. The marks family counts every decided one as a false "
+               "positive (C6, C7), so its checkbox false positives = decided_unmatched + decided_duplicate"),
+    "abstained": ("a truth checkbox whose document was abstained, whose page carries a marks abstention, was "
+                  "refused at scoring or is not in the prediction: left out of n, counted by reason; a checkbox "
+                  "on a content-rotation-unresolved page is matched (not orientation-sensitive)"),
+}
+
+
+def _marks_scope(gt: dict, pred: dict | None, tol: float):
+    """Each truth page, its prediction page and why it is not scored (None when it is), under the marks
+    family's abstentions (C3), and the page's marks abstention reasons."""
+    abst = [a for a in (pred or {}).get("abstentions", []) if a.get("family", "marks") == "marks"]
+    doc_why = next((a["reason"] for a in abst if a.get("file_page") is None), None)
+    page_why: dict[int, list[str]] = {}
+    for a in abst:
+        if a.get("file_page") is not None:
+            page_why.setdefault(a["file_page"], []).append(a["reason"])
+    pred_pages = {p["file_page"]: p for p in pred["pages"]} if pred else {}
+    for page in gt["pages"]:
+        pp = pred_pages.get(page["file_page"])
+        reasons = page_why.get(page["file_page"], [])
+        why = ("no-prediction" if pred is None else doc_why if doc_why else
+               (reasons[0] if reasons else "not-in-prediction") if pp is None else _page_refusal(page, pp, tol))
+        yield page, pp, why, reasons
+
+
+def match_two_pass(tg: list[dict], dg: list[dict], ug: list[dict], kind: str) -> tuple[dict[int, int], dict[int, int]]:
+    """GC46 N58: the decided candidates first, by the marks family's rule and greedy order for ``kind``;
+    then the undecided entries on the truth boxes still free. {truth: candidate} for each pass."""
+    decided = _greedy((key, i, j) for i in range(len(tg)) for j in range(len(dg))
+                      if (key := mark_pair(kind, tg[i], dg[j])) is not None)
+    undecided = _greedy((key, i, u) for i in range(len(tg)) if i not in decided for u in range(len(ug))
+                        if (key := mark_pair(kind, tg[i], ug[u])) is not None)
+    return decided, undecided
+
+
+def _centre_in(g: dict, box) -> bool:
+    x, y = g["centre"]
+    return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def _beside(side: Counter, prefix: str, geo: list[dict], used: set[int], boxes: list) -> None:
+    for j, g in enumerate(geo):
+        if j not in used:
+            side[f"{prefix}_duplicate" if any(_centre_in(g, b) for b in boxes) else f"{prefix}_unmatched"] += 1
+
+
+def _checkbox_cell(c) -> dict:
+    matched, decided, correct, undecided, n, a = c
+    return {"detection_recall": rate(matched, n), "state_accuracy": rate(correct, decided), "undecided": undecided,
+            "scored_share": rate(n, n + a)}
+
+
+def score_checkbox(gts: list[tuple[str, dict]], by_pdf: dict[str, list[dict]], tol: float) -> dict:
+    """§5.6 on the scored pages, under GC46 D2-D6 and N58."""
+    tally = _Tally()  # per stratum: matched, decided, correct, undecided, n, abstained
+    abstained, confusion, side, hulls = Counter(), Counter(), Counter(), Counter()
+
+    def add(gt, page, mark, nums):
+        strata = {"all": ["all"], **_strata(gt, page), "tick_style": [mark["tick_style"] or "none"],
+                  "touching": ["touching" if mark["touching"] else "clear"], "truth_state": [mark["state"]]}
+        for name, values in strata.items():
+            for v in values:
+                tally.add(name, v, *nums)
+
+    for _, gt in gts:
+        pred = by_pdf.get(gt["source"]["pdf_sha256"], [None])[0]
+        for page, pp, why, _ in _marks_scope(gt, pred, tol):
+            truths = [mk for mk in page["marks"] if mk["kind"] == "checkbox"]
+            if why:
+                for mk in truths:
+                    abstained[why] += 1
+                    add(gt, page, mk, (0, 0, 0, 0, 0, 1))
+                continue
+            dets = [mk for mk in pp["marks"] if mk["kind"] == "checkbox"]
+            held = [u for u in pp.get("undecided", []) if u["reason"] == CHECKBOX_UNDECIDED]
+            tg = [_geom(mk, True, hulls) for mk in truths]
+            dg = [_geom(mk, False, hulls) for mk in dets]
+            ug = [_geom(u, False, hulls) for u in held]
+            dec, und = match_two_pass(tg, dg, ug, "checkbox")
+            for i, mk in enumerate(truths):
+                if i in dec:
+                    got = dets[dec[i]].get("state")
+                    nums = (1, 1, int(got == mk["state"]), 0, 1, 0)
+                elif i in und:
+                    got, nums = "undecided", (1, 0, 0, 1, 1, 0)
+                else:
+                    got, nums = "unmatched", (0, 0, 0, 0, 1, 0)
+                confusion[(mk["state"], got)] += 1
+                add(gt, page, mk, nums)
+            boxes = [tg[i]["box"] for i in (*dec, *und)]
+            _beside(side, "decided", dg, set(dec.values()), boxes)
+            _beside(side, "undecided", ug, set(und.values()), boxes)
+
+    head = _checkbox_cell(tally.data.get("all", {}).get("all", [0] * 6))
+    return {"definition": CHECKBOX_DEFINITION,
+            "reference": {**CHECKBOX_REFERENCE, "note": "S3's proposed thresholds (§5.6); no gate at G2"},
+            **head, "abstained": dict(sorted(abstained.items())),
+            "confusion": {s: {o: confusion[(s, o)] for o in CHECKBOX_OUTCOMES} for s in ("selected", "unselected")},
+            "beside": {k: side[k] for k in CHECKBOX_BESIDE},
+            "strata": {name: {v: _checkbox_cell(c) for v, c in sorted(cells.items())}
+                       for name, cells in sorted(tally.data.items()) if name != "all"}}
+
+
 # ------------------------------------------------------------------- scoring
 
 
@@ -1468,6 +1590,7 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
     do_cer, do_id = "cer" in metrics and "cer" not in withheld, "id" in metrics and "id" not in withheld
     do_table = "table" in metrics and "table" not in withheld
     do_marks = "marks" in metrics and "marks" not in withheld
+    do_checkbox = "checkbox" in metrics and "checkbox" not in withheld
     tables = _Tally()
     item_stats: Counter = Counter()
 
@@ -1602,6 +1725,8 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
         }
     if do_marks:
         out["metrics"]["marks"] = score_marks(gts, by_pdf, tol)
+    if do_checkbox:
+        out["metrics"]["checkbox"] = score_checkbox(gts, by_pdf, tol)
     return out
 
 
@@ -1643,7 +1768,7 @@ def render_md(report: dict) -> str:
            f"- refusals: {', '.join(f'{r} {n}' for r, n in report['refusals'].items()) or 'none'}",
            *(f"- raster ({a}): {m}" for a, m in report["rasters"].items()),
            f"- metrics not run: {', '.join(report['metrics_not_run']) or 'none'}",
-           f"- metrics withheld: {'; '.join(f'{k} ({v})' for k, v in report['metrics_withheld'].items()) or 'none'}",
+           f"- metrics withheld: {'; '.join(f'{k} ({v})' for k, v in sorted(report['metrics_withheld'].items())) or 'none'}",
            ""]
     tab = report["metrics"].get("table")
     if tab:
@@ -1679,7 +1804,31 @@ def render_md(report: dict) -> str:
     marks = report["metrics"].get("marks")
     if marks:
         out += _marks_md(marks)
+    checkbox = report["metrics"].get("checkbox")
+    if checkbox:
+        out += _checkbox_md(checkbox)
     return "\n".join(out) + "\n"
+
+
+def _checkbox_md(cb: dict) -> list[str]:
+    ref = cb["reference"]
+    out = ["## Checkboxes (§5.6)", "", *(f"- {k}: {v}" for k, v in sorted(cb["definition"].items())),
+           f"- reference ({ref['note']}): detection recall ≥ {ref['detection_recall']}, state accuracy ≥ "
+           f"{ref['state_accuracy']}", "",
+           f"Detection recall {_kn(cb['detection_recall'])}; state accuracy {_kn(cb['state_accuracy'])}; undecided "
+           f"{cb['undecided']}; scored share {_kn(cb['scored_share'])}; abstained {cb['abstained'] or '—'}", "",
+           "| truth state | " + " | ".join(CHECKBOX_OUTCOMES) + " |", "|---" * (len(CHECKBOX_OUTCOMES) + 1) + "|"]
+    for s in sorted(cb["confusion"]):
+        out.append(f"| {s} | " + " | ".join(str(cb["confusion"][s][o]) for o in CHECKBOX_OUTCOMES) + " |")
+    out += ["", "Beside: " + ", ".join(f"{k} {cb['beside'][k]}" for k in sorted(cb["beside"])), "",
+            "| stratum | value | detection recall | state accuracy | undecided | scored share |",
+            "|---|---|---|---|---|---|"]
+    for name in sorted(cb["strata"]):
+        for v in sorted(cb["strata"][name]):
+            c = cb["strata"][name][v]
+            out.append(f"| {name} | {v} | {_kn(c['detection_recall'])} | {_kn(c['state_accuracy'])} | "
+                       f"{c['undecided']} | {_kn(c['scored_share'])} |")
+    return out + [""]
 
 
 def _kn(r: dict) -> str:
