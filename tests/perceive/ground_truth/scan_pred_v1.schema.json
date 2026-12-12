@@ -154,7 +154,10 @@
             }
           }
         },
-        "marks": {"type": "array", "items": {"$ref": "#/$defs/mark"}}
+        "marks": {"type": "array", "items": {"$ref": "#/$defs/mark"}},
+        "undecided": {
+          "description": "Optional. Candidates the marks pass found but did not decide (marks/1 undecided[]), copied as written by the marks1 adapter, in marks/1's order. FREEZE_S4 :18 amended by Olivier, INTERFACES GC46 D1 (2026-12-11).",
+          "type": "array", "items": {"$ref": "#/$defs/undecided"}}
       }
     },
     "mark": {
@@ -202,6 +205,22 @@
         {"if": {"properties": {"kind": {"const": "signature_zone"}}},
          "then": {"properties": {"text": {"type": "null"}}}}
       ]
+    },
+    "undecided": {
+      "description": "An undecided candidate under marks/1's field names (UNDECIDED_FIELDS, S3 GC31 (1)): kind is always null; detector and reason say what was found (checkbox-state-undecided from the checkbox detector, counter-unparsed from the counter detector). scan_eval reads bbox, polygon, detector and reason (GC46 D2, D8).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "reason", "detector", "detector_version", "bbox", "polygon", "layer", "signals"],
+      "properties": {
+        "kind": {"type": "null"},
+        "reason": {"enum": ["mark-kind-undecided", "checkbox-state-undecided", "line-role-undecided", "counter-unparsed"]},
+        "detector": {"type": "string"},
+        "detector_version": {"type": "string"},
+        "bbox": {"$ref": "#/$defs/box"},
+        "polygon": {"$ref": "#/$defs/polygon"},
+        "layer": {"enum": ["light", "colour", "dark"]},
+        "signals": {"type": "object"}
+      }
     }
   }
 }

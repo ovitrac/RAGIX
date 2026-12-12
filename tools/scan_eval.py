@@ -895,8 +895,10 @@ def adapt_marks1(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
     - Marks are copied as written (S3's fields are scan-pred/1's ``$defs/mark``); each page
       counter is copied to ``counters[]`` as read, a null ``n`` or ``N`` left null (Q4). Both
       schemas start a counter at 1 (Q6), so a 0 is schema-invalid, never copied.
-    - ``undecided[]`` is not carried; ``undecided_counts`` gives its count per page and detector
-      for ``adapt``'s summary (Q2).
+    - ``undecided[]`` is copied as written, in marks/1's order, to the page's optional
+      ``undecided[]`` (FREEZE_S4 :18 amended by Olivier, GC46 D1), so that 6c can attribute an
+      undecided checkbox or counter to a truth one; ``undecided_counts`` still gives its count
+      per page and detector for ``adapt``'s summary (Q2).
     """
     configuration, fingerprint = "marks/unread", {"render": RASTER_MEANING["marks1"]}
     if m["status"] == "refused" or "marks" not in files:
@@ -948,7 +950,8 @@ def adapt_marks1(m: dict, files: dict[str, tuple[Path, str]]) -> dict:
                                                           "width_px", "height_px", "raster_dpi")},
                               "raster": {"role": record["role"], "mode": record["mode"],
                                          "pixel_sha256": f["pixel_sha256"]},
-                              "words": [], "tables": [], "marks": [dict(mk) for mk in mp["marks"]]})
+                              "words": [], "tables": [], "marks": [dict(mk) for mk in mp["marks"]],
+                              "undecided": [dict(u) for u in mp["undecided"]]})
     return pred
 
 
@@ -1808,7 +1811,7 @@ def cmd_adapt(args) -> int:
     validator = _schema_validator("scan_pred_v1.schema.json")
     runs = perception_runs(Path(args.inputs))
     preds = [ADAPT[args.source](m, files) for m, files in runs]
-    # marks1's undecided counts are a summary, not scan-pred/1 (Coord's ruling on Q2, 2026-12-09)
+    # marks1's undecided counts per page and detector: a summary beside the copies (Q2; GC46 D1)
     undecided = {p["source"]["pdf_sha256"]: p.pop("undecided_counts") for p in preds if "undecided_counts" in p}
     for pred in preds:
         err = next(iter(validator.iter_errors(pred)), None)
@@ -1827,7 +1830,7 @@ def cmd_adapt(args) -> int:
         (out / "adapt_summary.json").write_bytes(canonical(
             {"synthetic": True, "adapter": "marks1", "undecided_per_page_and_detector": undecided,
              "undecided_total": dict(sorted(total.items()))}))
-        print(f"undecided (not in scan-pred/1; adapt_summary.json): {dict(sorted(total.items())) or 'none'}")
+        print(f"undecided (copied to the pages; counted in adapt_summary.json): {dict(sorted(total.items())) or 'none'}")
     return 0
 
 

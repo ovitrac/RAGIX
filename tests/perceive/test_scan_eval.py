@@ -569,6 +569,13 @@ def _undecided_checkbox(S, hdr, frame, n):
             "layer": "dark", "signals": {}}
 
 
+def _undecided_counter(S, hdr, frame, n):
+    poly = [[270.0, 800.0], [330.0, 800.0], [330.0, 810.0], [270.0, 810.0]]
+    return {"kind": None, "reason": "counter-unparsed", "detector": "counter",
+            "detector_version": hdr["detectors"]["counter"], "bbox": [270.0, 800.0, 330.0, 810.0], "polygon": poly,
+            "layer": "dark", "signals": {}}
+
+
 def _marks_doc(S, gt: dict, *, marks=None, undecided=None, refusals=None) -> dict:
     """A marks/1 document for ``gt`` built with S3's helpers (header, mark_id, mark_order,
     document_status) and S3's default options; ``marks``, ``undecided`` and ``refusals`` map a
@@ -655,9 +662,9 @@ def test_marks1_adapter_copies_marks_and_counters(scan_doc, tmp_path):
 
 
 def test_marks1_adapter_abstains_where_s3_did_not_decide(scan_doc, tmp_path):
-    """GC43 Q2: an undecided candidate is counted in adapt_summary.json, never in scan-pred/1; a
-    page S3 did not look at is absent and abstains with S3's reason; under
-    content-rotation-unresolved the page keeps its marks and abstains."""
+    """GC43 Q2: an undecided candidate is counted in adapt_summary.json (and, GC46 D1, copied to
+    its page); a page S3 did not look at is absent and abstains with S3's reason; under
+    content-rotation-unresolved the page keeps its marks and undecided entries, and abstains."""
     S = _marks_schema()
     gt = scan_doc("S07", "hard", 7).gt
     assert len(gt["pages"]) >= 2
@@ -673,7 +680,61 @@ def test_marks1_adapter_abstains_where_s3_did_not_decide(scan_doc, tmp_path):
     sha = gt["source"]["pdf_sha256"]
     assert summary["undecided_per_page_and_detector"] == {sha: {"1": {"checkbox": 1}}}
     assert summary["undecided_total"] == {"checkbox": 1}
-    assert "undecided" not in json.dumps(pred)
+    assert pages[1]["undecided"] == doc["pages"][0]["undecided"] and len(pages[1]["undecided"]) == 1
+
+
+def test_marks1_adapter_copies_undecided_in_marks1_order(scan_doc, tmp_path):
+    """GC46 D1 (FREEZE_S4 :18 amended by Olivier): each page's undecided[] is copied as written, in
+    marks/1's order, and still counted per page and detector in adapt_summary.json."""
+    S = _marks_schema()
+    gt = scan_doc("S07", "hard", 7).gt
+    doc = _marks_doc(S, gt, marks={1: [_stamp]}, undecided={1: [_undecided_counter, _undecided_checkbox],
+                                                              2: [_undecided_checkbox]})
+    assert S.validate(doc) == []
+    assert [u["detector"] for u in doc["pages"][0]["undecided"]] == ["checkbox", "counter"]  # S3's order
+    pred, summary = _adapt_marks(tmp_path, gt, doc)
+    assert pred["abstentions"] == []
+    for pp, mp in zip(pred["pages"], doc["pages"]):
+        assert pp["undecided"] == mp["undecided"]
+    assert [len(p["undecided"]) for p in pred["pages"][:2]] == [2, 1]
+    assert all(p["undecided"] == [] for p in pred["pages"][2:])
+    sha = gt["source"]["pdf_sha256"]
+    assert summary["undecided_per_page_and_detector"] == {sha: {"1": {"checkbox": 1, "counter": 1},
+                                                                "2": {"checkbox": 1}}}
+
+
+def test_scan_pred_undecided_has_marks1s_fields_both_ways():
+    """GC46 D1: scan-pred/1's $defs/undecided is marks/1's UNDECIDED_FIELDS, neither more nor less,
+    with S3's reasons and layers; the page field is optional."""
+    S = _marks_schema()
+    schema = json.loads((Path(__file__).parent / "ground_truth" / "scan_pred_v1.schema.json").read_text("utf-8"))
+    d = schema["$defs"]["undecided"]
+    assert tuple(d["required"]) == S.UNDECIDED_FIELDS and set(d["properties"]) == set(S.UNDECIDED_FIELDS)
+    assert d["additionalProperties"] is False
+    assert set(d["properties"]["reason"]["enum"]) == set(S.UNDECIDED_REASONS)
+    assert tuple(d["properties"]["layer"]["enum"]) == S.LAYERS
+    page = schema["$defs"]["page"]
+    assert page["properties"]["undecided"]["items"] == {"$ref": "#/$defs/undecided"}
+    assert "undecided" not in page["required"]
+
+
+def test_scan_pred_undecided_entries_are_checked(scan_doc):
+    """GC46 D1, without S3's module: a page without undecided[] stays valid; an entry is refused
+    when its kind is not null, its reason is unknown, a field is missing or one is added."""
+    validate = E._schema_validator("scan_pred_v1.schema.json")
+    gt = scan_doc("S09", "clean", 20).gt
+    pred = _marks_pred(gt)
+    assert "undecided" not in pred["pages"][0] and not list(validate.iter_errors(pred))
+    entry = {"kind": None, "reason": "checkbox-state-undecided", "detector": "checkbox", "detector_version": "1",
+             "bbox": [1.0, 1.0, 9.0, 9.0], "polygon": [[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0]],
+             "layer": "dark", "signals": {}}
+    pred["pages"][0]["undecided"] = [entry]
+    assert not list(validate.iter_errors(pred))
+    for name, bad in [("kind", {**entry, "kind": "checkbox"}), ("reason", {**entry, "reason": "state-unclear"}),
+                      ("missing", {k: v for k, v in entry.items() if k != "signals"}),
+                      ("added", {**entry, "state": "selected"})]:
+        pred["pages"][0]["undecided"] = [bad]
+        assert list(validate.iter_errors(pred)), name
 
 
 @pytest.mark.parametrize("case, expected", [
