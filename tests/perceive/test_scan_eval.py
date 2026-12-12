@@ -718,6 +718,26 @@ def test_scan_pred_undecided_has_marks1s_fields_both_ways():
     assert "undecided" not in page["required"]
 
 
+def test_scan_pred_mark_has_marks1s_fields_both_ways():
+    """GC43 6a (GC46 follow-up): scan-pred/1's $defs/mark is the union of marks/1's fields over its
+    kinds (S3's COMMON_FIELDS and KIND_FIELDS), neither more nor less, each kind's set included,
+    with S3's enumerations. It requires only what scan_eval scores, which every kind carries."""
+    S = _marks_schema()
+    schema = json.loads((Path(__file__).parent / "ground_truth" / "scan_pred_v1.schema.json").read_text("utf-8"))
+    d = schema["$defs"]["mark"]
+    props = set(d["properties"])
+    assert d["additionalProperties"] is False
+    assert props == set(S.COMMON_FIELDS).union(*map(set, S.KIND_FIELDS.values()))
+    assert set(S.KIND_FIELDS) == set(S.KINDS)
+    for kind in S.KINDS:
+        assert set(S.COMMON_FIELDS) | set(S.KIND_FIELDS[kind]) <= props, kind
+    assert d["required"] == ["kind", "bbox", "polygon", "angle_deg"] and set(d["required"]) <= set(S.COMMON_FIELDS)
+    enums = {k: v["enum"] for k, v in d["properties"].items() if "enum" in v}
+    assert tuple(enums.pop("kind")) == S.KINDS and tuple(enums.pop("layer")) == S.LAYERS
+    assert tuple(enums.pop("state")) == S.STATES and tuple(enums.pop("band")) == S.BANDS
+    assert tuple(enums.pop("text_source")) == S.TEXT_SOURCES + (None,) and enums == {}
+
+
 def test_scan_pred_undecided_entries_are_checked(scan_doc):
     """GC46 D1, without S3's module: a page without undecided[] stays valid; an entry is refused
     when its kind is not null, its reason is unknown, a field is missing or one is added."""
