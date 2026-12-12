@@ -178,11 +178,14 @@ def test_report_md_is_rendered_from_report_json_and_the_gate_fails(scan_doc, tmp
     gate = tmp_path / "gate.json"
     gate.write_text(json.dumps({"schema": "scan-gate/1", "rules": [
         {"path": "metrics.cer.strata.strict.all.all.cer", "max": -1.0}]}), encoding="utf-8")
-    code, rep = _run(tmp_path, [gt], [_self_pred(gt)], "--gate", str(gate), "--metrics", "cer,id,marks,checkbox,pages")
+    code, rep = _run(tmp_path, [gt], [_self_pred(gt)], "--gate", str(gate), "--metrics",
+                     "cer,id,marks,checkbox,pages,orientation")
     assert code == 1 and rep["gate"]["failed"]
-    assert rep["metrics_not_run"] == ["pages"]
-    assert rep["metrics_withheld"] == {fam: "tesseract-tsv: tesseract-tsv emits no marks" for fam in ("marks", "checkbox")}
-    assert "marks" not in rep["metrics"] and "checkbox" not in rep["metrics"]
+    assert rep["metrics_not_run"] == ["orientation"]
+    assert rep["metrics_withheld"] == {"marks": "tesseract-tsv: tesseract-tsv emits no marks",
+                                       "checkbox": "tesseract-tsv: tesseract-tsv emits no marks",
+                                       "pages": "tesseract-tsv: tesseract-tsv emits no page counters"}
+    assert not {"marks", "checkbox", "pages"} & set(rep["metrics"])
     md = (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
     assert md == E.render_md(rep) and md.startswith("# SYNTHETIC")
 
@@ -659,6 +662,9 @@ def test_marks1_adapter_copies_marks_and_counters(scan_doc, tmp_path):
     assert pred["engine"]["configuration"] == f"marks/options-{doc['options_sha256'][:16]}"
     assert pred["engine"]["fingerprint"]["options_sha256"] == doc["options_sha256"]
     assert summary["undecided_total"] == {} and summary["synthetic"] is True
+    # GC46 D8: counters[] is the page_counter marks' n and N, page by page
+    assert pred["counters"] == [{"file_page": p["file_page"], "n": m["n"], "N": m["N"]}
+                                for p in pred["pages"] for m in p["marks"] if m["kind"] == "page_counter"]
 
 
 def test_marks1_adapter_abstains_where_s3_did_not_decide(scan_doc, tmp_path):
@@ -815,6 +821,8 @@ def _as_detection(m: dict) -> dict:
         d["segment"] = list(m["segment_pt"])
     if m["kind"] == "checkbox":
         d["state"] = m["state"]
+    if m["kind"] == "page_counter":
+        d["n"], d["N"] = m["n"], m["N"]
     return d
 
 
@@ -1275,3 +1283,132 @@ def test_checkbox_report_md_and_gate_paths(scan_doc, tmp_path):
     assert md == E.render_md(rep) and "## Checkboxes (§5.6)" in md and "N58" in md
     ref = rep["metrics"]["checkbox"]["reference"]
     assert (ref["detection_recall"], ref["state_accuracy"]) == (0.95, 0.98) and "no gate" in ref["note"]
+
+
+# ---------------------------------------- 6c: the pages family, counters (§5.7)
+
+# only S01-S04, S12 and S16 print page counters; S12 p1 holds the one R14 (unreadable) counter
+COUNTER_DOCS = (("S01", "clean", 20), ("S12", "clean", 20), ("S16", "clean", 20))
+
+
+def _counter_pages(gts, *, printed_N: bool = True):
+    """(document index, file_page, truth counter) for every page whose counter prints N (or not)."""
+    return [(x, p["file_page"], m) for x, gt in enumerate(gts) for p in gt["pages"] for m in p["marks"]
+            if m["kind"] == "page_counter" and (m["N"] is not None) == printed_N and m["readable"]]
+
+
+def _pred_page(pred: dict, n: int) -> dict:
+    return next(p for p in pred["pages"] if p["file_page"] == n)
+
+
+def _counter_det(pp: dict) -> dict:
+    return next(m for m in pp["marks"] if m["kind"] == "page_counter")
+
+
+def test_counter_outcome_known_answers():
+    """GC46 N59: wrong, then abstained, then right; the four known answers first."""
+    assert E.counter_outcome(3, 10, 8, None) == "wrong"
+    assert E.counter_outcome(3, 10, 3, None) == "abstained"
+    assert E.counter_outcome(3, None, 3, None) == "right"
+    assert E.counter_outcome(3, None, 3, 10) == "wrong"
+    assert E.counter_outcome(3, 10, 3, 10) == "right"
+    assert E.counter_outcome(3, 10, None, 10) == "abstained"
+    assert E.counter_outcome(3, 10, None, 9) == "wrong"
+    assert E.counter_outcome(3, 10, None, None) == "abstained"
+
+
+def test_pages_self_score_is_perfect_and_missing_pages_are_never_read(scan_doc):
+    _needs_raster()
+    gts = [scan_doc(*k).gt for k in COUNTER_DOCS]
+    assert all(sum(m["kind"] == "page_counter" for m in p["marks"]) <= 1 for gt in gts for p in gt["pages"])
+    preds = [_marks_pred(gt) for gt in gts]
+    rep = E.score([("x", gt) for gt in gts], [("y", p) for p in preds], ["pages"])
+    pg = rep["metrics"]["pages"]
+    c = pg["counters"]
+    n = _truth_counts(gts)["page_counter"]
+    r14 = sum(not m["readable"] for gt in gts for p in gt["pages"] for m in p["marks"] if m["kind"] == "page_counter")
+    assert n > 10 and r14 == 1
+    assert c["accuracy"] == E.rate(n, n) and (c["right"], c["wrong"], c["missed"], c["abstained_reads"]) == (n, 0, 0, 0)
+    assert c["accuracy_readable"] == E.rate(n - r14, n - r14) and c["r14_unreadable"]["right"] == r14
+    assert c["abstained"] == {} and c["beside"] == dict.fromkeys(E.CHECKBOX_BESIDE, 0)
+    assert "n-of-N" in c["strata"]["N_printed"] and set(c["strata"]["readable"]) == {"readable", "unreadable"}
+    assert all(pg[k].startswith("not computed") for k in ("missing_pages", "operations", "continuation"))
+    assert pg["supplied"] == {"marks1": ["counters"]}
+    preds[0]["missing_pages"] = [{"sequence_id": "main", "n": 99}]
+    again = E.score([("x", gt) for gt in gts], [("y", p) for p in preds], ["pages"])["metrics"]["pages"]
+    assert again == pg  # an adapter's missing_pages[] is never read (D7)
+
+
+def test_pages_outcomes_follow_the_ordered_clauses(scan_doc):
+    """D8, D9 (N59): a wrong n, an N not read where printed, a counter not found (a checkbox's
+    undecided entry over it is no counter candidate), a counter-unparsed entry alone, and a
+    counter-unparsed entry beside a decided read (the read is scored)."""
+    _needs_raster()
+    gts = [scan_doc(*k).gt for k in COUNTER_DOCS]
+    preds = [_marks_pred(gt) for gt in gts]
+    cases = _counter_pages(gts)[:5]
+    assert len(cases) == 5
+    (x0, p0, t0), (x1, p1, t1), (x2, p2, t2), (x3, p3, t3), (x4, p4, t4) = cases
+    _counter_det(_pred_page(preds[x0], p0))["n"] = t0["n"] + 1  # wrong
+    _counter_det(_pred_page(preds[x1], p1))["N"] = None  # abstained
+    for x, n in ((x2, p2), (x3, p3)):  # missed; abstained (unparsed only)
+        pp = _pred_page(preds[x], n)
+        pp["marks"] = [m for m in pp["marks"] if m["kind"] != "page_counter"]
+    _pred_page(preds[x2], p2)["undecided"] = [_held(t2)]  # checkbox-state-undecided: not a counter candidate
+    _pred_page(preds[x3], p3)["undecided"] = [_held(t3, "counter-unparsed", "counter")]
+    pp4 = _pred_page(preds[x4], p4)
+    _counter_det(pp4)["n"] = t4["n"] + 2  # wrong, with an unparsed entry in the same box: a duplicate
+    pp4["undecided"] = [_held(t4, "counter-unparsed", "counter")]
+    c = E.score([("x", gt) for gt in gts], [("y", p) for p in preds], ["pages"])["metrics"]["pages"]["counters"]
+    n = _truth_counts(gts)["page_counter"]
+    assert (c["wrong"], c["abstained_reads"], c["missed"], c["right"]) == (2, 2, 1, n - 5)
+    assert c["accuracy"] == E.rate(n - 5, n - 2)
+    assert c["beside"]["undecided_duplicate"] == 1 and c["beside"]["undecided_unmatched"] == 0
+
+
+def test_pages_unresolved_abstains_on_both_sides(scan_doc):
+    """D10: on content-rotation-unresolved the truth counter is abstained and a counter read there is
+    not scored, in this family as in the marks family's false positives."""
+    _needs_raster()
+    gt = scan_doc("S01", "clean", 20).gt
+    page = next(p for p in gt["pages"] if any(m["kind"] == "page_counter" for m in p["marks"]))
+    pred = _marks_pred(gt)
+    pp = _pred_page(pred, page["file_page"])
+    pp["marks"].append(_shifted(_counter_det(pp), 300.0))
+    pred["abstentions"].append({"file_page": page["file_page"], "family": "marks", "reason": E.ROTATION_UNRESOLVED})
+    rep = E.score([("x", gt)], [("y", pred)], ["marks", "pages"])
+    c = rep["metrics"]["pages"]["counters"]
+    n = _truth_counts([gt])["page_counter"]
+    assert c["abstained"] == {E.ROTATION_UNRESOLVED: 1} and c["accuracy"] == E.rate(n - 1, n - 1)
+    assert c["beside"] == dict.fromkeys(E.CHECKBOX_BESIDE, 0)
+    assert rep["metrics"]["marks"]["false_positives"]["per_kind"]["page_counter"]["all"]["fp"] == 0
+
+
+def test_pages_agree_with_the_marks_false_positives(scan_doc):
+    """GC46 N58 for counters: the marks family's page_counter false positives = decided_unmatched +
+    decided_duplicate."""
+    _needs_raster()
+    gt = scan_doc("S01", "clean", 20).gt
+    page = next(p for p in gt["pages"] if any(m["kind"] == "page_counter" for m in p["marks"]))
+    pred = _marks_pred(gt)
+    pp = _pred_page(pred, page["file_page"])
+    det = _counter_det(pp)
+    pp["marks"] += [_shifted(det, 1.0), _shifted(det, 300.0)]
+    rep = E.score([("x", gt)], [("y", pred)], ["marks", "pages"])
+    fp = rep["metrics"]["marks"]["false_positives"]["per_kind"]["page_counter"]["all"]["fp"]
+    b = rep["metrics"]["pages"]["counters"]["beside"]
+    assert (b["decided_duplicate"], b["decided_unmatched"]) == (1, 1)
+    assert fp == b["decided_unmatched"] + b["decided_duplicate"] == 2
+
+
+def test_pages_report_md_and_gate_paths(scan_doc, tmp_path):
+    _needs_raster()
+    gt = scan_doc("S12", "clean", 20).gt
+    gate = tmp_path / "gate.json"
+    gate.write_text(json.dumps({"schema": "scan-gate/1", "rules": [
+        {"path": "metrics.pages.counters.accuracy.value", "min": 1.0},
+        {"path": "metrics.pages.counters.accuracy_readable.value", "min": 1.0}]}), encoding="utf-8")
+    code, rep = _run(tmp_path, [gt], [_marks_pred(gt)], "--metrics", "pages", "--gate", str(gate))
+    assert code == 0 and rep["gate"]["failed"] == []
+    md = (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
+    assert md == E.render_md(rep) and "## Pages (§5.7): counters" in md and "N59" in md and "R14 unreadable" in md

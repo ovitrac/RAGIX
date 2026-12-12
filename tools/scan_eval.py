@@ -8,15 +8,16 @@ labelled SYNTHETIC (§6). This version implements:
 
     scan_eval.py generate --set FILE --out DIR [--font-dir DIR]
     scan_eval.py adapt    --from {tesseract-tsv,docling-json,marks1} --inputs PERCEPTION_DIR --out PRED_DIR
-    scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id,table,marks,checkbox] [--gate FILE]
+    scan_eval.py score    --gt DIR --pred DIR --report DIR [--metrics cer,id,table,marks,checkbox,pages] [--gate FILE]
     scan_eval.py selftest
 
 The metric families cer (§5.2), id (§5.3, the text-only reading), table (§5.4)
 and marks (§5.5, stage 6b: recall of stamps, redactions, strike-throughs and
 signatures, the G4 cells, text read, false positives and confusion) and checkbox
-(§5.6, stage 6c: detection recall, state accuracy, undecided, GC46) are
-implemented, marks and checkbox asked by name since --metrics' default stays
-cer,id,table; any other
+(§5.6, stage 6c: detection recall, state accuracy, undecided, GC46) and pages
+(§5.7, stage 6c: counter reading; missing pages, operations and continuation
+not computed) are implemented, marks, checkbox and pages asked by name since
+--metrics' default stays cer,id,table; any other
 family asked for is listed under ``metrics_not_run`` in the report, never
 silently dropped. ``adapt`` reads S1's
 perception folder (manifests and content-addressed artefacts) and writes
@@ -61,7 +62,7 @@ REFUSALS = ("missing-dependency", "schema-invalid", "unknown-recipe", "unknown-p
             "config-breach", "frame-undeclared", "perception-frame-mismatch", "region-frame-undeclared",
             "raster-undeclared", "config-mismatch")
 METRIC_FAMILIES = ("cer", "id", "table", "marks", "checkbox", "pages", "orientation", "route", "coverage")
-IMPLEMENTED = ("cer", "id", "table", "marks", "checkbox")
+IMPLEMENTED = ("cer", "id", "table", "marks", "checkbox", "pages")
 #: ``score``'s families when --metrics is not given: unchanged by stage 6b (C2).
 DEFAULT_METRICS = ("cer", "id", "table")
 Z95 = 1.959963984540054
@@ -653,8 +654,10 @@ ADAPTERS = ("tesseract-tsv", "docling-json", "marks1")
 #: text or tables would score an absence (Coord's ruling on Q3, 2026-12-09).
 WITHHELD: dict[str, dict[str, str]] = {
     "marks1": {fam: "marks/1 carries no words or tables" for fam in ("cer", "id", "table")},
-    "tesseract-tsv": {fam: "tesseract-tsv emits no marks" for fam in ("marks", "checkbox")},
-    "docling-json": {fam: "docling-json emits no marks" for fam in ("marks", "checkbox")}}
+    "tesseract-tsv": {"marks": "tesseract-tsv emits no marks", "checkbox": "tesseract-tsv emits no marks",
+                      "pages": "tesseract-tsv emits no page counters"},
+    "docling-json": {"marks": "docling-json emits no marks", "checkbox": "docling-json emits no marks",
+                     "pages": "docling-json emits no page counters"}}
 
 
 def _checked_json(path: Path, sha256: str) -> dict:
@@ -1546,6 +1549,110 @@ def score_checkbox(gts: list[tuple[str, dict]], by_pdf: dict[str, list[dict]], t
                        for name, cells in sorted(tally.data.items()) if name != "all"}}
 
 
+# --------------------------------------------------------- §5.7 pages: counters
+
+COUNTER_UNPARSED = "counter-unparsed"
+COUNTER_OUTCOMES = ("right", "wrong", "abstained", "missed")
+#: GC46 D7: the pages sub-metrics each adapter supplies. An adapter's empty missing_pages[] is never read.
+PAGES_SUPPLIED = {"marks1": ("counters",)}
+PAGES_NOT_COMPUTED = {
+    "missing_pages": ("not computed: no adapter emits missing pages; §5.7's missing-pages gate moves to the stage "
+                      "where an adapter first emits missing_pages[] (GC46 D7)"),
+    "operations": "not computed: no adapter emits page operations (duplicate, swap, second sequence)",
+    "continuation": "not computed: no adapter emits table continuation edges",
+}
+COUNTER_DEFINITION = {
+    "matching": ("centre-in-box, one-to-one, in two passes (GC46 N58): first the decided page_counter marks, the "
+                 "marks family's matching for the kind; then the counter-unparsed entries on the truth boxes "
+                 "still free. The read is the matched mark's n and N, which marks1 copies to counters[]"),
+    "outcome": ("in this order (GC46 N59): wrong when a stated value differs from the truth (n read ≠ truth n, or "
+                "N read ≠ truth N, an N read where the truth prints none included); otherwise abstained when a "
+                "printed value is not read (n null, N null where the truth prints an N, or a counter-unparsed "
+                "entry matched); otherwise right; missed when no candidate matched"),
+    "accuracy": ("right / (right + wrong + missed) over the scored truth counters (§5.7: pages with a printed "
+                 "counter); abstained reads are out of n and counted; silence (missed) is not an abstention"),
+    "accuracy_readable": "the same over readable counters only (R14 unreadable counters left out, reported apart)",
+    "beside": ("candidates left unmatched: a duplicate when its centre lies in a matched truth box, else "
+               "unmatched; decided and undecided apart. The marks family's page_counter false positives = "
+               "decided_unmatched + decided_duplicate"),
+    "abstained": ("a truth counter whose document was abstained, whose page carries a marks abstention, was "
+                  "refused at scoring or is not in the prediction, or on a content-rotation-unresolved page "
+                  "(both sides abstain there, GC40 d3): left out of n, counted by reason"),
+}
+
+
+def counter_outcome(truth_n: int, truth_N: int | None, n: int | None, N: int | None) -> str:
+    """GC46 N59's ordered clauses for a decided read (n, N) of a truth counter (truth_n, truth_N)."""
+    if (n is not None and n != truth_n) or (N is not None and N != truth_N):
+        return "wrong"
+    if n is None or (N is None and truth_N is not None):
+        return "abstained"
+    return "right"
+
+
+def _counter_cell(c) -> dict:
+    right, wrong, abstained, missed, a = c
+    return {"accuracy": rate(right, right + wrong + missed), "right": right, "wrong": wrong,
+            "abstained_reads": abstained, "missed": missed, "scored_share": rate(right + wrong + missed + abstained,
+                                                                               right + wrong + missed + abstained + a)}
+
+
+def score_pages(gts: list[tuple[str, dict]], by_pdf: dict[str, list[dict]], tol: float) -> dict:
+    """§5.7, counter reading only, on the scored pages, under GC46 D7-D12, N58 and N59."""
+    tally = _Tally()  # per stratum: right, wrong, abstained read, missed, abstained (page or document)
+    abstained, side, hulls = Counter(), Counter(), Counter()
+
+    def add(gt, page, mark, outcome):
+        nums = [0] * 5
+        nums[COUNTER_OUTCOMES.index(outcome) if outcome in COUNTER_OUTCOMES else 4] = 1
+        strata = {"all": ["all"], **_strata(gt, page), "readable": ["readable" if mark["readable"] else "unreadable"],
+                  "N_printed": ["n-of-N" if mark["N"] is not None else "n-only"]}
+        for name, values in strata.items():
+            for v in values:
+                tally.add(name, v, *nums)
+
+    for _, gt in gts:
+        pred = by_pdf.get(gt["source"]["pdf_sha256"], [None])[0]
+        for page, pp, why, reasons in _marks_scope(gt, pred, tol):
+            truths = [mk for mk in page["marks"] if mk["kind"] == "page_counter"]
+            why = why or (ROTATION_UNRESOLVED if ROTATION_UNRESOLVED in reasons else None)
+            if why:
+                for mk in truths:
+                    abstained[why] += 1
+                    add(gt, page, mk, "page-abstained")
+                continue
+            dets = [mk for mk in pp["marks"] if mk["kind"] == "page_counter"]
+            held = [u for u in pp.get("undecided", []) if u["reason"] == COUNTER_UNPARSED]
+            tg = [_geom(mk, True, hulls) for mk in truths]
+            dg = [_geom(mk, False, hulls) for mk in dets]
+            ug = [_geom(u, False, hulls) for u in held]
+            dec, und = match_two_pass(tg, dg, ug, "page_counter")
+            for i, mk in enumerate(truths):
+                if i in dec:
+                    d = dets[dec[i]]
+                    outcome = counter_outcome(mk["n"], mk["N"], d.get("n"), d.get("N"))
+                else:
+                    outcome = "abstained" if i in und else "missed"
+                add(gt, page, mk, outcome)
+            boxes = [tg[i]["box"] for i in (*dec, *und)]
+            _beside(side, "decided", dg, set(dec.values()), boxes)
+            _beside(side, "undecided", ug, set(und.values()), boxes)
+
+    data = tally.data
+    readable = data.get("readable", {})
+    head = _counter_cell(data.get("all", {}).get("all", [0] * 5))
+    return {"counters": {
+                "definition": COUNTER_DEFINITION, **head,
+                "accuracy_readable": _counter_cell(readable.get("readable", [0] * 5))["accuracy"],
+                "r14_unreadable": _counter_cell(readable.get("unreadable", [0] * 5)),
+                "abstained": dict(sorted(abstained.items())),
+                "beside": {k: side[k] for k in CHECKBOX_BESIDE},
+                "strata": {name: {v: _counter_cell(c) for v, c in sorted(cells.items())}
+                           for name, cells in sorted(data.items()) if name != "all"}},
+            **PAGES_NOT_COMPUTED,
+            "supplied": {a: list(v) for a, v in PAGES_SUPPLIED.items()}}
+
+
 # ------------------------------------------------------------------- scoring
 
 
@@ -1591,6 +1698,7 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
     do_table = "table" in metrics and "table" not in withheld
     do_marks = "marks" in metrics and "marks" not in withheld
     do_checkbox = "checkbox" in metrics and "checkbox" not in withheld
+    do_pages = "pages" in metrics and "pages" not in withheld
     tables = _Tally()
     item_stats: Counter = Counter()
 
@@ -1727,6 +1835,8 @@ def score(gts: list[tuple[str, dict]], preds: list[tuple[str, dict]], metrics: l
         out["metrics"]["marks"] = score_marks(gts, by_pdf, tol)
     if do_checkbox:
         out["metrics"]["checkbox"] = score_checkbox(gts, by_pdf, tol)
+    if do_pages:
+        out["metrics"]["pages"] = score_pages(gts, by_pdf, tol)
     return out
 
 
@@ -1807,6 +1917,9 @@ def render_md(report: dict) -> str:
     checkbox = report["metrics"].get("checkbox")
     if checkbox:
         out += _checkbox_md(checkbox)
+    pages = report["metrics"].get("pages")
+    if pages:
+        out += _pages_md(pages)
     return "\n".join(out) + "\n"
 
 
@@ -1828,6 +1941,26 @@ def _checkbox_md(cb: dict) -> list[str]:
             c = cb["strata"][name][v]
             out.append(f"| {name} | {v} | {_kn(c['detection_recall'])} | {_kn(c['state_accuracy'])} | "
                        f"{c['undecided']} | {_kn(c['scored_share'])} |")
+    return out + [""]
+
+
+def _pages_md(pg: dict) -> list[str]:
+    c = pg["counters"]
+    out = ["## Pages (§5.7): counters", "", *(f"- {k}: {v}" for k, v in sorted(c["definition"].items())),
+           *(f"- {k}: {pg[k]}" for k in sorted(PAGES_NOT_COMPUTED)), "",
+           f"Accuracy {_kn(c['accuracy'])}; over readable counters {_kn(c['accuracy_readable'])}; right "
+           f"{c['right']}, wrong {c['wrong']}, missed {c['missed']}, abstained reads {c['abstained_reads']}; scored "
+           f"share {_kn(c['scored_share'])}; abstained {c['abstained'] or '—'}",
+           f"R14 unreadable: right {c['r14_unreadable']['right']}, wrong {c['r14_unreadable']['wrong']}, missed "
+           f"{c['r14_unreadable']['missed']}, abstained reads {c['r14_unreadable']['abstained_reads']}",
+           "Beside: " + ", ".join(f"{k} {c['beside'][k]}" for k in sorted(c["beside"])), "",
+           "| stratum | value | accuracy | right | wrong | missed | abstained reads | scored share |",
+           "|---|---|---|---|---|---|---|---|"]
+    for name in sorted(c["strata"]):
+        for v in sorted(c["strata"][name]):
+            x = c["strata"][name][v]
+            out.append(f"| {name} | {v} | {_kn(x['accuracy'])} | {x['right']} | {x['wrong']} | {x['missed']} | "
+                       f"{x['abstained_reads']} | {_kn(x['scored_share'])} |")
     return out + [""]
 
 
