@@ -1836,21 +1836,25 @@ def test_a_malformed_item_provenance_refuses_the_document(change, field):
 
 # --- K10.7 in the reverse direction (GC29 R2; GC32) ----------------------------------------------
 
-def _with_reading2(path: Path, change) -> Path:
-    """The set at `path`, a private copy, with its reading2/1 sidecar edited by `change` and stored
+def _with_sidecar(path: Path, role: str, change) -> Path:
+    """The set at `path`, a private copy, with its `role` sidecar edited by `change` and stored
     again under the hash of its new bytes; the manifest's artefact entry follows."""
     manifest = _load(path)
-    entry = next(a for a in manifest["artefacts"] if a["role"] == "reading2" and a["status"] == "written")
+    entry = next(a for a in manifest["artefacts"] if a["role"] == role and a["status"] == "written")
     store = path.parent.parent
-    held = store / f"{entry['sha256']}{F._ARTEFACT_SUFFIX['reading2']}"
+    held = store / f"{entry['sha256']}{F._ARTEFACT_SUFFIX[role]}"
     sidecar = _load(held)
     change(sidecar)
     data = F.canonical_json(sidecar).encode("utf-8")
     held.unlink()
     entry.update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
-    (store / f"{entry['sha256']}{F._ARTEFACT_SUFFIX['reading2']}").write_bytes(data)
+    (store / f"{entry['sha256']}{F._ARTEFACT_SUFFIX[role]}").write_bytes(data)
     path.write_text(json.dumps(manifest), encoding="utf-8")
     return path
+
+
+def _with_reading2(path: Path, change) -> Path:
+    return _with_sidecar(path, "reading2", change)
 
 
 #: A reading2/1 word as S1 writes it (`perceive/reading2.py`), top-left px.
@@ -2510,14 +2514,14 @@ def test_the_reader_is_never_registered_and_reading_by_path_names_gc15(tmp_path)
 def test_fact_sets_hold_one_entry_per_emitted_kind_pinned_under_k10_7():
     """GC15's K2.5 twin: `version` and `fact_sets`, one entry per record kind; every item kind's set
     ends with `osd_region` and a cell's does not (GC45 Q3); `page` is `PAGE_FACTS` (GC45 P3, Q4);
-    `reading2_word` is `READING2_WORD_FACTS` (GC45 P3); `page_mark` joins with §3.8."""
+    `reading2_word` is `READING2_WORD_FACTS` (GC45 P3); `page_mark` is `PAGE_MARK_FACTS` (GC15; GC47)."""
     osd = ("osd_region",)
     assert DJ.DoclingJsonAdapter.version == "0.1.0"
     assert DJ.DoclingJsonAdapter.fact_sets == {
         **{kind: facts + osd for kind, facts in DJ.TEXT_FACT_SETS.items()},
         **{kind: facts + osd for kind, facts in DJ.ITEM_FACT_SETS.items()}, "graph_cell": DJ.GRAPH_CELL_FACTS,
         "table": DJ.TABLE_FACTS + osd, "cell": DJ.CELL_FACTS, "picture": DJ.PICTURE_FACTS + osd,
-        "page": DJ.PAGE_FACTS, "reading2_word": DJ.READING2_WORD_FACTS}
+        "page": DJ.PAGE_FACTS, "reading2_word": DJ.READING2_WORD_FACTS, "page_mark": DJ.PAGE_MARK_FACTS}
     assert DJ.READING2_WORD_FACTS == ("block", "par", "line", "word", "text", "conf", "bbox")
     assert set(DJ.DoclingJsonAdapter.fact_sets) <= set(DJ.RECORD_KIND.values()) | set(DJ.OTHER_RECORD_KINDS)
     assert DJ.PAGE_FACTS == (
@@ -3007,15 +3011,15 @@ def _independent_osd_region(box, regions, tau):
 @pytest.mark.parametrize("name", ["docling_scores", "docling_every_label", "docling_tables"])
 def test_osd_region_replays_from_the_boxes_the_tree_holds_on_items_only(built, tmp_path, name):
     """GC45 Q3 (Coord's addition): the fact follows from the leaf boxes and the `osd_regions` boxes
-    as the records hold them; every item part carries it or not by that rule; no cell, page or
-    reading2/1 word carries it."""
+    as the records hold them; every item part carries it or not by that rule; no cell, page,
+    reading2/1 word or page mark carries it."""
     path = built[name] if name == "docling_scores" else _under_failed_osd_and_preoriented(built, name, tmp_path)
     records = _read_all(path)[0]
     failed = {p.locator.page: [r for r in p.facts["osd_regions"] if r["status"] == "failed"] for p in _pages(records)}
     carried = 0
     for record in records:
         leaf = record.locator
-        if record.kind in ("page", "cell", "graph_cell", "reading2_word"):
+        if record.kind in ("page", "cell", "graph_cell", "reading2_word", "page_mark"):
             assert "osd_region" not in record.facts, record.kind
             continue
         expected = _independent_osd_region(leaf.bbox, failed[leaf.page], analyzer_contract.COVERAGE_TAU)
@@ -3298,3 +3302,135 @@ def test_a_bridge_refusal_on_the_flag_names_the_manifest_field(built):
         DJ.perception_bridge(replace(pset, manifest={**pset.manifest, "pre_oriented": 1}), Q, artifact_retained=True)
     assert (caught.value.reason, caught.value.signals) == (
         "perception-schema-unsupported", {"input": "manifest", "field": "pre_oriented"})
+
+
+# --- page marks (draft §3.8; INTERFACES GC15, GC19, GC47) ---------------------------------------
+
+def _marks(records) -> list:
+    return [r for r in records if r.kind == "page_mark"]
+
+
+def test_every_mark_is_a_record_after_the_items_by_page_in_the_sidecars_order(built):
+    """GC47 M1, QM1 on `docling_every_label` (six marks on page 1): one `page_mark` per mark, none
+    merged or dropped, in the sidecar's order, after every item record."""
+    records, _ = _read_all(built["docling_every_label"])
+    sidecar = _sidecar(built["docling_every_label"], "marks")
+    marks = _marks(records)
+    assert [m.locator.mark_id for m in marks] == [m["mark_id"] for p in sidecar["pages"] for m in p["marks"]]
+    assert len(marks) == 6 and {m.facts["kind"] for m in marks} == set(DJ.MARK_FIELDS_BY_KIND)
+    kinds = [r.kind for r in records]
+    assert kinds[-6:] == ["page_mark"] * 6 and "page_mark" not in kinds[:-6]
+
+
+def test_the_items_are_the_same_with_or_without_the_marks(built, tmp_path):
+    """GC47 QM1: the marks only add to the end of the stream."""
+    with_marks = _read_all(built["docling_every_label"])[0]
+    path = _with_sidecar(_copy(built, "docling_every_label", tmp_path), "marks",
+                         lambda sidecar: [p.update(marks=[]) for p in sidecar["pages"]])
+    without = _read_all(path)[0]
+    assert [r for r in with_marks if r.kind != "page_mark"] == [
+        replace(r, conversion=with_marks[0].conversion) for r in without]
+
+
+def test_a_marks_locator_is_its_pages_with_the_leaf_box_and_its_mark_id(built):
+    """GC47 M2: the box from the sidecar's declared origin with S1's `height_pt`, quantized."""
+    pset = _loaded(built, "docling_every_label")
+    pages = DJ.page_records(pset, DJ.traverse(pset.docling), Q)
+    entry = pset.marks["pages"][0]
+    height_pt = pset.manifest["pages"][0]["height_pt"]
+    for record, mark in zip(DJ.page_mark_records(pset, pages, Q), entry["marks"]):
+        leaf, _ = DJ.page_mark_parts(mark, entry["frame"]["origin"], height_pt, Q)
+        assert record.locator == replace(pages[0].locator, bbox=leaf, mark_id=mark["mark_id"])
+        left, top, right, bottom = mark["bbox"]
+        assert leaf == tuple(DJ.quantize(v, Q) for v in (left, height_pt - top, right, height_pt - bottom))
+        assert (record.locator.self_ref, record.locator.part, record.text) == ("", 0, None)
+
+
+def test_a_marks_facts_are_its_kinds_fields_converted_and_never_an_osd_region(built):
+    """GC15, GC19, GC47 M3, QM4: the kind's own fields, `bbox` excepted, `polygon` and `segment`
+    converted, `mark_id` and `confidence` included, the mark's `text` a fact only."""
+    pset = _loaded(built, "docling_every_label")
+    entry = pset.marks["pages"][0]
+    records = DJ.page_mark_records(pset, DJ.page_records(pset, DJ.traverse(pset.docling), Q), Q)
+    for record, mark in zip(records, entry["marks"]):
+        _, facts = DJ.page_mark_parts(mark, entry["frame"]["origin"], pset.manifest["pages"][0]["height_pt"], Q)
+        assert record.facts == facts
+        assert list(record.facts) == [f for f in DJ.mark_fields(mark["kind"]) if f != "bbox"]
+        assert record.facts["mark_id"] == record.locator.mark_id and record.facts["confidence"] == mark["confidence"]
+        assert "osd_region" not in record.facts and record.text is None
+
+
+def test_no_mark_record_without_marks(built):
+    assert _marks(_read_all(built["docling_marks_failed"])[0]) == []
+
+
+def test_a_page_docling_did_not_perceive_keeps_its_marks(tmp_path):
+    """GC47 M1 (GC30 (j)): marks/1 reads every page; the mark sits under its page's record."""
+    path = _page_two_not_perceived(tmp_path)
+    page = _load(path)["pages"][1]
+    stamp = F.stamp_mark(page, (300.0, 400.0))
+    path = _with_sidecar(path, "marks", lambda sidecar: sidecar["pages"][1]["marks"].append(stamp))
+    [mark] = _marks(_read_all(path)[0])
+    assert (mark.locator.page, mark.locator.mark_id) == (2, stamp["mark_id"])
+
+
+def _mark_refusal(built, tmp_path, change) -> tuple[str, dict]:
+    def edit(sidecar):
+        change(sidecar["pages"][0]["marks"])
+    return _refusal(_with_sidecar(_copy(built, "docling_every_label", tmp_path), "marks", edit))
+
+
+def _by_kind(kind: str):
+    def pick(marks):
+        return next(m for m in marks if m["kind"] == kind)
+    return pick
+
+
+@pytest.mark.parametrize("value", ["M1", "A" * 64, "a" * 63, 5, ["a" * 64]])
+def test_a_mark_id_that_is_not_64_hex_is_refused(built, tmp_path, value):
+    """GC47 QM2: S3's recipe is a SHA-256 hex; the reader checks the form, S3's validator the recipe."""
+    assert _mark_refusal(built, tmp_path, lambda marks: marks[0].update(mark_id=value)) == (
+        "perception-schema-unsupported", {"input": "marks", "page": 1, "field": "mark_id", "declared": value})
+
+
+def test_a_mark_id_repeated_in_the_document_is_refused(built, tmp_path):
+    """GC47 QM2: two leaves with one identity never reach the builder."""
+    def repeat(marks):
+        marks[1]["mark_id"] = marks[0]["mark_id"]
+    sidecar = _sidecar(built["docling_every_label"], "marks")
+    assert _mark_refusal(built, tmp_path, repeat) == ("perception-schema-unsupported", {
+        "input": "marks", "page": 1, "field": "mark_id", "declared": sidecar["pages"][0]["marks"][0]["mark_id"]})
+
+
+@pytest.mark.parametrize(("kind", "name", "value"), [
+    ("stamp", "bbox", [1.0, 2.0, 3.0]), ("stamp", "bbox", [10.0, 0.0, 5.0, 10.0]),
+    ("stamp", "bbox", [0.0, 10.0, 5.0, 0.0]), ("stamp", "bbox", [0.0, 0.0, None, 10.0]),
+    ("stamp", "bbox", "0 0 5 10"), ("stamp", "bbox", [0.0, 0.0, True, 10.0]),
+    ("stamp", "polygon", [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]), ("stamp", "polygon", [[0.0, 0.0, 0.0]] * 4),
+    ("stamp", "polygon", [[0.0, "1"]] * 4), ("stamp", "polygon", "square"),
+    ("strike_through", "segment", [350.0, 452.0, 500.0]), ("strike_through", "segment", [350.0, 452.0, 500.0, "x"])])
+def test_a_marks_coordinates_the_reader_cannot_convert_are_refused(built, tmp_path, kind, name, value):
+    """GC47 QM3 (GC29 (3)): no unnamed `GeometryError` reaches the caller."""
+    assert _mark_refusal(built, tmp_path, lambda marks: _by_kind(kind)(marks).update({name: value})) == (
+        "perception-schema-unsupported", {"input": "marks", "page": 1, "field": name, "declared": value})
+
+
+def test_a_bottom_left_frame_orders_the_box_the_other_way_and_gives_the_same_leaf(built, tmp_path):
+    """GC47 QM3: the order follows the page's declared origin; the leaf is the same box."""
+    height_pt = _load(built["docling_every_label"])["pages"][0]["height_pt"]
+    def flip(sidecar):
+        page = sidecar["pages"][0]
+        page["frame"]["origin"] = "bottom-left"
+        for mark in page["marks"]:
+            left, top, right, bottom = mark["bbox"]
+            mark["bbox"] = [left, height_pt - top, right, height_pt - bottom]
+            mark["polygon"] = [[x, height_pt - y] for x, y in mark["polygon"]]
+            if "segment" in mark:
+                x1, y1, x2, y2 = mark["segment"]
+                mark["segment"] = [x1, height_pt - y1, x2, height_pt - y2]
+    before = _marks(_read_all(built["docling_every_label"])[0])
+    after = _marks(_read_all(_with_sidecar(_copy(built, "docling_every_label", tmp_path), "marks", flip))[0])
+    assert [m.locator.bbox for m in after] == [m.locator.bbox for m in before]
+    def unflipped(sidecar):
+        sidecar["pages"][0]["frame"]["origin"] = "bottom-left"
+    assert _refusal(_with_sidecar(_copy(built, "docling_every_label", tmp_path / "b"), "marks", unflipped))[1]["field"] == "bbox"

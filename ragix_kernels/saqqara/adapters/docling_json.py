@@ -17,10 +17,9 @@ refusals (draft §3.1); the closed key table of the Docling JSON, generated from
 docling-core; the bridge from the perception manifest; the traversal and the records of text,
 key-value, form, field, table and picture items; the page records, with their facts and the
 item fact `osd_region` (draft §3.7, INTERFACES GC45); the second reading's words, as
-`reading2_word` records (draft §3.11; GC45 P3); and the reader's entry, `DoclingJsonAdapter`,
-which the kernel's route constructs (INTERFACES GC15, GC42). The page marks' records come in a
-later slice. "Workspace run R<n>" cites a
-G2 measurement kept in the workspace (`base/WP_SCAN/G2_prep/S2_docling_roundtrip/`), not in the
+`reading2_word` records (draft §3.11; GC45 P3); the page marks, as `page_mark` records (draft
+§3.8; INTERFACES GC47); and the reader's entry, `DoclingJsonAdapter`, which the kernel's route
+constructs (INTERFACES GC15, GC42). "Workspace run R<n>" cites a G2 measurement kept in the workspace (`base/WP_SCAN/G2_prep/S2_docling_roundtrip/`), not in the
 repository.
 """
 
@@ -29,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -204,6 +204,35 @@ def check_mark(mark: Mapping[str, Any], page: int | None) -> None:
     for name in COLOUR_KEYS:
         if name not in colour:
             refuse("perception-schema-unsupported", f"colour.{name}", None)
+
+
+#: A mark's id: S3's recipe, a SHA-256 hex (S3 v0.7.2 §2.1), which the reader checks for form only,
+#: since recomputing it needs the raster's `pixel_sha256` (S3's validator does; INTERFACES GC47 QM2).
+MARK_ID = re.compile(r"[0-9a-f]{64}")
+
+
+def check_mark_values(mark: Mapping[str, Any], page: int | None, frame_origin: str) -> None:
+    """The values of a mark the reader computes on, after `check_mark` (INTERFACES GC47 QM2, QM3):
+    `mark_id` a 64-hex str, which the leaf carries; `bbox` four finite numbers, left ≤ right and
+    ordered for the page's declared origin (top ≤ bottom in a top-left frame, bottom ≤ top in a
+    bottom-left one; GC29 (3)); `polygon` four [x, y] pairs of finite numbers (FREEZE_S3 :15);
+    a strike's `segment` four finite numbers. Otherwise `perception-schema-unsupported` {input:
+    marks, page, field, declared}, so that no unnamed `GeometryError` or `LocatorError` reaches the
+    caller. The page's `frame.origin` has passed `check_sidecar_frames`."""
+    def four(value: object) -> bool:
+        return isinstance(value, list) and len(value) == 4 and all(_number(v) for v in value)
+    box, polygon = mark["bbox"], mark["polygon"]
+    down = SIDECAR_ORIGINS[frame_origin] == "TOPLEFT"
+    checks = [("mark_id", isinstance(mark["mark_id"], str) and bool(MARK_ID.fullmatch(mark["mark_id"]))),
+              ("bbox", four(box) and box[0] <= box[2] and (box[1] <= box[3] if down else box[3] <= box[1])),
+              ("polygon", isinstance(polygon, list) and len(polygon) == 4
+               and all(isinstance(p, list) and len(p) == 2 and all(_number(v) for v in p) for p in polygon))]
+    if "segment" in mark:
+        checks.append(("segment", four(mark["segment"])))
+    for name, ok in checks:
+        if not ok:
+            raise PerceptionRefused("perception-schema-unsupported", input="marks", page=page, field=name,
+                                    declared=mark[name])
 
 
 #: An `undecided[]` entry of a marks/1 page (S3 v0.6 §2.2; GC31 (1)): exactly these eight fields,
@@ -444,9 +473,15 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
         for entry in texts["reading2"]["pages"]:
             check_reading2_page(entry, int(entry["page"]))
     if texts.get("marks") is not None:
+        seen: set[str] = set()                        # GC47 QM2: one leaf identity per mark
         for entry in texts["marks"]["pages"]:
             for mark in entry.get("marks", ()):
                 check_mark(mark, int(entry["page"]))
+                check_mark_values(mark, int(entry["page"]), entry["frame"]["origin"])
+                if mark["mark_id"] in seen:
+                    raise PerceptionRefused("perception-schema-unsupported", input="marks",
+                                            page=int(entry["page"]), field="mark_id", declared=mark["mark_id"])
+                seen.add(mark["mark_id"])
             for index, candidate in enumerate(entry.get("undecided", ())):
                 check_undecided(candidate, int(entry["page"]), index)
     for number, page in pages.items():
@@ -2250,12 +2285,33 @@ def reading2_word_records(pset: PerceivedSet, pages: Sequence[Mastaba], q: float
     return out
 
 
+def page_mark_records(pset: PerceivedSet, pages: Sequence[Mastaba], q: float) -> list[Mastaba]:
+    """One `page_mark` record per mark of each marks/1 page, every mark, none merged or dropped, by
+    page, in the sidecar's order (draft §3.8; INTERFACES GC47 M1). Its locator is its page record's
+    with the leaf box and `mark_id` (M2); its facts are `page_mark_parts`' (GC15, GC19; M3), and
+    `text` stays None, the mark's `text` being a fact (QM4). None when marks/1 is not written."""
+    if pset.marks is None:
+        return []
+    locators = {page.locator.page: page.locator for page in pages}
+    heights = {entry["page"]: entry["height_pt"] for entry in pset.manifest["pages"]}
+    out = []
+    for entry in sorted(pset.marks["pages"], key=lambda e: int(e["page"])):
+        number = int(entry["page"])
+        for mark in entry.get("marks", ()):
+            leaf, facts = page_mark_parts(mark, entry["frame"]["origin"], float(heights[number]), q)
+            locator = replace(locators[number], bbox=leaf, mark_id=mark["mark_id"])
+            out.append(Mastaba(kind="page_mark", locator=locator, facts=facts))
+    return out
+
+
 def perceived_records(pset: PerceivedSet, walk: Traversal, q: float) -> list[Mastaba]:
     """Every record of a perceived document: the page records in page order, then the reading2/1
     words by page, then the items in reading order (`read_records`), each part under a failed OSD
-    region with its `osd_region`."""
+    region with its `osd_region`, then the page marks by page (INTERFACES GC47 QM1: a mark's node
+    goes under its page container, and the items stay as they are whether marks/1 is written)."""
     pages = page_records(pset, walk, q)
-    return pages + reading2_word_records(pset, pages, q) + with_osd_region(pages, read_records(pset, walk, q))
+    return (pages + reading2_word_records(pset, pages, q) + with_osd_region(pages, read_records(pset, walk, q))
+            + page_mark_records(pset, pages, q))
 
 
 # --- the reader's entry (INTERFACES GC15, GC42) -------------------------------------------------
@@ -2267,12 +2323,13 @@ SKIP_REASONS = ("unmapped-label", "orphan-item", "item-without-provenance", "bbo
                 "image-size-not-whole", "page-not-perceived", "furniture-root-used", "deprecated-annotations")
 
 #: The facts of each record kind the reader emits, one entry per kind (K10.7; GC15's K2.5 twin).
-#: Every item kind's set ends with `osd_region` (GC45 Q3); a cell's and a word's do not.
-#: `page_mark` joins when the page marks are read (draft §3.8).
+#: Every item kind's set ends with `osd_region` (GC45 Q3); a cell's, a word's and a mark's do not.
+#: A `page_mark` carries its own kind's fields of the union (GC15; GC47 M3).
 FACT_SETS: dict[str, tuple[str, ...]] = {
     **{kind: facts + ("osd_region",) for kind, facts in {**TEXT_FACT_SETS, **ITEM_FACT_SETS}.items()},
     "graph_cell": GRAPH_CELL_FACTS, "table": TABLE_FACTS + ("osd_region",), "cell": CELL_FACTS,
-    "picture": PICTURE_FACTS + ("osd_region",), "page": PAGE_FACTS, "reading2_word": READING2_WORD_FACTS}
+    "picture": PICTURE_FACTS + ("osd_region",), "page": PAGE_FACTS, "reading2_word": READING2_WORD_FACTS,
+    "page_mark": PAGE_MARK_FACTS}
 
 
 class DoclingJsonAdapter(Adapter):
@@ -2301,8 +2358,8 @@ class DoclingJsonAdapter(Adapter):
     def read_perceived(self, manifest_path: Path | str | None, source_sha256: str, *,
                        quantum: float = 0.01, artifact_retained: bool) -> Iterator[Mastaba]:
         """The records of the scan whose bytes hash to `source_sha256`, read from S1's manifest
-        at `manifest_path`: the pages, the reading2/1 words, then the items in reading order
-        (`perceived_records`).
+        at `manifest_path`: the pages, the reading2/1 words, the items in reading order, then the
+        page marks (`perceived_records`).
         `quantum` is the grid of every coordinate; `artifact_retained` is the kernel's
         (FREEZE_S2 :9)."""
         self.skips = {}
