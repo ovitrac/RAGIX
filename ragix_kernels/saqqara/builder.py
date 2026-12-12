@@ -135,7 +135,8 @@ FORMAT_PLANS: dict[str, FormatPlan] = {
     # A perceived scan, read from S1's Docling JSON and its sidecars (WP-SCAN draft §3.3;
     # INTERFACES GC16, GC48). The record kind is Docling's label; the plan names its node.
     # Pages and tables open containers at the root; every other node sits under its page,
-    # and a cell under its table. The reading2/1 words are page facts, not nodes.
+    # and a cell under its table. The reading2/1 words are page facts, not nodes, and the
+    # `perception_meta` record joins the bridge in `tree.meta.perception` (GC49 T6).
     "docling": FormatPlan(
         format="docling",
         containers={"page": "page", "table": "table"},
@@ -154,7 +155,7 @@ FORMAT_PLANS: dict[str, FormatPlan] = {
             "graph_cell": "field",
             "picture": "figure", "cell": "cell", "page_mark": "page_mark",
         },
-        attach=frozenset({"reading2_word"}),
+        attach=frozenset({"reading2_word", "perception_meta"}),
         origin="inferred",
         confidence=PERCEIVED_CONFIDENCE,
         confidence_facts={"page_mark": "confidence"},
@@ -319,6 +320,13 @@ class Builder:
                     continue
                 container.facts.setdefault("drawings", []).append(
                     dict(observation.facts))
+                attached += 1
+                continue
+
+            if kind == "perception_meta" and "perception_meta" in plan.attach:
+                # What S1 says of its sidecars beside the bridge (WP-SCAN FREEZE_S2 :37): the
+                # marks pass's status, and the second reading's engine when it was written.
+                meta.setdefault(plan.bridge_meta, {}).update(observation.facts)
                 attached += 1
                 continue
 

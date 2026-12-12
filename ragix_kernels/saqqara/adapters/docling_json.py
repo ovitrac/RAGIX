@@ -18,7 +18,7 @@ docling-core; the bridge from the perception manifest; the traversal and the rec
 key-value, form, field, table and picture items; the page records, with their facts and the
 item fact `osd_region` (draft §3.7, INTERFACES GC45); the second reading's words, as
 `reading2_word` records (draft §3.11; GC45 P3); the page marks, as `page_mark` records (draft
-§3.8; INTERFACES GC47); and the reader's entry, `DoclingJsonAdapter`, which the kernel's route
+§3.8; INTERFACES GC47); the `perception_meta` record (GC49); and the reader's entry, `DoclingJsonAdapter`, which the kernel's route
 constructs (INTERFACES GC15, GC42). "Workspace run R<n>" cites a G2 measurement kept in the workspace (`base/WP_SCAN/G2_prep/S2_docling_roundtrip/`), not in the
 repository.
 """
@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from ..analyzers.contract import COVERAGE_TAU
-from ..model import LocatorError, PerceivedLocator, PerceptionLocator
+from ..model import DocumentLocator, LocatorError, PerceivedLocator, PerceptionLocator
 from .contract import FIGURE_FACTS, Adapter, Mastaba
 
 #: The leaf convention (G1 ruling, option A): Docling's name and value.
@@ -449,6 +449,8 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
     for role in ("docling", "confidence"):
         if role not in written:
             raise PerceptionRefused("perception-absent", upstream=manifest.get("status"))
+    for role in ("reading2", "marks"):
+        check_sidecar_entry(manifest, role)
     texts: dict[str, Any] = {}
     for role, entry in written.items():
         if role not in ARTEFACT_SUFFIX:
@@ -495,6 +497,8 @@ def load_perceived_set(manifest_path: Path | str | None, source_sha256: str) -> 
         if sidecar.get("source_sha256") != source_sha256:
             raise PerceptionRefused("perception-hash-mismatch", input=role, field="source_sha256",
                                     declared=sidecar.get("source_sha256"), expected=source_sha256)
+        if role == "reading2":
+            check_reading2_meta(sidecar)
         check_sidecar_frames(role, sidecar, pages)
     if texts.get("reading2") is not None:
         for entry in texts["reading2"]["pages"]:
@@ -578,6 +582,74 @@ def refused_bridge_fields(error: LocatorError) -> tuple[str, ...]:
     if not text.startswith(_LOCATOR_REFUSAL):
         return ()
     return tuple(name.strip() for name in text[len(_LOCATOR_REFUSAL):].split(",") if name.strip())
+
+
+#: The per-artefact status of a sidecar and the reasons each non-written status takes (INTERFACES
+#: F9, §5.2; S1 `perceive/runner.py`). A written entry has no `reason`.
+ARTEFACT_STATUSES = {"written": (), "failed": ("library-error", "invalid-output"),
+                     "not-run": ("disabled", "component-missing")}
+
+
+def check_sidecar_entry(manifest: Mapping[str, Any], role: str) -> Mapping[str, Any]:
+    """The manifest's entry for the `reading2` or `marks` sidecar, checked (INTERFACES GC49 T7,
+    QS12): present, since S1 lists both in every manifest it does not refuse; `status` one of F9's
+    three; `reason` one of that status's, and absent when `written`. Otherwise
+    `perception-schema-unsupported` {input: manifest, field `artefacts[role=<role>]`, `.status` or
+    `.reason`, declared}. `.detail` is S1's and not read."""
+    at = f"artefacts[role={role}]"
+    entries = [a for a in manifest.get("artefacts", ()) if isinstance(a, Mapping) and a.get("role") == role]
+    if not entries:
+        raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=at)
+    entry = entries[-1]
+    status = entry.get("status")
+    if status not in ARTEFACT_STATUSES:
+        raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=f"{at}.status",
+                                declared=status)
+    reasons = ARTEFACT_STATUSES[status]
+    if (entry.get("reason") not in reasons) if reasons else ("reason" in entry):
+        raise PerceptionRefused("perception-schema-unsupported", input="manifest", field=f"{at}.reason",
+                                declared=entry.get("reason"))
+    return entry
+
+
+def check_reading2_meta(sidecar: Mapping[str, Any]) -> None:
+    """The reading2/1 values `tree.meta.perception.reading2` carries (FREEZE_S2 :37, X3; INTERFACES
+    GC49 T6, T7), read from the sidecar's top level: `engine` and `engine_version` non-empty str,
+    `psm` an int ≥ 0, `langs` a non-empty list of non-empty str, `raster.raster_dpi` an int > 0.
+    Otherwise `perception-schema-unsupported` {input: reading2, field, declared}."""
+    raster = sidecar.get("raster")
+    dpi = raster.get("raster_dpi") if isinstance(raster, Mapping) else None
+    langs = sidecar.get("langs")
+    checks = (("engine", isinstance(sidecar.get("engine"), str) and sidecar.get("engine") != ""),
+              ("engine_version", isinstance(sidecar.get("engine_version"), str) and sidecar.get("engine_version") != ""),
+              ("psm", _int(sidecar.get("psm")) and sidecar.get("psm") >= 0),
+              ("langs", isinstance(langs, list) and bool(langs) and all(isinstance(v, str) and v for v in langs)),
+              ("raster", isinstance(raster, Mapping)),
+              ("raster.raster_dpi", _int(dpi) and dpi > 0))
+    for name, ok in checks:
+        if not ok:
+            declared = dpi if name == "raster.raster_dpi" else sidecar.get(name)
+            raise PerceptionRefused("perception-schema-unsupported", input="reading2", field=name, declared=declared)
+
+
+#: The facts of the `perception_meta` record, in order (GC49 T6).
+PERCEPTION_META_FACTS = ("marks", "reading2")
+
+
+def perception_meta_record(pset: PerceivedSet) -> Mastaba:
+    """The one `perception_meta` record (INTERFACES GC49 T6, QS9, QS11), last in the stream, which
+    the builder's docling plan attaches into `tree.meta.perception` beside the bridge: `marks` =
+    {`status`, `reason`} from S1's marks entry (`reason` None when `written`), and `reading2` =
+    {`engine`, `engine_version`, `raster_dpi`, `psm`, `langs`} from the reading2/1 sidecar's top
+    level, absent when reading2/1 is not written (as GC45 Q1 rules for the page fact; the bridge's
+    `reading2_sha256` "" says so too). Its locator is the root's leaf."""
+    entry = check_sidecar_entry(pset.manifest, "marks")
+    facts: dict[str, Any] = {"marks": {"status": entry["status"], "reason": entry.get("reason")}}
+    if pset.reading2 is not None:
+        r2 = pset.reading2
+        facts["reading2"] = {"engine": r2["engine"], "engine_version": r2["engine_version"],
+                             "raster_dpi": r2["raster"]["raster_dpi"], "psm": r2["psm"], "langs": list(r2["langs"])}
+    return Mastaba(kind="perception_meta", locator=DocumentLocator(), facts=facts)
 
 
 def check_sidecar_frames(role: str, sidecar: Mapping[str, Any], pages: Mapping[int, Mapping[str, Any]]) -> None:
@@ -1432,10 +1504,10 @@ RECORD_KIND = {**{label: label for label in _SAME}, "marker": "marker_text",
                "picture": "picture", "chart": "picture", "table": "table", "document_index": "table"}
 
 #: Record kinds not named by an item label: a table cell, a key-value or form graph cell
-#: (GC26), a page, a marks/1 mark, a reading2/1 word. The builder's docling plan (slice B, not
-#: yet written) is to attach a `reading2_word` to its page, as `drawing` → `drawings`
-#: (`builder.py:246-262`; GC45 P3); it is never a node.
-OTHER_RECORD_KINDS = ("cell", "graph_cell", "page", "page_mark", "reading2_word")
+#: (GC26), a page, a marks/1 mark, a reading2/1 word, the document's `perception_meta`. The
+#: builder's docling plan attaches a `reading2_word` to its page's `reading2.words` and the
+#: `perception_meta` record into `tree.meta.perception` (GC48 P5, GC49 T6); neither is a node.
+OTHER_RECORD_KINDS = ("cell", "graph_cell", "page", "page_mark", "perception_meta", "reading2_word")
 
 #: `GroupLabel` of the pinned schema. Groups are not records: each member carries `group` and
 #: `groups` (draft §3.3); a group's `name` and `meta` are ignored (GC21 i, GC22 (1)).
@@ -2160,8 +2232,8 @@ OSD_REGION_FIELDS = ("region", "box", "status", "content_rotation", "confidence"
 #: The `reading2` page fact: the reading2/1 page entry's fields the tree keeps (§5.2), `reason`
 #: when the entry has one. `page` is the leaf's; `orientation_ref` is dropped, a copy of the page's
 #: `orientation` (FREEZE_S1 :63; GC45 Q5). A `read` page adds `words: []`: its words are
-#: `reading2_word` records, which the builder's docling plan (slice B) is to attach there
-#: (GC45 P3; FREEZE_S2 :32).
+#: `reading2_word` records, which the builder's docling plan attaches there (GC45 P3, GC48 P5;
+#: FREEZE_S2 :32).
 READING2_PAGE_FIELDS = ("status", "reason", "frame", "tsv_sha256")
 #: The `page_marks` page fact: the marks/1 page entry without `marks[]` and `page` (FREEZE_S2 :32).
 PAGE_MARKS_FIELDS = ("frame", "undecided", "examined", "refusals")
@@ -2336,10 +2408,11 @@ def perceived_records(pset: PerceivedSet, walk: Traversal, q: float) -> list[Mas
     """Every record of a perceived document: the page records in page order, then the reading2/1
     words by page, then the items in reading order (`read_records`), each part under a failed OSD
     region with its `osd_region`, then the page marks by page (INTERFACES GC47 QM1: a mark's node
-    goes under its page container, and the items stay as they are whether marks/1 is written)."""
+    goes under its page container, and the items stay as they are whether marks/1 is written),
+    then the one `perception_meta` record (GC49 T6), so that every record before it stays as it is."""
     pages = page_records(pset, walk, q)
     return (pages + reading2_word_records(pset, pages, q) + with_osd_region(pages, read_records(pset, walk, q))
-            + page_mark_records(pset, pages, q))
+            + page_mark_records(pset, pages, q) + [perception_meta_record(pset)])
 
 
 # --- the reader's entry (INTERFACES GC15, GC42) -------------------------------------------------
@@ -2352,12 +2425,13 @@ SKIP_REASONS = ("unmapped-label", "orphan-item", "item-without-provenance", "bbo
 
 #: The facts of each record kind the reader emits, one entry per kind (K10.7; GC15's K2.5 twin).
 #: Every item kind's set ends with `osd_region` (GC45 Q3); a cell's, a word's and a mark's do not.
-#: A `page_mark` carries its own kind's fields of the union (GC15; GC47 M3).
+#: A `page_mark` carries its own kind's fields of the union (GC15; GC47 M3); `perception_meta`
+#: carries `reading2` only when reading2/1 is written (GC49 QS11).
 FACT_SETS: dict[str, tuple[str, ...]] = {
     **{kind: facts + ("osd_region",) for kind, facts in {**TEXT_FACT_SETS, **ITEM_FACT_SETS}.items()},
     "graph_cell": GRAPH_CELL_FACTS, "table": TABLE_FACTS + ("osd_region",), "cell": CELL_FACTS,
     "picture": PICTURE_FACTS + ("osd_region",), "page": PAGE_FACTS, "reading2_word": READING2_WORD_FACTS,
-    "page_mark": PAGE_MARK_FACTS}
+    "page_mark": PAGE_MARK_FACTS, "perception_meta": PERCEPTION_META_FACTS}
 
 
 class DoclingJsonAdapter(Adapter):

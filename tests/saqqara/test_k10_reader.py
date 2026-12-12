@@ -2521,7 +2521,9 @@ def test_fact_sets_hold_one_entry_per_emitted_kind_pinned_under_k10_7():
         **{kind: facts + osd for kind, facts in DJ.TEXT_FACT_SETS.items()},
         **{kind: facts + osd for kind, facts in DJ.ITEM_FACT_SETS.items()}, "graph_cell": DJ.GRAPH_CELL_FACTS,
         "table": DJ.TABLE_FACTS + osd, "cell": DJ.CELL_FACTS, "picture": DJ.PICTURE_FACTS + osd,
-        "page": DJ.PAGE_FACTS, "reading2_word": DJ.READING2_WORD_FACTS, "page_mark": DJ.PAGE_MARK_FACTS}
+        "page": DJ.PAGE_FACTS, "reading2_word": DJ.READING2_WORD_FACTS, "page_mark": DJ.PAGE_MARK_FACTS,
+        "perception_meta": DJ.PERCEPTION_META_FACTS}
+    assert DJ.PERCEPTION_META_FACTS == ("marks", "reading2")
     assert DJ.READING2_WORD_FACTS == ("block", "par", "line", "word", "text", "conf", "bbox")
     assert set(DJ.DoclingJsonAdapter.fact_sets) <= set(DJ.RECORD_KIND.values()) | set(DJ.OTHER_RECORD_KINDS)
     assert DJ.PAGE_FACTS == (
@@ -2580,7 +2582,7 @@ def test_artifact_retained_is_keyword_only_with_no_default_and_quantum_reaches_e
     assert {(r.conversion.quantum, r.conversion.artifact_retained) for r in records} == {(Q, False)}
     coarse = list(reader.read_perceived(path, _source_sha(path), quantum=0.5, artifact_retained=False))
     assert {r.conversion.quantum for r in coarse} == {0.5} and len(coarse) == len(records)
-    boxes = [v for r in coarse if r.locator.bbox for v in r.locator.bbox]
+    boxes = [v for r in coarse if getattr(r.locator, "bbox", None) for v in r.locator.bbox]
     assert boxes and all(float(v * 2).is_integer() for v in boxes)
 
 
@@ -3019,7 +3021,7 @@ def test_osd_region_replays_from_the_boxes_the_tree_holds_on_items_only(built, t
     carried = 0
     for record in records:
         leaf = record.locator
-        if record.kind in ("page", "cell", "graph_cell", "reading2_word", "page_mark"):
+        if record.kind in ("page", "cell", "graph_cell", "reading2_word", "page_mark", "perception_meta"):
             assert "osd_region" not in record.facts, record.kind
             continue
         expected = _independent_osd_region(leaf.bbox, failed[leaf.page], analyzer_contract.COVERAGE_TAU)
@@ -3319,7 +3321,7 @@ def test_every_mark_is_a_record_after_the_items_by_page_in_the_sidecars_order(bu
     assert [m.locator.mark_id for m in marks] == [m["mark_id"] for p in sidecar["pages"] for m in p["marks"]]
     assert len(marks) == 6 and {m.facts["kind"] for m in marks} == set(DJ.MARK_FIELDS_BY_KIND)
     kinds = [r.kind for r in records]
-    assert kinds[-6:] == ["page_mark"] * 6 and "page_mark" not in kinds[:-6]
+    assert kinds[-7:] == ["page_mark"] * 6 + ["perception_meta"] and "page_mark" not in kinds[:-7]
 
 
 def test_the_items_are_the_same_with_or_without_the_marks(built, tmp_path):
@@ -3483,11 +3485,11 @@ def _parents(tree) -> dict:
 
 
 def test_the_docling_plan_names_a_node_kind_for_every_record_kind_the_reader_emits():
-    """GC48 P1 (draft §3.3): 2 containers, 29 node kinds and 1 attached kind are the reader's 32
-    `FACT_SETS` keys, so no record kind reaches the builder unmapped."""
+    """GC48 P1 (draft §3.3), GC49 T6: 2 containers, 29 node kinds and 2 attached kinds are the
+    reader's 33 `FACT_SETS` keys, so no record kind reaches the builder unmapped."""
     kinds = [*PLAN.containers, *PLAN.node_kinds, *PLAN.attach]
-    assert (len(PLAN.containers), len(PLAN.node_kinds), len(PLAN.attach)) == (2, 29, 1)
-    assert len(kinds) == len(set(kinds)) == 32 and set(kinds) == set(DJ.FACT_SETS)
+    assert (len(PLAN.containers), len(PLAN.node_kinds), len(PLAN.attach)) == (2, 29, 2)
+    assert len(kinds) == len(set(kinds)) == 33 and set(kinds) == set(DJ.FACT_SETS)
     by_node: dict[str, set] = {}
     for record_kind, node_kind in {**PLAN.containers, **PLAN.node_kinds}.items():
         by_node.setdefault(node_kind, set()).add(record_kind)
@@ -3500,7 +3502,7 @@ def test_the_docling_plan_names_a_node_kind_for_every_record_kind_the_reader_emi
         "marker": {"checkbox_selected", "checkbox_unselected"},
         "field": {"empty_value", "field_key", "field_hint", "field_heading", "field_value",
                   "field_region", "field_item", "key_value_region", "form", "graph_cell"}}
-    assert PLAN.attach == {"reading2_word"} and PLAN.container_key == "docling_key"
+    assert PLAN.attach == {"reading2_word", "perception_meta"} and PLAN.container_key == "docling_key"
     assert (PLAN.origin, PLAN.confidence, PLAN.confidence_facts, PLAN.bridge_meta) == (
         "inferred", PERCEIVED_CONFIDENCE, {"page_mark": "confidence"}, "perception")
     assert PERCEIVED_CONFIDENCE == 0.5
@@ -3534,12 +3536,13 @@ def test_a_native_tree_holds_only_read_nodes_and_no_perception_meta(tmp_path, fi
 
 @pytest.mark.parametrize("name", LOADABLE)
 def test_every_loadable_set_builds_and_reconciles_with_nothing_dropped(built, name):
-    """K10.8 (GC48): every record is a node, or a word attached to its page."""
+    """K10.8 (GC48, GC49 T6): every record is a node, a word attached to its page, or the one
+    `perception_meta` attached into the meta."""
     records, result = _tree_of(built[name])
-    words = sum(r.kind == "reading2_word" for r in records)
+    attached = sum(r.kind in ("reading2_word", "perception_meta") for r in records)
     assert result.reconciles and result.trace["dropped"] == 0
     assert (result.trace["observations"], result.trace["nodes"], result.trace["attached"]) == (
-        len(records), len(records) - words, words)
+        len(records), len(records) - attached, attached)
     assert result.trace["format"] == "docling"
 
 
@@ -3554,7 +3557,8 @@ def test_one_bridge_first_in_every_chain_and_copied_to_meta_perception(built, na
     for node in tree.walk():
         assert node.provenance.chain[0] == bridge and len(node.provenance.chain) == 2
         assert (node.provenance.source_sha256, node.provenance.source_format) == (bridge.source_sha256, "docling")
-    assert tree.meta["perception"] == bridge.to_dict() and "conversion" not in tree.meta
+    assert tree.meta["perception"] == {**bridge.to_dict(), **records[-1].facts} and "conversion" not in tree.meta
+    assert records[-1].kind == "perception_meta" and set(records[-1].facts).isdisjoint(bridge.to_dict())
 
 
 def test_the_docling_plan_builds_only_with_one_bridge(built):
@@ -3655,8 +3659,8 @@ def test_pages_then_tables_at_the_root_items_under_their_page_cells_under_their_
 def test_each_node_has_its_record_kinds_node_kind(built, name):
     """GC48 P1: every node built from a record, by its leaf, has the plan's kind for the record's."""
     records, result = _tree_of(built[name])
-    by_leaf = {r.locator: r.kind for r in records if r.kind != "reading2_word"}
-    assert len(by_leaf) == sum(r.kind != "reading2_word" for r in records)
+    by_leaf = {r.locator: r.kind for r in records if r.kind not in PLAN.attach}
+    assert len(by_leaf) == sum(r.kind not in PLAN.attach for r in records)
     mapping = {**PLAN.containers, **PLAN.node_kinds}
     nodes = [n for n in result.tree.walk() if n is not result.tree.root]
     assert len(nodes) == len(by_leaf)
@@ -3679,3 +3683,181 @@ def test_a_mark_confidence_no_inferred_node_may_hold_is_refused(built, tmp_path,
     """GC48 P8 (model.py:701-715): strictly between 0 and 1, a number, not a bool."""
     assert _mark_refusal(built, tmp_path, lambda marks: marks[0].update(confidence=value)) == (
         "perception-schema-unsupported", {"input": "marks", "page": 1, "field": "confidence", "declared": value})
+
+
+# --- the perception tree source and tree.meta.perception (draft §3.10; INTERFACES GC49) --------
+
+PERCEPTION_SOURCE = analyzer_contract.TREE_ABSTENTION_SOURCES["saqqara.perception"]
+
+
+def _abstained(path) -> list:
+    return PERCEPTION_SOURCE(_tree_of(path)[1].tree.to_dict())
+
+
+def _with_entry(role: str, change):
+    def edit(manifest):
+        change(next(a for a in manifest["artefacts"] if a["role"] == role))
+    return edit
+
+
+def _two_pages(tmp_path, **statuses):
+    doc = F.docling_doc([F.A4, F.A4], texts=[{"label": "text", "orig": "Page one", "bbox": FIRST}])
+    return F.write_perceived_set(tmp_path / "two_pages", doc, artefact_status=statuses)
+
+
+def test_the_source_is_registered_under_its_owner_beside_the_text_layer():
+    """FREEZE_S2 :43-44 (option (i)): the key names the function's owner."""
+    assert list(analyzer_contract.TREE_ABSTENTION_SOURCES) == ["saqqara.text_layer", "saqqara.perception"]
+
+
+def test_marks_not_run_is_one_record_per_document_under_page_marks(built):
+    """K10.13 (A5, D10; GC49 T2): S1's cause in the signals, counted once per page; no refusal,
+    `marks_sha256` "", the reader's records as they are."""
+    records, result = _tree_of(built["docling_marks_failed"])
+    assert records and records[0].conversion.marks_sha256 == ""
+    assert result.tree.meta["perception"]["marks"] == {"status": "failed", "reason": "invalid-output"}
+    assert PERCEPTION_SOURCE(result.tree.to_dict()) == [{
+        "analyzer": "saqqara.page_marks", "locator": {"artefact": "marks/1"}, "reason": "marks-not-run",
+        "signals": {"status": "failed", "reason": "invalid-output"}, "count": 1}]
+
+
+def test_marks_not_run_counts_every_page_and_names_a_pass_never_run(tmp_path):
+    [record] = _abstained(_two_pages(tmp_path, marks={"status": "not-run", "reason": "disabled"}))
+    assert (record["count"], record["signals"]) == (2, {"status": "not-run", "reason": "disabled"})
+
+
+def test_written_marks_give_no_record(built):
+    for name in ("docling_minimal", "docling_full_set", "docling_every_label"):
+        assert all(r["reason"] != "marks-not-run" for r in _abstained(built[name]))
+
+
+def test_orientation_unresolved_is_one_record_per_failed_region_with_its_items(built):
+    """K10.13 (draft :475; GC49 T3, QS10): the region's entry without `region` and `status`, and
+    the {`self_ref`, `part`} of each node under it on its page; an `ok` region gives none."""
+    records, result = _tree_of(built["docling_scores"])
+    [page] = [r for r in _pages(records) if r.locator.page == 1]
+    [failed] = [r for r in page.facts["osd_regions"] if r["status"] == "failed"]
+    assert any(r["status"] == "ok" for r in page.facts["osd_regions"])
+    items = [{"self_ref": r.locator.self_ref, "part": r.locator.part} for r in records
+             if r.facts.get("osd_region") == failed["region"] and r.locator.page == 1]
+    assert items
+    assert PERCEPTION_SOURCE(result.tree.to_dict()) == [{
+        "analyzer": "saqqara.perception", "locator": {"page": 1, "region": failed["region"]},
+        "reason": "orientation-unresolved",
+        "signals": {**{k: v for k, v in failed.items() if k not in ("region", "status")}, "items": items},
+        "count": 1}]
+
+
+def test_table_structure_uncertain_for_no_cell_an_uncovered_or_an_overcovered_position(built):
+    """GC49 T4, QS8: `n_cells` 0, `uncovered` > 0 or `overcovered` > 0; `table_score` not read."""
+    records, result = _tree_of(built["docling_tables"])
+    tables = [r for r in records if r.kind == "table"]
+    expected = [{"analyzer": "saqqara.perception",
+                 "locator": {"page": t.locator.page, "self_ref": t.locator.self_ref},
+                 "reason": "table-structure-uncertain",
+                 "signals": {k: t.facts[k] for k in ("num_rows", "num_cols", "n_cells", "uncovered", "overcovered")},
+                 "count": 1}
+                for t in tables if t.facts["n_cells"] == 0 or t.facts["uncovered"] or t.facts["overcovered"]]
+    assert any(t.facts["overcovered"] and not t.facts["uncovered"] and t.facts["n_cells"] for t in tables)
+    assert 0 < len(expected) < len(tables)
+    assert PERCEPTION_SOURCE(result.tree.to_dict()) == expected
+
+
+def test_the_records_go_by_page_regions_then_tables_then_marks_not_run(built):
+    """GC49 T1: the order, on one tree carrying all three reasons."""
+    tree = _tree_of(built["docling_tables"])[1].tree.to_dict()
+    page = next(n for n in tree["root"]["children"] if n["kind"] == "page")
+    page["facts"]["osd_regions"] = [{"region": 0, "box": [0.0, 10.0, 10.0, 0.0], "status": "failed"}]
+    tree["meta"]["perception"]["marks"] = {"status": "failed", "reason": "library-error"}
+    reasons = [r["reason"] for r in PERCEPTION_SOURCE(tree)]
+    assert reasons[0] == "orientation-unresolved" and reasons[-1] == "marks-not-run"
+    assert set(reasons[1:-1]) == {"table-structure-uncertain"} and len(reasons) > 3
+
+
+@pytest.mark.parametrize(("fixture", "suffix"), [
+    ("mixed_workbook", ".xlsx"), ("docx_two_tier", ".docx"), ("pdf_ink_no_text", ".pdf"),
+    ("slide_deck", ".pptx"), ("markdown_document", ".md")])
+def test_a_native_tree_gets_nothing_from_the_perception_source(tmp_path, fixture, suffix):
+    """K10.27 (GC49 T1): no `meta.perception`, no record; the register's other sources unchanged."""
+    import generators as G
+    from ragix_kernels.saqqara.adapters import adapter_for, read_path
+    path = G.FIXTURES[fixture](tmp_path / f"{fixture}{suffix}")
+    adapter = adapter_for(path)
+    tree = build_tree(read_path(path), str(path), adapter.format, adapter.format, adapter.version).tree.to_dict()
+    assert PERCEPTION_SOURCE(tree) == []
+    assert analyzer_contract.tree_abstention_records(tree) == \
+        analyzer_contract.TREE_ABSTENTION_SOURCES["saqqara.text_layer"](tree)
+
+
+def test_the_register_lists_each_record_with_its_path(built):
+    """The kernel's register (`saqqara_run.py:212-237`) stores the record, never the key."""
+    from ragix_kernels.saqqara.kernels.saqqara_run import SaqqaraKernel
+    tree = _tree_of(built["docling_marks_failed"])[1].tree.to_dict()
+    register = SaqqaraKernel._abstentions([{"path": "scan.pdf", "tree": tree, "traces": {}}])
+    assert register == [{"path": "scan.pdf", **r} for r in PERCEPTION_SOURCE(tree)]
+    assert [r["analyzer"] for r in register] == ["saqqara.page_marks"]
+
+
+def test_the_meta_record_is_last_and_carries_the_marks_status_and_the_second_readings_engine(built):
+    """GC49 T6: `marks` from S1's entry (`reason` None when written); `reading2` from the reading2/1
+    sidecar's top level (the correction to draft :490)."""
+    path = built["docling_full_set"]
+    records, result = _tree_of(path)
+    meta, sidecar = records[-1], _sidecar(path, "reading2")
+    assert (meta.kind, meta.locator) == ("perception_meta", DocumentLocator())
+    assert [r.kind for r in records].count("perception_meta") == 1
+    assert meta.facts == {"marks": {"status": "written", "reason": None},
+                          "reading2": {"engine": sidecar["engine"], "engine_version": sidecar["engine_version"],
+                                       "raster_dpi": sidecar["raster"]["raster_dpi"], "psm": sidecar["psm"],
+                                       "langs": sidecar["langs"]}}
+    assert result.tree.meta["perception"] == {**records[0].conversion.to_dict(), **meta.facts}
+
+
+def test_meta_perception_has_no_reading2_when_reading2_is_not_written(tmp_path):
+    """GC49 QS11 (GC45 Q1): absent, not None; the bridge's `reading2_sha256` "" says so too."""
+    records, result = _tree_of(_two_pages(tmp_path, reading2={"status": "failed", "reason": "library-error"}))
+    assert records[-1].facts == {"marks": {"status": "written", "reason": None}}
+    assert "reading2" not in result.tree.meta["perception"] and records[0].conversion.reading2_sha256 == ""
+
+
+@pytest.mark.parametrize("role", ["marks", "reading2"])
+def test_a_manifest_without_a_sidecars_entry_is_refused(built, tmp_path, role):
+    """GC49 QS12: S1 lists both in every manifest it does not refuse (runner.py:567-576, :591-592)."""
+    def drop(manifest):
+        manifest["artefacts"] = [a for a in manifest["artefacts"] if a["role"] != role]
+    assert _refusal(_changed(built, "docling_minimal", tmp_path, drop)) == (
+        "perception-schema-unsupported", {"input": "manifest", "field": f"artefacts[role={role}]"})
+
+
+@pytest.mark.parametrize(("role", "entry", "field", "declared"), [
+    ("marks", {"status": "skipped"}, "status", "skipped"),
+    ("marks", {"status": None}, "status", None),
+    ("marks", {"status": "failed", "reason": "disabled"}, "reason", "disabled"),
+    ("marks", {"status": "not-run"}, "reason", None),
+    ("reading2", {"status": "not-run", "reason": "invalid-output"}, "reason", "invalid-output"),
+    ("reading2", {"status": "written", "reason": "library-error"}, "reason", "library-error")])
+def test_a_sidecar_entry_outside_f9_is_refused(built, tmp_path, role, entry, field, declared):
+    """GC49 T7: F9's three statuses, each with its reasons; a written entry has none."""
+    def change(found):
+        if entry["status"] != "written":
+            for name in ("sha256", "bytes", "schema"):
+                found.pop(name, None)
+        found.update(entry)
+    assert _refusal(_changed(built, "docling_minimal", tmp_path, _with_entry(role, change))) == (
+        "perception-schema-unsupported",
+        {"input": "manifest", "field": f"artefacts[role={role}].{field}", "declared": declared})
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("engine", ""), ("engine", 5), ("engine_version", ""), ("psm", True), ("psm", -1), ("psm", "1"),
+    ("langs", []), ("langs", [""]), ("langs", "fra+eng"), ("raster", None), ("raster.raster_dpi", 0),
+    ("raster.raster_dpi", "300"), ("raster.raster_dpi", 300.0)])
+def test_a_second_reading_whose_engine_values_meta_cannot_carry_is_refused(built, tmp_path, field, value):
+    """GC49 T7: what `tree.meta.perception.reading2` carries, checked at load."""
+    def change(sidecar):
+        if field == "raster.raster_dpi":
+            sidecar["raster"]["raster_dpi"] = value
+        else:
+            sidecar[field] = value
+    path = _with_sidecar(_copy(built, "docling_minimal", tmp_path), "reading2", change)
+    assert _refusal(path) == ("perception-schema-unsupported", {"input": "reading2", "field": field, "declared": value})

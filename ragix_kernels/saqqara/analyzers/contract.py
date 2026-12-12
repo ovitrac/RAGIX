@@ -295,12 +295,85 @@ def _text_layer_abstentions(tree: dict[str, Any]) -> list[dict[str, Any]]:
     return records
 
 
+def _perception_abstentions(tree: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a perceived document's reader recorded and could not resolve, listed from its tree
+    (WP-SCAN draft §3.10; FREEZE_S2 :43-44; INTERFACES GC49). A tree without `meta.perception`
+    gets nothing, so native trees are untouched.
+
+    In order: per page, one `orientation-unresolved` per failed OSD region, whatever Docling's
+    status, with the region's entry (its `region` and `status` aside) and the {`self_ref`, `part`}
+    of every node under it, in tree order (a table carries `osd_region` too, at the root); then
+    one `table-structure-uncertain` per table with no cell, an uncovered or an overcovered grid
+    position (`table_score` is not read); then, when S1's marks artefact is not `written`, one
+    `marks-not-run` for the document, listed under `saqqara.page_marks` (option (i)), counted
+    once per page, with S1's `status` and `reason`. `low-ocr-confidence` waits for its fitted
+    threshold (INTERFACES :175, GC49 QS7).
+    """
+    perception = (tree.get("meta") or {}).get("perception")
+    if not isinstance(perception, dict):
+        return []
+    root = tree.get("root") or {}
+    nodes: list[dict[str, Any]] = []
+
+    def visit(node: dict[str, Any]) -> None:
+        nodes.append(node)
+        for child in node.get("children") or ():
+            visit(child)
+
+    def leaf(node: dict[str, Any]) -> dict[str, Any]:
+        return ((node.get("provenance") or {}).get("chain") or [{}])[-1]
+
+    visit(root)
+    pages = [n for n in root.get("children") or () if n.get("kind") == "page"]
+    records: list[dict[str, Any]] = []
+    for page in pages:
+        number = leaf(page).get("page")
+        for region in (page.get("facts") or {}).get("osd_regions") or ():
+            if region.get("status") != "failed":
+                continue
+            items = [{"self_ref": leaf(n).get("self_ref"), "part": leaf(n).get("part")} for n in nodes
+                     if "osd_region" in (n.get("facts") or {}) and n["facts"]["osd_region"] == region.get("region")
+                     and leaf(n).get("page") == number]
+            records.append({
+                "analyzer": "saqqara.perception",
+                "locator": {"page": number, "region": region.get("region")},
+                "reason": "orientation-unresolved",
+                "signals": {**{k: v for k, v in region.items() if k not in ("region", "status")}, "items": items},
+                "count": 1,
+            })
+    for node in nodes:
+        facts = node.get("facts") or {}
+        if node.get("kind") == "table" and (facts.get("n_cells") == 0 or (facts.get("uncovered") or 0) > 0
+                                            or (facts.get("overcovered") or 0) > 0):
+            records.append({
+                "analyzer": "saqqara.perception",
+                "locator": {"page": leaf(node).get("page"), "self_ref": leaf(node).get("self_ref")},
+                "reason": "table-structure-uncertain",
+                "signals": {name: facts.get(name) for name in ("num_rows", "num_cols", "n_cells", "uncovered",
+                                                               "overcovered")},
+                "count": 1,
+            })
+    marks = perception.get("marks")
+    if isinstance(marks, dict) and marks.get("status") != "written":
+        records.append({
+            "analyzer": "saqqara.page_marks",
+            "locator": {"artefact": "marks/1"},
+            "reason": "marks-not-run",
+            "signals": {"status": marks.get("status"), "reason": marks.get("reason")},
+            "count": len(pages),
+        })
+    return records
+
+
 #: Producers that leave an abstention in the **tree** rather than in a trace. The
 #: register knows both kinds or it is not a register: a reader that declines a page
 #: abstains exactly as an analyzer that declines a block does, and listing only one
-#: of them makes the claim "everything is listed" false in silence.
+#: of them makes the claim "everything is listed" false in silence. A key names the
+#: function's owner; a record's `analyzer` names where the register lists it (WP-SCAN
+#: FREEZE_S2 :44, option (i)).
 TREE_ABSTENTION_SOURCES = {
     "saqqara.text_layer": _text_layer_abstentions,
+    "saqqara.perception": _perception_abstentions,
 }
 
 
