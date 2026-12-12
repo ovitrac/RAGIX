@@ -241,7 +241,7 @@ def test_k3_58_every_format_is_built_through_one_entry_point(built):
 
 
 def test_k3_58_what_differs_between_formats_is_declared_as_data():
-    assert set(FORMAT_PLANS) == {"xlsx", "docx", "pdf", "pptx", "md"}
+    assert set(FORMAT_PLANS) == {"xlsx", "docx", "pdf", "pptx", "md", "docling"}
     for name, plan in FORMAT_PLANS.items():
         assert plan.format == name
         assert plan.containers or plan.node_kinds

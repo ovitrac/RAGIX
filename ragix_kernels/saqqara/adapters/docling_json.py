@@ -216,11 +216,14 @@ def check_mark_values(mark: Mapping[str, Any], page: int | None, frame_origin: s
     `mark_id` a 64-hex str, which the leaf carries; `bbox` four finite numbers, left ≤ right and
     ordered for the page's declared origin (top ≤ bottom in a top-left frame, bottom ≤ top in a
     bottom-left one; GC29 (3)); `polygon` four [x, y] pairs of finite numbers (FREEZE_S3 :15);
-    a strike's `segment` four finite numbers. Otherwise `perception-schema-unsupported` {input:
-    marks, page, field, declared}, so that no unnamed `GeometryError` or `LocatorError` reaches the
-    caller. The page's `frame.origin` has passed `check_sidecar_frames`."""
+    a strike's `segment` four finite numbers; `confidence` a finite number strictly between 0 and
+    1, which the builder makes the node's (GC48 P8: an inferred node may not hold 1.0, and no node
+    holds 0, `model.py:701-715`). Otherwise `perception-schema-unsupported` {input: marks, page,
+    field, declared}, so that no unnamed `GeometryError`, `LocatorError` or `ValueError` reaches
+    the caller. The page's `frame.origin` has passed `check_sidecar_frames`."""
     checks = [("mark_id", isinstance(mark["mark_id"], str) and bool(MARK_ID.fullmatch(mark["mark_id"]))),
-              ("bbox", _sidecar_box(mark["bbox"], frame_origin)), ("polygon", _sidecar_polygon(mark["polygon"]))]
+              ("bbox", _sidecar_box(mark["bbox"], frame_origin)), ("polygon", _sidecar_polygon(mark["polygon"])),
+              ("confidence", _number(mark["confidence"]) and 0 < mark["confidence"] < 1)]
     if "segment" in mark:
         checks.append(("segment", _four_numbers(mark["segment"])))
     for name, ok in checks:
