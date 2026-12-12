@@ -88,6 +88,15 @@ def test_k10_1_a_valid_bridge_is_accepted():
     with_ocr = bridge(ocr_engine="tesseract", ocr_version="5.3.4", ocr_langs=("eng", "fra"))
     assert with_ocr.ocr_langs == ("eng", "fra")
     assert bridge(device="cuda", threads=1, quantum=0.5).device == "cuda"
+    turned = bridge(pre_oriented=True, preoriented_sha256=sha("copy"))       # GC41 (10)
+    assert (turned.pre_oriented, turned.preoriented_sha256) == (True, sha("copy"))
+    assert (bridge().pre_oriented, bridge().preoriented_sha256) == (False, "")
+
+
+def test_k10_1_a_pre_oriented_bridge_needs_the_copys_hash():
+    """GC41 (10), QB1: `preoriented_sha256` is "" exactly when `pre_oriented` is false."""
+    with pytest.raises(LocatorError, match="invalid perception provenance: preoriented_sha256$"):
+        bridge(pre_oriented=True)
 
 
 INVALID = [
@@ -99,6 +108,12 @@ INVALID = [
     ("marks_sha256", "abc"),
     ("reading2_sha256", " " + sha("reading2/1")[1:]),
     ("options_sha256", ""),
+    # pre-orientation (GC41 (10)): a flag, and the copy's hash only with it
+    ("pre_oriented", 1),
+    ("pre_oriented", None),
+    ("pre_oriented", "true"),
+    ("preoriented_sha256", "abc"),
+    ("preoriented_sha256", sha("copy")),
     # an undeclared input format
     ("input_format", "docx"),
     ("input_format", "PDF"),
@@ -170,7 +185,8 @@ def test_k10_1_an_ocr_engine_needs_a_version_and_sorted_languages(overrides):
     bridge(),
     bridge(marks_sha256="", reading2_sha256="", artifact_retained=False),
     bridge(ocr_engine="tesseract", ocr_version="5.3.4", ocr_langs=("eng", "fra")),
-], ids=["no-ocr", "no-sidecars", "ocr"])
+    bridge(pre_oriented=True, preoriented_sha256=sha("copy")),
+], ids=["no-ocr", "no-sidecars", "ocr", "pre-oriented"])
 def test_k10_2_the_bridge_round_trips_equal_and_hashable(loc):
     back = round_trip(loc)
     assert back == loc
@@ -183,7 +199,9 @@ def test_k10_2_the_bridge_round_trips_equal_and_hashable(loc):
 def test_k10_2_key_leaves_out_retention_and_orders_bridges():
     kept, dropped = bridge(artifact_retained=True), bridge(artifact_retained=False)
     assert kept.key() == dropped.key() and kept != dropped
-    assert len(kept.key()) == 19 and None not in kept.key()
+    assert len(kept.key()) == 21 and None not in kept.key()
+    turned = bridge(pre_oriented=True, preoriented_sha256=sha("copy"))
+    assert turned.key() != kept.key() and (True, sha("copy")) == turned.key()[7:9]
     assert sorted([bridge(threads=8), bridge(threads=2)])[0].threads == 2
     with pytest.raises(LocatorError):
         _ = bridge() < PdfLocator(page=1)
@@ -2457,7 +2475,8 @@ def test_a_locator_error_that_names_no_field_refuses_with_field_bridge(built, mo
 
 def test_the_manifest_fields_of_the_bridge_are_the_locators_in_its_check_order():
     order = [f for f in PerceptionLocator.__dataclass_fields__ if f in DJ.MANIFEST_BRIDGE_FIELDS]
-    assert tuple(order) == DJ.MANIFEST_BRIDGE_FIELDS and len(order) == 12
+    assert tuple(order) == DJ.MANIFEST_BRIDGE_FIELDS and len(order) == 13
+    assert "pre_oriented" in order and "preoriented_sha256" not in order    # the copy's hash is checked, not read
     assert DJ.refused_bridge_fields(LocatorError("invalid perception provenance: threads, device")) == (
         "threads", "device")
     assert DJ.refused_bridge_fields(LocatorError("invalid locator")) == ()
@@ -3174,3 +3193,108 @@ def test_a_word_of_zero_width_and_an_empty_text_are_kept_verbatim(built, tmp_pat
                           _first_word(lambda w: w.update(text="", conf=-1.0, bbox=[10, 10, 10, 20])))
     word = _words(_read_all(path)[0])[0]
     assert (word.facts["text"], word.facts["conf"], word.facts["bbox"][0] == word.facts["bbox"][2]) == ("", -1.0, True)
+
+
+# --- the bridge after pre-orientation (INTERFACES GC41 (10); QB1–QB4, Olivier v1.0.85) -----------
+
+#: The bytes of a pre-oriented copy: a PDF to S1, opaque to the reader, which hashes and never parses it.
+COPY = b"%PDF-1.7\n% a pre-oriented copy: hashed, never parsed\n"
+
+
+def _with_copy(path: Path, data: bytes = COPY, *, flag: object = True, store_file: bool = True) -> Path:
+    """The set at `path`, a private copy, as S1 writes it after pre-orientation turned page 1 by
+    180° (`perceive/runner.py`): the copy in the store as `<sha256>.pdf`, its `preoriented`
+    artefact written before the rasters, `pre_oriented` = `flag` in the core (popped for "absent"),
+    and the three page keys on every entry."""
+    manifest = _load(path)
+    digest = hashlib.sha256(data).hexdigest()
+    if store_file:
+        (path.parent.parent / f"{digest}.pdf").write_bytes(data)
+    rasters = [i for i, a in enumerate(manifest["artefacts"]) if a["role"] == "raster"]
+    manifest["artefacts"].insert(rasters[0] if rasters else len(manifest["artefacts"]),
+                                 {"role": "preoriented", "status": "written", "sha256": digest, "bytes": len(data)})
+    _preoriented(manifest)
+    manifest["pages"][0].update(pre_rotation=180, word_order_rotation=180, word_order_check="agree")
+    if flag == "absent":
+        del manifest["pre_oriented"]
+    else:
+        manifest["pre_oriented"] = flag
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+def test_a_pre_oriented_set_gives_every_record_a_bridge_with_its_flag_and_the_copys_hash(built, tmp_path):
+    """QB1, QB2: the copy is hashed, never parsed (`COPY` is no JSON); its hash and the core's flag
+    reach the bridge, which every record carries (GC42 Q4) and which round-trips (K10.2)."""
+    path = _with_copy(_copy(built, "docling_full_set", tmp_path))
+    records, _ = _read_all(path)
+    digest = hashlib.sha256(COPY).hexdigest()
+    bridges = {r.conversion for r in records}
+    assert len(bridges) == 1
+    [bridge] = bridges
+    assert (bridge.pre_oriented, bridge.preoriented_sha256) == (True, digest)
+    assert DJ.load_perceived_set(path, _source_sha(path)).hashes["preoriented"] == digest
+    assert round_trip(bridge) == bridge and round_trip(bridge).key() == bridge.key()
+
+
+@pytest.mark.parametrize("name", LOADABLE)
+def test_a_manifest_written_before_pre_orientation_gives_false_and_no_hash(built, name):
+    """QB3: no `pre_oriented` in the core reads as false, the copy's hash as ""."""
+    assert "pre_oriented" not in _load(built[name])
+    bridge = DJ.perception_bridge(_loaded(built, name), Q, artifact_retained=True)
+    assert (bridge.pre_oriented, bridge.preoriented_sha256) == (False, "")
+
+
+def test_a_manifest_after_pre_orientation_that_turned_nothing_gives_false_and_no_hash(built, tmp_path):
+    def change(manifest):
+        _preoriented(manifest)
+        manifest["artefacts"].append({"role": "preoriented", "status": "not-run", "reason": "nothing-to-turn"})
+    path = _changed(built, "docling_minimal", tmp_path, change)
+    bridge = _read_all(path)[0][0].conversion
+    assert (bridge.pre_oriented, bridge.preoriented_sha256) == (False, "")
+
+
+def test_a_copy_missing_from_the_store_is_perception_absent(built, tmp_path):
+    """QB4, as for the sidecars."""
+    path = _with_copy(_copy(built, "docling_full_set", tmp_path), store_file=False)
+    assert _refusal(path) == ("perception-absent", {"upstream": _load(path)["status"]})
+
+
+def test_a_copy_whose_bytes_do_not_hash_to_its_name_is_refused(built, tmp_path):
+    path = _with_copy(_copy(built, "docling_full_set", tmp_path))
+    digest = hashlib.sha256(COPY).hexdigest()
+    (path.parent.parent / f"{digest}.pdf").write_bytes(COPY + b"%")
+    assert _refusal(path) == ("perception-hash-mismatch", {
+        "input": "preoriented", "field": "sha256", "declared": digest,
+        "expected": hashlib.sha256(COPY + b"%").hexdigest()})
+
+
+@pytest.mark.parametrize("flag", [1, 0, "true", None])
+def test_a_pre_oriented_flag_that_is_not_a_bool_is_refused(built, tmp_path, flag):
+    path = _with_copy(_copy(built, "docling_full_set", tmp_path), flag=flag)
+    assert _refusal(path) == ("perception-schema-unsupported",
+                              {"input": "manifest", "field": "pre_oriented", "declared": flag})
+
+
+def test_the_flag_is_true_exactly_when_the_copy_is_written(built, tmp_path):
+    """QB3, QB4: S1's own invariant (`perceive/manifest.py`), both ways, the absent key reading as
+    false."""
+    def flag_without_copy(manifest):
+        _preoriented(manifest)
+        manifest["pre_oriented"] = True
+    path = _changed(built, "docling_minimal", tmp_path / "a", flag_without_copy)
+    assert _refusal(path) == ("perception-schema-unsupported",
+                              {"input": "manifest", "field": "pre_oriented", "declared": True})
+    for flag, declared in ((False, False), ("absent", None)):
+        path = _with_copy(_copy(built, "docling_full_set", tmp_path / str(flag)), flag=flag)
+        assert _refusal(path) == ("perception-schema-unsupported",
+                                  {"input": "manifest", "field": "pre_oriented", "declared": declared})
+
+
+def test_a_bridge_refusal_on_the_flag_names_the_manifest_field(built):
+    """GC42 Q1 for the new manifest field, on a set the loader did not check."""
+    pset = _loaded(built, "docling_minimal")
+    with pytest.raises(DJ.PerceptionRefused) as caught:
+        DJ.perception_bridge(replace(pset, manifest={**pset.manifest, "pre_oriented": 1}), Q, artifact_retained=True)
+    assert (caught.value.reason, caught.value.signals) == (
+        "perception-schema-unsupported", {"input": "manifest", "field": "pre_oriented"})
