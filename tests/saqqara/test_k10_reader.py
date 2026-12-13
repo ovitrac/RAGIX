@@ -323,9 +323,11 @@ def test_argv_fingerprints_follow_the_ruled_recipe():
 
 
 def test_marks_defaults_reproduce_s3_example_hash():
-    """S3's example (`marks_example.json` 285f5456…) hashes its five keys to 58ace264…."""
+    """S3's example regenerated for the angle guard (`S3_marks_example_gc41/marks_example.json`
+    fc043f73…; GC41 (6)) hashes its five keys to bcafe3af…, its `options_sha256` and S3's
+    `EXAMPLE_OPTIONS_SHA256` at `857da12`."""
     assert F.marks_options_sha256(F.MARKS_DEFAULTS) == (
-        "58ace26423464ca2bdc9c9cb870c917d8069545450f320ed1a1d22ac0172b333")
+        "bcafe3af7b3ee827551637bc800e52ee802792eab2bee7c522a4292be74c087d")
     assert F.MARKS_DEFAULTS["options"]
 
 
@@ -3201,6 +3203,22 @@ def test_a_word_of_zero_width_and_an_empty_text_are_kept_verbatim(built, tmp_pat
     assert (word.facts["text"], word.facts["conf"], word.facts["bbox"][0] == word.facts["bbox"][2]) == ("", -1.0, True)
 
 
+@pytest.mark.parametrize("text", [" ", "  ", " " * 10])
+def test_a_whitespace_only_word_is_kept_verbatim_in_its_record_and_its_pages_reading2(built, tmp_path, text):
+    """N70 (INTERFACES v1.0.110, v1.0.111; GC29 (3), R2): a whitespace-only `text`, the one case of
+    the family that occurs (1429 of S1's 26 473 words on G2_A3, runs of ASCII spaces 1 to 10 long, at
+    `conf` 95.0), is kept verbatim: the word stays a record with its text unchanged, and so does its
+    entry in its page's `reading2.words` in the tree."""
+    path = _with_reading2(_copy(built, "docling_full_set", tmp_path),
+                          _first_word(lambda w: w.update(text=text, conf=95.0)))
+    records, result = _tree_of(path)
+    before, words = _words(_read_all(built["docling_full_set"])[0]), _words(records)
+    assert len(words) == len(before) and (words[0].facts["text"], words[0].facts["conf"]) == (text, 95.0)
+    assert [w.facts for w in words[1:]] == [w.facts for w in before[1:]]
+    page = next(n for n in result.tree.root.children if n.kind == "page" and n.provenance.chain[-1].page == 1)
+    assert page.facts["reading2"]["words"][0]["text"] == text
+
+
 # --- the bridge after pre-orientation (INTERFACES GC41 (10); QB1–QB4, Olivier v1.0.85) -----------
 
 #: The bytes of a pre-oriented copy: a PDF to S1, opaque to the reader, which hashes and never parses it.
@@ -3461,6 +3479,65 @@ def test_a_bottom_left_undecided_box_is_ordered_the_other_way(built, tmp_path):
     path = _with_sidecar(_copy(built, "docling_every_label", tmp_path), "marks", flip)
     [entry] = _pages(_read_all(path)[0])[0].facts["page_marks"]["undecided"]
     assert entry["bbox"] == [100.0, 214.0, 114.0, 200.0]
+
+
+# --- S3's angle guard (N56; INTERFACES GC41 (6), v1.0.112; S3 `857da12`) -------------------------
+
+def _guard_set(tmp_path: Path, guard: bool) -> Path:
+    """One A4 page on which the word-order check disagrees: orientation/1 ok at 0, and reading2/1's
+    two words on one line in reverse order, so S1's direction is 180 (`reading2.word_order_rotation`);
+    one checkbox, a mark S3 still types on such a page. With `guard` on, marks/1 withholds the angle
+    and lists `content-rotation-unresolved`; off, it keeps the angle and records the check."""
+    doc = F.docling_doc([F.A4], texts=[{"label": "text", "orig": "Page one", "bbox": FIRST}])
+    page = F.manifest_page(1, F.A4)
+    words = {1: [dict(WORD, word=1, text="one", bbox=[1200, 100, 1400, 130]),
+                 dict(WORD, word=2, text="Page", bbox=[900, 100, 1100, 130])]}
+    checkbox = F.axis_mark(page, "checkbox", (350.0, 400.0, 362.0, 412.0), "C1-inner-fill", bordered=True,
+                           state="selected", fill_inner=0.62, fill_box=0.31)
+    marks = F.marks_doc(F.sha256_hex(F.source_pdf([F.A4])), [page], {1: [checkbox]},
+                        word_order={1: (180, "disagree")}, guard=guard)
+    return F.write_perceived_set(tmp_path / ("guard_on" if guard else "guard_off"), doc, marks=marks, reading2=words)
+
+
+def _apart_from_the_guard(records) -> list[dict]:
+    """Each record as a dict without what the guard may change: `page_marks`' `frame` and `refusals`,
+    and the bridge's `marks_sha256` (the sidecar's bytes differ)."""
+    out = []
+    for record in records:
+        data = deepcopy(record.to_dict())
+        data["conversion"].pop("marks_sha256")
+        if record.kind == "page":
+            for key in ("frame", "refusals"):
+                data["facts"]["page_marks"].pop(key)
+        out.append(data)
+    return out
+
+
+def test_a_guard_frame_reaches_page_marks_verbatim_and_changes_no_other_record(tmp_path):
+    """N56 (S3 `857da12`; GC41 (6)): with the guard on, a check of `disagree` makes marks/1's
+    `content_rotation` null, and the page lists `content-rotation-unresolved` with orientation/1's
+    status, angle and confidence and the direction read. The reader checks the frame's named fields
+    only (R-4, `check_sidecar_frames`) and copies the frame and the refusals into `page_marks`
+    verbatim (`page_marks_fact`). It reads neither the angle nor the check, so every other record
+    equals its guard-off twin's."""
+    on, off = _guard_set(tmp_path, True), _guard_set(tmp_path, False)
+    sidecar, twin = _sidecar(on, "marks")["pages"][0], _sidecar(off, "marks")["pages"][0]
+    assert {k: sidecar["frame"][k] for k in ("content_rotation", "content_rotation_conf", "word_order_rotation",
+                                            "word_order_source", "word_order_check")} == {
+        "content_rotation": None, "content_rotation_conf": 17.32, "word_order_rotation": 180,
+        "word_order_source": "reading2/1", "word_order_check": "disagree"}
+    assert sidecar["refusals"] == [{"reason": "content-rotation-unresolved",
+                                    "signals": {"orientation_status": "ok", "orientation_rotation": 0,
+                                                "orientation_conf": 17.32, "word_order_rotation": 180}}]
+    assert (twin["frame"]["content_rotation"], twin["frame"]["word_order_check"], twin["refusals"]) == (0, "disagree", [])
+    records_on, records_off = _read_all(on)[0], _read_all(off)[0]
+    for records, entry in ((records_on, sidecar), (records_off, twin)):
+        [page] = _pages(records)
+        assert page.facts["page_marks"]["frame"] == entry["frame"]
+        assert page.facts["page_marks"]["refusals"] == entry["refusals"]
+    assert [m.locator.mark_id for m in _marks(records_on)] == [entry["mark_id"] for entry in sidecar["marks"]]
+    assert records_on[0].conversion.marks_sha256 != records_off[0].conversion.marks_sha256
+    assert _apart_from_the_guard(records_on) == _apart_from_the_guard(records_off)
 
 
 # --- the builder's docling plan (slice B; INTERFACES GC16, GC48) ------------------------------

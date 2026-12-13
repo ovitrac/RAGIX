@@ -661,11 +661,12 @@ def reading2_doc(source_sha256: str, pages: Sequence[Mapping[str, Any]],
 
 # ------------------------------------------------------------------ marks/1
 
-#: S3's default top-level fields of marks/1, copied byte for byte from S3's canonical example
-#: (workspace evidence, not in the repository: `base/WP_SCAN/G2_prep/S3_marks_example/marks_example.json`,
-#: sha256 `285f54569cbfea0e`;
-#: `make_example.py` `50526ba7286eb853`, whose `OPTIONS` is the default object; INTERFACES
-#: §7.1 C8-C10). Provisional, as S3 marks it; replaced by S3's library defaults when they land.
+#: S3's default top-level fields of marks/1, copied byte for byte from S3's canonical example as
+#: regenerated for the angle guard (workspace evidence, not in the repository:
+#: `base/WP_SCAN/G2_prep/S3_marks_example_gc41/marks_example.json`, sha256 `fc043f7356fb2fd7`;
+#: `make_example.py` `8ceea0105548f5ac`; INTERFACES §7.1 C8-C10, GC41 (6), v1.0.112). Against the
+#: copy before it (the GC10 example `285f54569cbfea0e`), two keys: `options.orientation.word_order_guard`
+#: (S3 `857da12`) and `raster.pdfium` (GC20). Provisional, as S3 marks it.
 MARKS_DEFAULTS: dict[str, Any] = json.loads(r'''
 {
  "dependencies": {
@@ -769,7 +770,8 @@ MARKS_DEFAULTS: dict[str, Any] = json.loads(r'''
    ]
   },
   "orientation": {
-   "min_conf": 0.0
+   "min_conf": 0.0,
+   "word_order_guard": true
   },
   "redaction": {
    "confidence": {
@@ -859,6 +861,7 @@ MARKS_DEFAULTS: dict[str, Any] = json.loads(r'''
   "crop": "cropbox",
   "frame": "display",
   "mode": "RGB",
+  "pdfium": "159.0.8149.0@sourcebuild-toolchained",
   "raster_dpi": 300,
   "renderer": "pypdfium2",
   "renderer_version": "5.15.2",
@@ -881,18 +884,60 @@ def marks_options_sha256(marks: Mapping[str, Any]) -> str:
                                       ("dependencies", "detectors", "limits", "options", "raster")}))
 
 
-def marks_frame(page: Mapping[str, Any], skew_deg: float = 0.0) -> dict[str, Any]:
+#: The reason of the page refusal S3 writes when a frame's `content_rotation` is null (FREEZE_S3 :38).
+ROTATION_UNRESOLVED = "content-rotation-unresolved"
+
+
+def word_order_of(page: Mapping[str, Any],
+                  word_order: tuple[int | None, str | None] | None = None) -> tuple[int | None, str | None]:
+    """`word_order_rotation` and `word_order_check` of a marks/1 frame (GC41 (6); v1.0.67's one
+    definition for S1's manifest and marks/1): S1's page entry's when it has them (a manifest written
+    after pre-orientation, GC45 Q4); else `word_order`, as the test states it; else S1's value for a
+    page with no words (`preorient.page_decision`): no direction, and `unavailable` when orientation/1
+    is ok, null when it is not."""
+    if "word_order_check" in page:
+        return page["word_order_rotation"], page["word_order_check"]
+    if word_order is not None:
+        return word_order
+    return None, ("unavailable" if page["orientation"]["status"] == "ok" else None)
+
+
+def marks_frame(page: Mapping[str, Any], skew_deg: float = 0.0, *,
+                word_order: tuple[int | None, str | None] | None = None, guard: bool = True) -> dict[str, Any]:
     """A marks/1 page frame from S1's manifest page entry: the `display-rgb` raster's sizes and
-    pixel hash, the page's rotation, and orientation/1 copied (`content_rotation_source` C10)."""
+    pixel hash, the page's rotation, orientation/1 copied (`content_rotation_source` C10), and the
+    word-order check (`word_order_of`). As S3 writes it (`marks.frame.rotation_fields` at `857da12`):
+    `content_rotation` is orientation/1's angle, null when orientation/1 is not ok, or when the check
+    is `disagree` and `guard` (`orientation.word_order_guard`, default true) is on;
+    `content_rotation_conf` is orientation/1's confidence, verbatim, in every case."""
     rgb = next(r for r in page["rasters"] if r["role"] == "display-rgb")
     orientation = page["orientation"]
+    direction, check = word_order_of(page, word_order)
+    kept = orientation["status"] == "ok" and not (guard and check == "disagree")
     return {"origin": "top-left", "unit": "pt", "width_pt": page["width_pt"],
             "height_pt": page["height_pt"], "width_px": rgb["width_px"], "height_px": rgb["height_px"],
             "raster_dpi": rgb["raster_dpi"], "pixel_sha256": rgb["pixel_sha256"],
             "rotation_applied": page["rotation_applied"],
-            "content_rotation": orientation["content_rotation"],
+            "content_rotation": orientation["content_rotation"] if kept else None,
             "content_rotation_conf": orientation["confidence"],
-            "content_rotation_source": "orientation/1", "skew_deg": skew_deg}
+            "content_rotation_source": "orientation/1", "skew_deg": skew_deg,
+            "word_order_rotation": direction, "word_order_source": "reading2/1", "word_order_check": check}
+
+
+def rotation_refusal(page: Mapping[str, Any], frame: Mapping[str, Any]) -> dict[str, Any] | None:
+    """S3's `content-rotation-unresolved` refusal for a frame whose angle is null, with the signals of
+    `rotation_fields`: S1's status when orientation/1 is not ok; else orientation/1's status, angle and
+    confidence, and the direction the guard read. None when the angle is kept."""
+    if frame["content_rotation"] is not None:
+        return None
+    orientation = page["orientation"]
+    if orientation["status"] != "ok":
+        signals: dict[str, Any] = {"orientation_status": orientation["status"]}
+    else:
+        signals = {"orientation_status": "ok", "orientation_rotation": orientation["content_rotation"],
+                   "orientation_conf": orientation["confidence"],
+                   "word_order_rotation": frame["word_order_rotation"]}
+    return {"reason": ROTATION_UNRESOLVED, "signals": signals}
 
 
 def stamp_mark(page: Mapping[str, Any], centre: Sequence[float], *, length: float = 160.0,
@@ -983,18 +1028,27 @@ def every_kind_marks(page: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def marks_doc(source_sha256: str, pages: Sequence[Mapping[str, Any]],
-              marks: Mapping[int, Sequence[Mapping[str, Any]]] | None = None) -> dict[str, Any]:
+              marks: Mapping[int, Sequence[Mapping[str, Any]]] | None = None, *,
+              word_order: Mapping[int, tuple[int | None, str | None]] | None = None,
+              guard: bool = True) -> dict[str, Any]:
     """marks/1 over S1's manifest pages: S3's defaults, a frame per page, the given marks.
 
     `examined` counts each mark as one typed candidate of its detector; `status` is `MARKS`
-    when any page has a mark, else `NO_MARKS_FOUND`.
+    when any page has a mark, else `NO_MARKS_FOUND`. `word_order`: per page, the word-order
+    check's (direction, check) when S1's page entry does not carry it (`word_order_of`). `guard`
+    is `options.orientation.word_order_guard`, hashed into `options_sha256`. A page whose angle is
+    null lists `rotation_refusal`; its marks are the caller's, so S3's rules for such a page (no
+    page counter, no strike-through, no mark text) are the caller's to keep.
     """
-    marks = marks or {}
+    marks, word_order = marks or {}, word_order or {}
     doc: dict[str, Any] = {"schema": MARKS_SCHEMA, "source_sha256": source_sha256,
                            **json.loads(json.dumps(MARKS_DEFAULTS))}
+    doc["options"]["orientation"]["word_order_guard"] = guard
     doc["options_sha256"] = marks_options_sha256(doc)
     doc["pages"] = []
     for page in pages:
+        frame = marks_frame(page, word_order=word_order.get(page["page"]), guard=guard)
+        refusal = rotation_refusal(page, frame)
         found = [dict(m) for m in marks.get(page["page"], ())]
         found.sort(key=lambda m: (m["kind"], m["bbox"][1], m["bbox"][0], m["mark_id"]))
         examined = {name: {"candidates": 0, "typed": 0, "undecided": 0, "dropped": {}}
@@ -1002,8 +1056,9 @@ def marks_doc(source_sha256: str, pages: Sequence[Mapping[str, Any]],
         for m in found:
             examined[m["detector"]]["candidates"] += 1
             examined[m["detector"]]["typed"] += 1
-        doc["pages"].append({"page": page["page"], "frame": marks_frame(page), "marks": found,
-                             "undecided": [], "examined": examined, "refusals": []})
+        doc["pages"].append({"page": page["page"], "frame": frame, "marks": found,
+                             "undecided": [], "examined": examined,
+                             "refusals": [refusal] if refusal is not None else []})
     doc["status"] = "MARKS" if any(p["marks"] for p in doc["pages"]) else "NO_MARKS_FOUND"
     return doc
 
@@ -1496,7 +1551,9 @@ def docling_full_set(target: Path) -> Path:
     pages = [manifest_page(n, A4) for n in (1, 2)]
     source_sha = sha256_hex(source_pdf([A4, A4]))
     stamp = stamp_mark(pages[0], (300.0, 92.0))       # across the heading line (TOPLEFT 81.92-101.92)
-    return write_perceived_set(target, doc, marks=marks_doc(source_sha, pages, {1: [stamp]}),
+    # page 1's words read left to right on line (1, 1, 1): S1's word-order check is 0, `agree` (GC41 (6))
+    marks = marks_doc(source_sha, pages, {1: [stamp]}, word_order={1: (0, "agree")})
+    return write_perceived_set(target, doc, marks=marks,
                                reading2=words,
                                confidence={1: DEFAULT_PAGE_SCORES,
                                            2: {"layout_score": 0.88, "ocr_score": 0.93,
