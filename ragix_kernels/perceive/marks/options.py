@@ -8,6 +8,11 @@ Standard library only. Every value is a G1 prototype constant or a declared valu
 `G2_prep/S3_marks_example/make_example.py`), so a sidecar written with these defaults hashes to
 the example's `options_sha256` when its raster and dependencies are the example's.
 
+`orientation.word_order_guard` (default true) is the angle guard of GC41 (6), a named amendment of
+FREEZE_S3 :11 and :89 (INTERFACES v1.0.63, v1.0.67, v1.0.80, v1.0.83): with it on, a word-order
+check of `disagree` withholds orientation/1's angle (`marks.frame.rotation_fields`). Adding it
+changed `options_sha256` and the GC10 example, regenerated with it (S3 draft v0.7.2 §2.3).
+
 Provisional points (v0.6 §2): `orientation.min_conf` 0.0 (S1 applies no threshold); `ocr.langs`
 `["eng"]` (G2 measures `["fra", "eng"]`); `ink.lab` "opencv-u8" (OpenCV's 8-bit Lab, L* rescaled
 to 0–100); `limits.max_components_per_page` a placeholder set at G2 from S4's set. ST5's options
@@ -47,7 +52,7 @@ _OPTIONS: Dict[str, Any] = {
     "text_height": {"min_px": 8, "max_px": 200},
     "skew": {"range_deg": 3.0, "step_deg": 0.1, "scale": 0.25, "row_close_px": 41},
     "non_axis_deg": 8.0,
-    "orientation": {"min_conf": 0.0},
+    "orientation": {"min_conf": 0.0, "word_order_guard": True},
     "ocr": {"engine": "tesseract", "langs": ["eng"], "dpi": 300},
     "stamp": {
         "light": {"open_px": 3, "close_px": 41, "min_area_px": 60000},

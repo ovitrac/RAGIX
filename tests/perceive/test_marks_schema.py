@@ -38,10 +38,12 @@ from ragix_kernels.perceive.marks import (
 )
 from ragix_kernels.perceive.marks import schema as S
 
-# The GC10 example, as recorded (INTERFACES v1.0.16; S3 draft v0.6 §2).
-EXAMPLE_SHA256 = "b5aad4cfc3cae6360ea74fac921102ce716b5b6ef44c357c66551732b097ae84"
-EXAMPLE_SIZE = 4570
-EXAMPLE_OPTIONS_SHA256 = "1a681bb04c6b09ba4e451490dc8aa76c80833894d5ce674bf9dd247ee0ac3412"
+# The GC10 example (INTERFACES v1.0.16; S3 draft v0.6 §2), regenerated for the angle guard (GC41 (6);
+# v0.7.2 §2.3): `orientation.word_order_guard` true and the frame's three word-order keys
+# (`G2_prep/S3_marks_example_gc41/`). Before it: b5aad4cf…, 4570 bytes, options 1a681bb0…; mark_id unchanged.
+EXAMPLE_SHA256 = "fc043f7356fb2fd7265604041c2940c2ee4ad8b141bf282264da58793198d556"
+EXAMPLE_SIZE = 4678
+EXAMPLE_OPTIONS_SHA256 = "bcafe3af7b3ee827551637bc800e52ee802792eab2bee7c522a4292be74c087d"
 EXAMPLE_MARK_ID = "a0c48cc8b5d444fe45f360ed05e95e8e7a649142273138e700928258127a45bc"
 
 
@@ -79,7 +81,8 @@ def frame(**overrides) -> dict:
     out = {"origin": "top-left", "unit": "pt", "width_pt": W_PT, "height_pt": H_PT,
            "width_px": RECORD["width_px"], "height_px": RECORD["height_px"], "raster_dpi": 300,
            "pixel_sha256": RECORD["pixel_sha256"], "rotation_applied": 0, "content_rotation": 0,
-           "content_rotation_conf": 17.32, "content_rotation_source": "orientation/1", "skew_deg": SKEW}
+           "content_rotation_conf": 17.32, "content_rotation_source": "orientation/1", "skew_deg": SKEW,
+           "word_order_rotation": 0, "word_order_source": "reading2/1", "word_order_check": "agree"}
     out.update(overrides)
     return out
 
@@ -289,10 +292,68 @@ def test_refused_page_is_valid_and_status_refused():
 def test_rotation_unresolved_page_is_valid():
     doc = example_doc()
     page = doc["pages"][0]
-    page["frame"].update(content_rotation=None, content_rotation_conf=None)
+    page["frame"].update(content_rotation=None, content_rotation_conf=None, word_order_check=None)
     page["refusals"] = [{"reason": "content-rotation-unresolved", "signals": {"orientation_status": "failed"}}]
     page["marks"][0].update(text=None, text_source=None, text_engine=None, text_conf=None)
     assert validate(doc) == []
+
+
+GUARD_SIGNALS = {"orientation_status": "ok", "orientation_rotation": 0, "orientation_conf": 17.32,
+                 "word_order_rotation": 180}
+
+
+def withheld_doc() -> dict:
+    """The example page with orientation/1 ok at 0 and reading2/1's words at 180: the guard (on by
+    default) withholds the angle, so the page is refused `content-rotation-unresolved` (d3)."""
+    doc = example_doc()
+    page = doc["pages"][0]
+    page["frame"].update(content_rotation=None, word_order_rotation=180, word_order_check="disagree")
+    page["refusals"] = [{"reason": "content-rotation-unresolved", "signals": dict(GUARD_SIGNALS)}]
+    page["marks"][0].update(text=None, text_source=None, text_engine=None, text_conf=None)
+    return doc
+
+
+def test_guard_withholds_a_disagreeing_angle():
+    """GC41 (6), v0.7.2 §2.3: `disagree` with the guard on keeps no angle; S1's confidence stays."""
+    doc = withheld_doc()
+    assert validate(doc) == []
+    assert _page(doc)["frame"]["content_rotation_conf"] == 17.32
+
+
+def test_guard_off_records_the_check_and_keeps_the_angle():
+    doc = example_doc()
+    doc["options"]["orientation"]["word_order_guard"] = False
+    rehash(doc)
+    _page(doc)["frame"].update(word_order_rotation=180, word_order_check="disagree")
+    assert validate(doc) == []
+    _page(doc)["frame"]["word_order_rotation"] = 0  # a kept angle differs from a disagreeing direction
+    assert validate(doc) == ["pages[0].frame.word_order_check: is 'disagree', but content_rotation equals "
+                             "word_order_rotation"]
+
+
+@pytest.mark.parametrize("signals, expected", [
+    ({"orientation_status": "ok"}, "missing ['orientation_rotation', 'orientation_conf', 'word_order_rotation']"),
+    ({**GUARD_SIGNALS, "word_order_rotation": 90}, "word_order_rotation differs from the frame's"),
+])
+def test_guard_refusal_names_its_signals(signals, expected):
+    doc = withheld_doc()
+    _page(doc)["refusals"][0]["signals"] = signals
+    problems = validate(doc)
+    assert len(problems) == 1 and expected in problems[0], problems
+
+
+def test_unavailable_check_keeps_the_angle():
+    """`unavailable`: no direction measured (reading2/1 absent or no line of two words): acted on."""
+    doc = example_doc()
+    _page(doc)["frame"].update(word_order_rotation=None, word_order_check="unavailable")
+    assert validate(doc) == []
+
+
+def test_word_order_checks_match_s1s():
+    """marks/1's closed values are S1's (`preorient.WORD_ORDER_CHECKS`, null included)."""
+    from ragix_kernels.perceive import preorient
+
+    assert S.WORD_ORDER_CHECKS + (None,) == preorient.WORD_ORDER_CHECKS
 
 
 def test_skew_is_null_on_a_page_without_dark_ink():
@@ -434,6 +495,17 @@ def _refusal(reason, **frame_fields):
     return mutate
 
 
+def _guard_option(value):
+    """Set (or, with None, remove) `orientation.word_order_guard`, keeping `options_sha256` right."""
+    def mutate(doc):
+        if value is None:
+            del doc["options"]["orientation"]["word_order_guard"]
+        else:
+            doc["options"]["orientation"]["word_order_guard"] = value
+        rehash(doc)
+    return mutate
+
+
 def _pages_descending(doc):
     second = copy.deepcopy(_page(doc))
     second["page"] = 2
@@ -509,6 +581,29 @@ INVALID = [
     ("skew out of range", lambda d: _page(d)["frame"].update(skew_deg=3.5), "is above the range"),
     ("frame raster_dpi", lambda d: _page(d)["frame"].update(raster_dpi=200), "is not raster.raster_dpi"),
     ("frame origin", lambda d: _page(d)["frame"].update(origin="bottom-left"), "top-left origin"),
+    # the word-order check (GC41 (6); v1.0.67; v0.7.2 §2.3)
+    ("word-order key missing", _del(lambda d: _page(d)["frame"], "word_order_check"),
+     "missing field(s) ['word_order_check']"),
+    ("word-order source", lambda d: _page(d)["frame"].update(word_order_source="reading1"), "must be 'reading2/1'"),
+    ("word-order check value", lambda d: _page(d)["frame"].update(word_order_check="maybe"),
+     "word_order_check: 'maybe' is not one of"),
+    ("word-order direction", lambda d: _page(d)["frame"].update(word_order_rotation=45),
+     "word_order_rotation: 45 is not one of"),
+    ("unavailable with a direction", lambda d: _page(d)["frame"].update(word_order_check="unavailable"),
+     "is 'unavailable', but word_order_rotation is not null"),
+    ("agree without a direction", lambda d: _page(d)["frame"].update(word_order_rotation=None),
+     "is 'agree', but word_order_rotation is null"),
+    ("null check with a kept angle", lambda d: _page(d)["frame"].update(word_order_check=None),
+     "is null (orientation/1 not ok), but content_rotation is kept"),
+    ("agree with another angle", lambda d: _page(d)["frame"].update(word_order_rotation=90),
+     "is 'agree', but content_rotation differs from word_order_rotation"),
+    ("disagree with the same angle", lambda d: _page(d)["frame"].update(word_order_check="disagree"),
+     "is 'disagree', but content_rotation equals word_order_rotation"),
+    ("guard keeps a disagreeing angle",
+     lambda d: _page(d)["frame"].update(word_order_rotation=180, word_order_check="disagree"),
+     "must be null: the word-order check disagrees and orientation.word_order_guard is on"),
+    ("guard option missing", _guard_option(None), "must declare orientation.min_conf, orientation.word_order_guard"),
+    ("guard option not a boolean", _guard_option("yes"), "word_order_guard: must be a boolean"),
     ("status against the pages", _set(lambda d: d, "status", "NO_MARKS_FOUND"), "the pages give 'MARKS'"),
     ("tuple is not plain JSON", lambda d: _stamp(d).update(bbox=tuple(_stamp(d)["bbox"])), "is not plain JSON"),
     ("NaN", _set(_stamp, "contrast_dL", float("nan")), "has no canonical JSON form"),

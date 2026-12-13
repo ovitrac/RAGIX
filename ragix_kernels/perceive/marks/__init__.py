@@ -12,6 +12,9 @@ extra, import them inside their functions.
 - `options`: the declared defaults (options, limits, detector versions).
 - `frontend`: the detectors' common front end (ink layers, page skew, axis deviation); OpenCV and
   numpy imported inside its functions. Import it as a module; it is not re-exported here.
+- `frame`: the page frame's rotation fields, orientation/1's angle and the word-order check
+  (GC41 (6)), from S1's `preorient.page_decision`, imported read-only. Import it as a module; it is
+  not re-exported here, so importing this package adds nothing outside it.
 """
 
 from ragix_kernels.perceive.marks.options import default_limits, default_options, detector_versions
