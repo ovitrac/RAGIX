@@ -26,6 +26,10 @@ for i in range(4):
 SUMMARY = ("Le titulaire intervient sur les pompes de relevage dans un délai de 48 heures après chaque "
            "signalement transmis par l'exploitant, remet un compte rendu écrit détaillé et tient à jour le "
            "registre des interventions réalisées sur les installations du réseau communal.")
+#: A host where nothing listens. Each run_window call registers an atexit release of its model
+#: (runner.py:1323), and at interpreter exit the monkeypatched post is gone: with the default host,
+#: those releases reached the local Ollama and unloaded the model of another job running there.
+DEAD_HOST = "http://127.0.0.1:9"
 GOOD = {"summary": [SUMMARY], "values": [{"value_id": "v1", "relevance": "critical", "act": "condition"}],
         "entities": [], "interpreted": {"relevance": "critical", "act": "condition"}}
 
@@ -48,7 +52,7 @@ def job(tmp_path):
     commitments.write_text(json.dumps({"pieces": {"07": {"sentences": [{"matches": [{"text": "48 heures"}]}]}}}),
                            encoding="utf-8")
     return tmp_path, windows, ["--store", str(tmp_path / "saqqara.db"), "--cards", str(cards),
-                               "--commitments", str(commitments), "--pilot-piece", "07"]
+                               "--commitments", str(commitments), "--pilot-piece", "07", "--host", DEAD_HOST]
 
 
 def _server(monkeypatch, answer=lambda body: GOOD, fail=()):
