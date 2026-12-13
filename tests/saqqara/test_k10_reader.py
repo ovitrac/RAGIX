@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import replace
 
 import pytest
@@ -3033,8 +3034,8 @@ def test_osd_region_replays_from_the_boxes_the_tree_holds_on_items_only(built, t
 
 
 def test_coverage_tau_is_one_constant_owned_by_the_analyzers_contract():
-    """FREEZE_S2 :33 (F11): one constant in `analyzers/contract.py`, 0.5 provisional, imported by the
-    reader and never redefined there."""
+    """FREEZE_S2 :33 (F11): one constant in `analyzers/contract.py`, 0.5, frozen at G2 (INTERFACES
+    GC50, v1.0.106), imported by the reader and never redefined there."""
     assert analyzer_contract.COVERAGE_TAU == 0.5 and DJ.COVERAGE_TAU is analyzer_contract.COVERAGE_TAU
     assert "COVERAGE_TAU =" not in inspect.getsource(DJ)
     assert inspect.signature(DJ.with_osd_region).parameters["tau"].default == 0.5
@@ -3810,7 +3811,8 @@ def test_written_marks_give_no_record(built):
 
 def test_orientation_unresolved_is_one_record_per_failed_region_with_its_items(built):
     """K10.13 (draft :475; GC49 T3, QS10): the region's entry without `region` and `status`, and
-    the {`self_ref`, `part`} of each node under it on its page; an `ok` region gives none."""
+    the {`self_ref`, `part`} of each node under it on its page; an `ok` region gives none. The
+    whole list: page 1's low `ocr_score` follows its failed region (GC52; GC49 T1's order)."""
     records, result = _tree_of(built["docling_scores"])
     [page] = [r for r in _pages(records) if r.locator.page == 1]
     [failed] = [r for r in page.facts["osd_regions"] if r["status"] == "failed"]
@@ -3822,7 +3824,51 @@ def test_orientation_unresolved_is_one_record_per_failed_region_with_its_items(b
         "analyzer": "saqqara.perception", "locator": {"page": 1, "region": failed["region"]},
         "reason": "orientation-unresolved",
         "signals": {**{k: v for k, v in failed.items() if k not in ("region", "status")}, "items": items},
-        "count": 1}]
+        "count": 1}, {
+        "analyzer": "saqqara.perception", "locator": {"page": 1}, "reason": "low-ocr-confidence",
+        "signals": {"ocr_score": 0.21}, "count": 1}]
+
+
+# `low-ocr-confidence` (FREEZE_S2 §7 M6; INTERFACES GC52, v1.0.115): the endpoints of the one
+# interval with the fewest misclassified calibration pages under the clear-line label (17 of 123,
+# G2_prep/S2_low_ocr_fit `fit.json` 76345155): syn_S05_office_s5 p2 (bad) and syn_S14_office_s14 p2.
+_LOW_OCR_BAD, _LOW_OCR_GOOD = 0.9233496998161764, 0.9233746160504204
+
+
+def test_low_ocr_threshold_is_the_midpoint_of_the_one_best_interval():
+    """GC52 (v1.0.115): the midpoint of (bad, good], at full precision; one constant in
+    `analyzers/contract.py`, never defined by the reader."""
+    threshold = analyzer_contract.LOW_OCR_THRESHOLD
+    assert threshold == 0.9233621579332985 == (_LOW_OCR_BAD + _LOW_OCR_GOOD) / 2
+    assert _LOW_OCR_BAD < threshold <= _LOW_OCR_GOOD
+    assert "LOW_OCR_THRESHOLD =" not in inspect.getsource(DJ)
+
+
+def test_a_page_below_the_threshold_gets_one_low_ocr_confidence_record_and_a_null_score_none(built):
+    """K10.13 (draft :473; GC52, QF5): the page's `confidence.ocr_score` as the reader copied it;
+    locator the page, signals the score alone (QL2), count 1."""
+    records, result = _tree_of(built["docling_scores"])
+    assert {p.locator.page: p.facts["confidence"]["ocr_score"] for p in _pages(records)} == {1: 0.21, 2: None}
+    assert [r for r in PERCEPTION_SOURCE(result.tree.to_dict()) if r["reason"] == "low-ocr-confidence"] == [{
+        "analyzer": "saqqara.perception", "locator": {"page": 1}, "reason": "low-ocr-confidence",
+        "signals": {"ocr_score": 0.21}, "count": 1}]
+
+
+@pytest.mark.parametrize(("score", "flagged"), [
+    (0.21, True), (_LOW_OCR_BAD, True), (math.nextafter(analyzer_contract.LOW_OCR_THRESHOLD, 0.0), True),
+    (0, True), (analyzer_contract.LOW_OCR_THRESHOLD, False), (_LOW_OCR_GOOD, False), (0.95, False),
+    (1.0, False), (None, False), (False, False), (True, False), (float("-inf"), False), ("0.5", False)])
+def test_low_ocr_confidence_fires_only_on_a_finite_number_strictly_below_the_threshold(built, score, flagged):
+    """GC52 (rule `ocr_score < t`), QL1: a finite number that is not a bool; anything else gives none."""
+    tree = _tree_of(built["docling_scores"])[1].tree.to_dict()
+    pages = [n for n in tree["root"]["children"] if n["kind"] == "page"]
+    for page in pages:
+        page["facts"]["confidence"]["ocr_score"] = None
+    pages[-1]["facts"]["confidence"]["ocr_score"] = score
+    number = pages[-1]["provenance"]["chain"][-1]["page"]
+    low = [r for r in PERCEPTION_SOURCE(tree) if r["reason"] == "low-ocr-confidence"]
+    assert low == ([{"analyzer": "saqqara.perception", "locator": {"page": number}, "reason": "low-ocr-confidence",
+                     "signals": {"ocr_score": score}, "count": 1}] if flagged else [])
 
 
 def test_table_structure_uncertain_for_no_cell_an_uncovered_or_an_overcovered_position(built):
@@ -3841,14 +3887,17 @@ def test_table_structure_uncertain_for_no_cell_an_uncovered_or_an_overcovered_po
 
 
 def test_the_records_go_by_page_regions_then_tables_then_marks_not_run(built):
-    """GC49 T1: the order, on one tree carrying all three reasons."""
+    """GC49 T1: the order, on one tree carrying all four reasons; a page's low `ocr_score` follows
+    its failed regions (GC52)."""
     tree = _tree_of(built["docling_tables"])[1].tree.to_dict()
     page = next(n for n in tree["root"]["children"] if n["kind"] == "page")
     page["facts"]["osd_regions"] = [{"region": 0, "box": [0.0, 10.0, 10.0, 0.0], "status": "failed"}]
+    assert page["facts"]["confidence"]["ocr_score"] >= analyzer_contract.LOW_OCR_THRESHOLD
+    page["facts"]["confidence"]["ocr_score"] = 0.5
     tree["meta"]["perception"]["marks"] = {"status": "failed", "reason": "library-error"}
     reasons = [r["reason"] for r in PERCEPTION_SOURCE(tree)]
-    assert reasons[0] == "orientation-unresolved" and reasons[-1] == "marks-not-run"
-    assert set(reasons[1:-1]) == {"table-structure-uncertain"} and len(reasons) > 3
+    assert reasons[:2] == ["orientation-unresolved", "low-ocr-confidence"] and reasons[-1] == "marks-not-run"
+    assert set(reasons[2:-1]) == {"table-structure-uncertain"} and len(reasons) > 4
 
 
 @pytest.mark.parametrize(("fixture", "suffix"), [
