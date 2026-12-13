@@ -42,6 +42,17 @@ v0.6 but is not written there as a rule:
 where every candidate angle ties and nothing is measured (GC44 (a), (a′); INTERFACES v1.0.56,
 v1.0.58). Otherwise it is a multiple of `skew.step_deg` within ± `skew.range_deg`.
 
+The frame carries the word-order check (GC41 (6), a named amendment of FREEZE_S3 :11 and :89;
+v1.0.67's definition, shared with S1's manifest; S3 draft v0.7.2 §2.3), computed by
+`marks.frame.rotation_fields` from S1's `preorient.page_decision`. `word_order_rotation` is a
+right angle or null; `word_order_source` is "reading2/1"; `word_order_check` is `agree`,
+`disagree`, `unavailable` or null. `unavailable` has a null direction, `agree` and `disagree` a
+non-null one. A null check means orientation/1 is not `ok`, so `content_rotation` is null too. A
+kept angle equals the direction under `agree` and differs from it under `disagree`. With
+`orientation.word_order_guard` on, `disagree` keeps no angle. When the guard withholds it, the page's
+`content-rotation-unresolved` refusal carries `orientation_status`, `orientation_rotation`,
+`orientation_conf` and `word_order_rotation` (equal to the frame's) among its signals.
+
 A page counter's `n` is at least 1, and so is its `N` when the total is printed (GC43 Q6;
 INTERFACES v1.0.48, v1.0.56). A 0 read in the band is not a counter: the detector leaves it
 undecided as `counter-unparsed`.
@@ -85,9 +96,15 @@ EXAMINED_KEYS = ("candidates", "typed", "undecided", "dropped")
 PAGE_KEYS = ("page", "frame", "marks", "undecided", "examined", "refusals")
 FRAME_KEYS = ("origin", "unit", "width_pt", "height_pt", "width_px", "height_px", "raster_dpi",
               "pixel_sha256", "rotation_applied", "content_rotation", "content_rotation_conf",
-              "content_rotation_source", "skew_deg")
+              "content_rotation_source", "skew_deg", "word_order_rotation", "word_order_source",
+              "word_order_check")
 CONTENT_ROTATION_SOURCE = "orientation/1"
 ROTATIONS = (0, 90, 180, 270)
+#: The word-order check (GC41 (6); v1.0.67): its source, and the non-null values of the check.
+WORD_ORDER_SOURCE = "reading2/1"
+WORD_ORDER_CHECKS = ("agree", "disagree", "unavailable")
+#: The signals of the refusal when the guard withholds the angle (v0.7.2 §2.3).
+GUARD_SIGNALS = ("orientation_status", "orientation_rotation", "orientation_conf", "word_order_rotation")
 
 #: A mark (v0.6 §2.1, GC22).
 KINDS = ("stamp", "strike_through", "redaction_box", "checkbox", "signature_zone", "page_counter")
@@ -394,13 +411,17 @@ def _check_options(p: _Problems, options: Any) -> Optional[Dict[str, Any]]:
                          lo_open=True, hi_open=True)
         confidences[detector] = declared
     try:
-        min_conf = options["orientation"]["min_conf"]
+        min_conf, guard = options["orientation"]["min_conf"], options["orientation"]["word_order_guard"]
         range_deg, step_deg = options["skew"]["range_deg"], options["skew"]["step_deg"]
         langs = options["ocr"]["langs"]
     except (KeyError, TypeError):
-        p.add("options", "must declare orientation.min_conf, skew.range_deg, skew.step_deg and ocr.langs")
+        p.add("options", "must declare orientation.min_conf, orientation.word_order_guard, skew.range_deg, "
+                         "skew.step_deg and ocr.langs")
         return None
     ok &= _float(p, "options.orientation.min_conf", min_conf)
+    if not isinstance(guard, bool):
+        p.add("options.orientation.word_order_guard", f"must be a boolean, got {guard!r}")
+        ok = False
     ok &= _float(p, "options.skew.range_deg", range_deg, lo=0.0)
     ok &= _float(p, "options.skew.step_deg", step_deg, lo=0.0, lo_open=True)
     if not isinstance(langs, list) or not langs or not all(isinstance(x, str) and x for x in langs):
@@ -408,8 +429,8 @@ def _check_options(p: _Problems, options: Any) -> Optional[Dict[str, Any]]:
         ok = False
     if not ok:
         return None
-    return {"confidence": confidences, "min_conf": min_conf, "range_deg": range_deg,
-            "step_deg": step_deg, "langs": langs}
+    return {"confidence": confidences, "min_conf": min_conf, "word_order_guard": guard,
+            "range_deg": range_deg, "step_deg": step_deg, "langs": langs}
 
 
 def _check_header(p: _Problems, doc: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -581,6 +602,39 @@ def _check_undecided(p: _Problems, path: str, entry: Any, ctx: Mapping[str, Any]
     return reason_ok and polygon_ok and box_ok and isinstance(detector, str)
 
 
+def _check_word_order(p: _Problems, path: str, frame: Mapping[str, Any], content: Any,
+                      ctx: Mapping[str, Any]) -> None:
+    """The word-order check's three frame keys, and what they imply for `content_rotation`
+    (GC41 (6); v1.0.67's definition, S3 draft v0.7.2 §2.3)."""
+    direction, check = frame.get("word_order_rotation"), frame.get("word_order_check")
+    direction_ok = direction is None or (_is_int(direction) and direction in ROTATIONS)
+    if not direction_ok:
+        p.add(f"{path}.word_order_rotation", f"{direction!r} is not one of {list(ROTATIONS)} or null")
+    if frame.get("word_order_source") != WORD_ORDER_SOURCE:
+        p.add(f"{path}.word_order_source", f"must be {WORD_ORDER_SOURCE!r}")
+    if check is not None and check not in WORD_ORDER_CHECKS:
+        p.add(f"{path}.word_order_check", f"{check!r} is not one of {list(WORD_ORDER_CHECKS)} or null")
+        return
+    if not direction_ok:
+        return
+    if check == "unavailable" and direction is not None:
+        p.add(f"{path}.word_order_check", "is 'unavailable', but word_order_rotation is not null")
+    if check in ("agree", "disagree") and direction is None:
+        p.add(f"{path}.word_order_check", f"is {check!r}, but word_order_rotation is null")
+    if check is None and content is not None:
+        p.add(f"{path}.word_order_check", "is null (orientation/1 not ok), but content_rotation is kept")
+    if content is None or direction is None:
+        return
+    if check == "agree" and content != direction:
+        p.add(f"{path}.word_order_check", "is 'agree', but content_rotation differs from word_order_rotation")
+    if check == "disagree":
+        if content == direction:
+            p.add(f"{path}.word_order_check", "is 'disagree', but content_rotation equals word_order_rotation")
+        if ctx["options"]["word_order_guard"]:
+            p.add(f"{path}.content_rotation", "must be null: the word-order check disagrees and "
+                                              "orientation.word_order_guard is on")
+
+
 def _check_frame(p: _Problems, path: str, frame: Any, ctx: Mapping[str, Any],
                  reasons: Sequence[str], looked: bool) -> Optional[str]:
     """Frame checks; returns the page's `pixel_sha256` when it is well formed."""
@@ -611,6 +665,7 @@ def _check_frame(p: _Problems, path: str, frame: Any, ctx: Mapping[str, Any],
         steps = skew / ctx["options"]["step_deg"]
         if abs(steps - round(steps)) > 1e-6:
             p.add(f"{path}.skew_deg", f"{skew!r} is not a multiple of skew.step_deg")
+    _check_word_order(p, path, frame, content, ctx)
 
     if ROTATION_UNRESOLVED in reasons and content is not None:
         p.add(f"{path}.content_rotation", f"must be null under {ROTATION_UNRESOLVED}")
@@ -649,6 +704,19 @@ def _check_page(p: _Problems, path: str, page: Any, ctx: Mapping[str, Any], mark
     rotation_unresolved = ROTATION_UNRESOLVED in reasons
 
     pixel = _check_frame(p, f"{path}.frame", page.get("frame"), ctx, reasons, looked)
+    frame = page.get("frame")
+    if (rotation_unresolved and ctx["options"]["word_order_guard"] and isinstance(frame, dict)
+            and frame.get("word_order_check") == "disagree"):
+        # the guard withheld the angle: its refusal says so, with the direction (v0.7.2 §2.3)
+        signals = next(r.get("signals") for r in refusals if isinstance(r, dict)
+                       and r.get("reason") == ROTATION_UNRESOLVED)
+        where = f"{path}.refusals[{ROTATION_UNRESOLVED}].signals"
+        if isinstance(signals, dict):
+            missing = [key for key in GUARD_SIGNALS if key not in signals]
+            if missing:
+                p.add(where, f"the guard withheld the angle; missing {missing}")
+            elif signals["word_order_rotation"] != frame.get("word_order_rotation"):
+                p.add(where, "word_order_rotation differs from the frame's")
     page_ctx = {"page": number if number_ok else None, "pixel_sha256": pixel if number_ok else None,
                 "rotation_unresolved": rotation_unresolved}
 
