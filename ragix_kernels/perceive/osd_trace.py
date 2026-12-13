@@ -15,10 +15,10 @@ attribute a call to a page, so two methods are wrapped (docling 2.150.1):
 
 The wrappers return the same values and raise the same exceptions. Before wrapping, the pinned
 versions and the exact signatures are checked; after a document, every OSD call must map to one
-non-zero region of its page, in order, the image OSD saw must measure the region times
-``ocr.scale``, and the calls must number the ``--psm 0`` commands Docling logged. Anything else
-is ``TraceUnavailable``, which refuses the document (``perception-unavailable {osd-trace}``,
-P-S1.5): there is never a run without per-region OSD.
+non-zero region of its page, in order, the image OSD saw must have the size docling-parse's crop
+gives that region (``crop_sizes``), and the calls must number the ``--psm 0`` commands Docling
+logged. Anything else is ``TraceUnavailable``, which refuses the document
+(``perception-unavailable {osd-trace}``, P-S1.5): there is never a run without per-region OSD.
 
 A Tesseract OCR failure on a region is attributed to the page the trace is on when Docling logs
 it (``note_region_failed``): logging is synchronous, in the thread that ran the region.
@@ -27,6 +27,7 @@ it (``note_region_failed``): logging is synchronous, in the thread that ran the 
 from __future__ import annotations
 
 import inspect
+import math
 import subprocess
 from threading import Lock, local
 from typing import Any, Callable, Mapping
@@ -36,8 +37,8 @@ PINS = {"docling-slim": "2.150.1", "docling-core": "2.107.1", "docling-parse": "
 SIGNATURES = {"get_ocr_rects": ("self", "page"), "_perform_osd": ("self", "ifilename"),
               "_parse_orientation": ("df_osd",)}
 OSD_COMMAND = "--psm 0"
-#: The image OSD saw measures round(region × scale) exactly on both axes (draft §4.4; 13 of 13
-#: calls at G1, 3 of 3 on the G2 smoke run): any difference fails closed.
+#: The image OSD saw has exactly one of the sizes ``crop_sizes`` gives its region: no tolerance
+#: (draft §4.4; G3, F1). Any other size fails closed.
 IMAGE_PX_TOL = 0
 
 
@@ -69,6 +70,31 @@ def check_preconditions(versions: Mapping[str, str | None]) -> None:
             raise TraceUnavailable(f"{name} is absent")
         if tuple(inspect.signature(function).parameters) != SIGNATURES[name]:
             raise TraceUnavailable(f"{name} has parameters {tuple(inspect.signature(function).parameters)}")
+
+
+def crop_sizes(box: Any, page_size: Any, scale: float) -> list[tuple[int, int]]:
+    """The image sizes docling-parse 7.26.0 can give a top-left region ``box`` (points) of a page of
+    ``page_size`` (points) at ``scale``, sorted; ``[]`` for a page or scale that is not positive.
+
+    ``get_page_image(scale, cropbox)`` renders the whole page on an integer canvas, then crops at the
+    effective scale canvas / page on each axis, each edge rounded on its own
+    (``docling_parse/pdf_parser.py:1766-1782``). The canvas comes from the C++ decoder, whose rule
+    Python does not show, so both candidates are given: floor or ceil of page × scale, the same rule
+    on both axes. When page × scale is not an integer, the effective scale differs from ``scale``:
+    at 841.68 pt × 3 the ceil canvas is 2526 px, and a region crossing y = 438.375 pt is cropped one
+    pixel taller than round(height × scale) (G3, F1).
+    """
+    left, top, right, bottom = (float(v) for v in box)
+    width, height = (float(v) for v in page_size)
+    if width <= 0 or height <= 0 or scale <= 0:
+        return []
+    sizes = set()
+    for rule in (math.floor, math.ceil):
+        canvas_w, canvas_h = rule(width * scale), rule(height * scale)
+        x_scale, y_scale = canvas_w / width, canvas_h / height
+        sizes.add((min(canvas_w, round(right * x_scale)) - max(0, round(left * x_scale)),
+                   min(canvas_h, round(bottom * y_scale)) - max(0, round(top * y_scale))))
+    return sorted(sizes)
 
 
 def _origin(box: Any) -> str:
@@ -132,7 +158,9 @@ class Trace:
                 trace.pages[page.page_no] = {
                     "regions": [{"box": [float(r.l), float(r.t), float(r.r), float(r.b)],
                                  "origin": _origin(r)} for r in nonzero],
-                    "scale": float(getattr(self, "scale", 0.0)), "calls": [], "region_failed": 0}
+                    "scale": float(getattr(self, "scale", 0.0)),
+                    "page_size": [float(page.size.width), float(page.size.height)],
+                    "calls": [], "region_failed": 0}
             return rects
 
         def perform_osd(self, ifilename):
@@ -200,11 +228,12 @@ class Trace:
                 if "unreadable" in call:
                     raise TraceUnavailable(f"page {page_no}: an OSD report Docling read but the trace "
                                            f"could not ({call['unreadable']})")
-                left, top, right, bottom = region["box"]
-                expected = (round((right - left) * page["scale"]), round((bottom - top) * page["scale"]))
-                if any(abs(a - b) > IMAGE_PX_TOL for a, b in zip(call["image_px"], expected)):
+                expected = crop_sizes(region["box"], page.get("page_size", (0.0, 0.0)), page["scale"])
+                if not any(all(abs(a - b) <= IMAGE_PX_TOL for a, b in zip(call["image_px"], size))
+                           for size in expected):
                     raise TraceUnavailable(f"page {page_no} region {call['call']}: OSD saw "
-                                           f"{call['image_px']} px, the region gives {list(expected)}")
+                                           f"{call['image_px']} px, the region gives "
+                                           f"{[list(size) for size in expected]}")
 
     def calls_for(self, page_no: int) -> list[dict[str, Any]]:
         """The page's ``osd.calls`` (manifest.osd_block's input), regions in call order."""

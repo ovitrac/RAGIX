@@ -3,7 +3,8 @@ perceive_docling — the OSD trace: per page, per region, with boxes; and it fai
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08
 
-S1 draft §3.3, §4.4, FREEZE_S1 §1, INTERFACES GC7, GC41 (10); P-S1.5, P-S1.13, P-S1.14. The trace's
+S1 draft §3.3, §4.4, FREEZE_S1 §1, INTERFACES GC7, GC41 (10); P-S1.5, P-S1.13, P-S1.14; G3 F1 (the
+region's image size follows docling-parse's crop). The trace's
 bookkeeping is tested on its own state; the live tests need the scan environment
 (``RAGIX_SCAN_PYTHON``, ``RAGIX_SCAN_MODELS``). Synthetic documents only.
 """
@@ -119,10 +120,18 @@ def test_the_pins_are_checked_first():
         T.check_preconditions({"docling-slim": "2.150.1", "docling-core": None, "docling-parse": "7.26.0"})
 
 
-def _state(calls=((0, [15, 30], "ok"),), regions=([0.0, 0.0, 5.0, 10.0],), commands=None, origin="TOPLEFT"):
+A4 = (595.28, 841.89)  # S4's generator pages
+F1 = (595.2, 841.68)  # page × 3 just above an integer on the height: ceil canvas 2526 px (G3, F1)
+F1B = (595.2, 841.44)  # S17's second size: 2524.32 → ceil canvas 2525 px, flip at y ≈ 618.7 pt
+
+
+def _state(calls=((0, [15, 30], "ok"),), regions=([0.0, 0.0, 5.0, 10.0],), commands=None, origin="TOPLEFT",
+           page_size=A4):
     trace = T.Trace()
     trace.pages[1] = {"regions": [{"box": list(b), "origin": origin} for b in regions], "scale": 3.0,
                       "calls": [], "region_failed": 0}
+    if page_size is not None:
+        trace.pages[1]["page_size"] = list(page_size)
     for call, image_px, status in calls:
         record = {"page_no": 1, "call": call, "image_px": image_px, "status": status}
         if status == "ok":
@@ -153,6 +162,51 @@ def test_a_consistent_trace_passes_and_gives_the_calls():
 def test_p_s1_5_an_inconsistent_trace_fails_closed(trace, match):
     with pytest.raises(T.TraceUnavailable, match=match):
         trace.check()
+
+
+# ------------------------------------------------------------------ the region's image size (G3, F1)
+
+@pytest.mark.parametrize("box,page_size,sizes", [
+    # a 586 × 789 pt region crossing y = 438.375 pt: ceil canvas one pixel taller than round(789 × 3)
+    ((4.0, 26.0, 590.0, 815.0), F1, [(1757, 2367), (1758, 2368)]),
+    # the full page, as a full-page OCR region would be
+    ((0.0, 0.0, 595.2, 841.68), F1, [(1785, 2525), (1786, 2526)]),
+    # S17's second size: a region crossing y ≈ 618.7 pt is one pixel taller; one above it is not
+    ((4.0, 26.0, 590.0, 815.0), F1B, [(1757, 2367), (1758, 2368)]),
+    ((4.0, 26.0, 590.0, 600.0), F1B, [(1757, 1722), (1758, 1722)]),
+    # an A4 region of the G2 calibration run (G2_A): the ceil canvas gives the size recorded there
+    ((44.0, 77.0, 547.0, 415.0), A4, [(1508, 1014), (1509, 1014)]),
+    # not positive: nothing is accepted
+    ((0.0, 0.0, 5.0, 10.0), (0.0, 841.68), []),
+])
+def test_crop_sizes_follow_docling_parse(box, page_size, sizes):
+    assert T.crop_sizes(box, page_size, 3.0) == sizes
+
+
+@pytest.mark.parametrize("box,page_size,image_px", [
+    ((4.0, 26.0, 590.0, 815.0), F1, [1758, 2368]),
+    ((0.0, 0.0, 595.2, 841.68), F1, [1786, 2526]),
+    ((4.0, 26.0, 590.0, 815.0), F1B, [1758, 2368]),
+    ((44.0, 77.0, 547.0, 415.0), A4, [1509, 1014]),
+])
+def test_g3_f1_the_size_docling_parse_crops_passes(box, page_size, image_px):
+    _state(calls=((0, image_px, "ok"),), regions=(box,), page_size=page_size).check()
+
+
+@pytest.mark.parametrize("box,page_size,image_px,match", [
+    # round(height × scale), the former expectation: no canvas gives it with this width
+    ((4.0, 26.0, 590.0, 815.0), F1, [1758, 2367], "OSD saw"),
+    ((4.0, 26.0, 590.0, 815.0), F1, [1758, 2369], "OSD saw"),
+    ((4.0, 26.0, 590.0, 815.0), F1B, [1758, 2369], "OSD saw"),
+    # the two canvas rules are never mixed across axes
+    ((0.0, 0.0, 595.2, 841.68), F1, [1786, 2525], "OSD saw"),
+    ((44.0, 77.0, 547.0, 415.0), A4, [1509, 1015], "OSD saw"),
+    # no page size recorded: fail closed
+    ((44.0, 77.0, 547.0, 415.0), None, [1509, 1014], "OSD saw"),
+])
+def test_g3_f1_any_other_size_fails_closed(box, page_size, image_px, match):
+    with pytest.raises(T.TraceUnavailable, match=match):
+        _state(calls=((0, image_px, "ok"),), regions=(box,), page_size=page_size).check()
 
 
 def test_failures_outside_a_traced_page_fail_closed():
