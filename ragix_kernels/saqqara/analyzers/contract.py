@@ -21,6 +21,7 @@ nothing there".
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -302,12 +303,13 @@ def _perception_abstentions(tree: dict[str, Any]) -> list[dict[str, Any]]:
 
     In order: per page, one `orientation-unresolved` per failed OSD region, whatever Docling's
     status, with the region's entry (its `region` and `status` aside) and the {`self_ref`, `part`}
-    of every node under it, in tree order (a table carries `osd_region` too, at the root); then
-    one `table-structure-uncertain` per table with no cell, an uncovered or an overcovered grid
+    of every node under it, in tree order (a table carries `osd_region` too, at the root), and
+    then one `low-ocr-confidence` when the page's `confidence.ocr_score` is a finite number below
+    `LOW_OCR_THRESHOLD` (a null score, "not measured", gives none; GC52); then one
+    `table-structure-uncertain` per table with no cell, an uncovered or an overcovered grid
     position (`table_score` is not read); then, when S1's marks artefact is not `written`, one
     `marks-not-run` for the document, listed under `saqqara.page_marks` (option (i)), counted
-    once per page, with S1's `status` and `reason`. `low-ocr-confidence` waits for its fitted
-    threshold (INTERFACES :175, GC49 QS7).
+    once per page, with S1's `status` and `reason`.
     """
     perception = (tree.get("meta") or {}).get("perception")
     if not isinstance(perception, dict):
@@ -339,6 +341,17 @@ def _perception_abstentions(tree: dict[str, Any]) -> list[dict[str, Any]]:
                 "locator": {"page": number, "region": region.get("region")},
                 "reason": "orientation-unresolved",
                 "signals": {**{k: v for k, v in region.items() if k not in ("region", "status")}, "items": items},
+                "count": 1,
+            })
+        confidence = (page.get("facts") or {}).get("confidence")
+        score = confidence.get("ocr_score") if isinstance(confidence, dict) else None
+        if (isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score)
+                and score < LOW_OCR_THRESHOLD):
+            records.append({
+                "analyzer": "saqqara.perception",
+                "locator": {"page": number},
+                "reason": "low-ocr-confidence",
+                "signals": {"ocr_score": score},
                 "count": 1,
             })
     for node in nodes:
@@ -388,11 +401,20 @@ def tree_abstention_records(tree: dict[str, Any]) -> list[dict[str, Any]]:
 #: The share of a box that must lie inside a region for the box to count as under it:
 #: area(box ∩ region) / area(box) ≥ COVERAGE_TAU. One constant for two uses (WP-SCAN,
 #: INTERFACES F11): the perceived reader's item fact `osd_region` (an item under a failed
-#: OSD region, GC45 Q3), and the join of a second reading's words to perceived items. 0.5 is
-#: provisional; the value is fitted on calibration seeds from {0.3, 0.5, 0.7} and then tested
-#: once on disjoint test seeds (FREEZE_S2 §7 M4). Owned by the reader's lane; imported, never
-#: redefined, by the analyzers that join on it.
+#: OSD region, GC45 Q3), and the join of a second reading's words to perceived items. 0.5 was
+#: chosen from {0.3, 0.5, 0.7} on the calibration seeds and frozen at G2 (FREEZE_S2 §7 M4;
+#: INTERFACES GC50, v1.0.106), then tested once on the disjoint test seeds (GC50, v1.0.114).
+#: Owned by the reader's lane; imported, never redefined, by the analyzers that join on it.
 COVERAGE_TAU = 0.5
+
+
+#: The `ocr_score` below which a perceived page gets `low-ocr-confidence`: the rule is
+#: `ocr_score < LOW_OCR_THRESHOLD`, and a null score ("not measured") gives none (FREEZE_S2 §7 M6;
+#: INTERFACES GC52, v1.0.115). Fitted on the G2 calibration split, where a page is bad iff the
+#: strict CER over its clear lines exceeds B = 0.02. The classes overlap; the fewest misclassified
+#: pages, 17 of 123, are reached on one interval, (0.9233496998161764, 0.9233746160504204], and the
+#: value is its midpoint. The interval is 0.0000249 wide, so the value is written at full precision.
+LOW_OCR_THRESHOLD = 0.9233621579332985
 
 
 ABSTENTION_SOURCES = {
