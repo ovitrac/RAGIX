@@ -1,5 +1,5 @@
 """
-Gate K10 — the text-layer probe the route reads (K10.21's measurements).
+Gate K10 — the text-layer probe, and the route rule that reads it (K10.21).
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-13
 
@@ -7,7 +7,8 @@ WP-SCAN G2, M3 (draft §5.1; FREEZE_S2 1.6 and §7 M3; INTERFACES v1.0.116, GC34
 measures, per page, the five keys the route reads and the three measures the fit reads.
 These tests build their own pdfs with a small byte writer, so that a claim about the probe
 rests on bytes written here and not on another lane's generator; the cross-check against
-S4's synthetic set is the calibration measurement (G2_prep/S2_route_fit/, F5).
+S4's synthetic set is the calibration measurement (G2_prep/S2_route_fit/, F5). The last part
+tests the rule, `text_layer_route`, and its three thresholds, fitted by that measurement.
 
 Unless a test says otherwise, a page is 200 x 200 pt, `F1` is Courier (WinAnsi, no
 `/Widths`: advance 0.6 em, ascent 0.629 em, descent 0.157 em from the base-14 metrics), and
@@ -19,11 +20,20 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
+import re
 from pathlib import Path
 
 import pytest
 
+import ragix_kernels
 from ragix_kernels.saqqara.adapters.pdf import MAX_FORM_DEPTH
+from ragix_kernels.saqqara.analyzers.contract import (
+    COVERED_SHARE_THRESHOLD,
+    IMAGE_COVER_THRESHOLD,
+    INVISIBLE_SHARE_THRESHOLD,
+    text_layer_route,
+)
 from ragix_kernels.saqqara.adapters.text_layer_probe import (
     CHAR_KEYS,
     MEASURE_KEYS,
@@ -646,3 +656,160 @@ def test_the_probe_is_pure_and_repeatable(tmp_path):
     before = sorted((p.name, p.stat().st_size) for p in tmp_path.iterdir())
     assert probe(path) == probe(str(path))
     assert sorted((p.name, p.stat().st_size) for p in tmp_path.iterdir()) == before
+
+
+# ------------------------------------------------------------------- K10.21, the route
+
+#: S-2's gaps (G2_prep/S2_route_fit/out/fit.json aba8663d8526d4e5): the must-not side's highest
+#: value and the must-route side's lowest, for R1, R1' and R2.
+_R1_GAP = (0.0, 1.0)
+_R1P_GAP = (0.0, 1.0)
+_R2_GAP = (0.12514247704569487, 1.0)
+ROUTE = "invisible-text-layer"
+
+
+def inputs(shown=100, invisible=0, covered=0, clip_only=0, cover=1.0) -> dict:
+    return {"chars_shown": shown, "chars_invisible": invisible, "chars_covered": covered,
+            "chars_clip_only": clip_only, "full_page_image": cover}
+
+
+def test_the_three_thresholds_are_the_midpoints_of_s2s_gaps():
+    assert (INVISIBLE_SHARE_THRESHOLD, COVERED_SHARE_THRESHOLD, IMAGE_COVER_THRESHOLD) == (
+        0.5, 0.5, 0.5625712385228474)
+    for value, (low, high) in ((INVISIBLE_SHARE_THRESHOLD, _R1_GAP), (COVERED_SHARE_THRESHOLD, _R1P_GAP),
+                               (IMAGE_COVER_THRESHOLD, _R2_GAP)):
+        assert value == (low + high) / 2
+        assert low < value < high
+
+
+def test_each_threshold_and_the_rule_are_defined_once_in_the_analyzers_contract():
+    root = Path(ragix_kernels.__file__).parent
+    for name in ("INVISIBLE_SHARE_THRESHOLD", "COVERED_SHARE_THRESHOLD", "IMAGE_COVER_THRESHOLD",
+                 "def text_layer_route"):
+        pattern = re.compile(r"^\s*" + re.escape(name) + (r"\s*=" if not name.startswith("def") else r"\b"),
+                             re.M)
+        homes = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if pattern.search(p.read_text()))
+        assert homes == ["saqqara/analyzers/contract.py"], (name, homes)
+
+
+@pytest.mark.parametrize("page, reason", [
+    (inputs(invisible=50), ROUTE),
+    (inputs(invisible=49), None),
+    (inputs(covered=50), ROUTE),
+    (inputs(covered=49), None),
+    (inputs(invisible=49, covered=49), None),
+    (inputs(invisible=50, cover=IMAGE_COVER_THRESHOLD), ROUTE),
+    (inputs(invisible=50, cover=math.nextafter(IMAGE_COVER_THRESHOLD, 0.0)), None),
+    (inputs(invisible=100, cover=0.0), None),
+    (inputs(shown=0, cover=1.0), None),
+    (inputs(shown=0, invisible=5, covered=5, cover=1.0), None),
+    (inputs(clip_only=100), None),
+    (inputs(shown=2256, invisible=1128, cover=0.0), None),
+    (inputs(shown=2256, invisible=1128, cover=1.0), ROUTE),
+])
+def test_the_route_at_each_threshold(page, reason):
+    """Each rule reads "value >= threshold". No character shown gives None before any share is
+    read. Mode 7 never enters it. S13b′'s share, 1128/2256, sits exactly on R1's threshold: R1
+    passes it, and R2 decides."""
+    assert text_layer_route(page) == reason
+
+
+@pytest.mark.parametrize("name, shown, invisible, covered, cover, reason", [
+    ("S13a p1", 1315, 1315, 0, 1.0, ROUTE),
+    ("S13a p2", 1402, 1402, 0, 1.0, ROUTE),
+    ("S13d p1", 1501, 0, 1501, 1.0, ROUTE),
+    ("S13e p1", 1397, 1397, 0, 1.0, ROUTE),
+    ("S13b p1", 1351, 1351, 0, 0.12514247704569487, None),
+    ("S13b' p1", 2256, 1128, 0, 0.0, None),
+    ("S13c' p1", 1439, 0, 0, 1.0, None),
+    ("S13a' p1", 1363, 1363, 0, 1.0, ROUTE),
+    ("S13c p1", 0, 0, 0, 1.0, None),
+    ("S13e p2", 0, 0, 0, 1.0, None),
+])
+def test_s2s_calibration_pages_route_as_fitted(name, shown, invisible, covered, cover, reason):
+    """The probe's values on the calibration split (S-2's out/probe.json ef826a8b34723bb5): the
+    must-route pages route, the must-not pages do not; S13a' routes by its inputs (native by
+    reference, FREEZE_S4 :132 "reported"); a page with no layer gives None."""
+    assert text_layer_route(inputs(shown, invisible, covered, 0, cover)) == reason
+
+
+class _Watched(dict):
+    """A page dict that records every key the rule looks up."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.looked: list[str] = []
+
+    def __getitem__(self, key):
+        self.looked.append(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self.looked.append(key)
+        return super().get(key, default)
+
+    def __iter__(self):
+        raise AssertionError("the rule iterates over the page")
+
+    def keys(self):
+        raise AssertionError("the rule lists the page's keys")
+
+    def items(self):
+        raise AssertionError("the rule lists the page's items")
+
+
+def test_the_rule_reads_only_its_five_keys():
+    page = _Watched(inputs(invisible=60), chars_unmapped=None, chars_extent_unknown=-1,
+                    image_placements="not read", page=0)
+    assert text_layer_route(page) == ROUTE
+    assert set(page.looked) == set(ROUTE_KEYS)
+
+
+_COUNTS = ("chars_shown", "chars_invisible", "chars_covered", "chars_clip_only")
+_REFUSED = (
+    [(key, None, "null") for key in ROUTE_KEYS]
+    + [(key, True, "bool") for key in ROUTE_KEYS]
+    + [(key, False, "bool") for key in _COUNTS]
+    + [(key, value, "integer") for key in _COUNTS for value in (1.5, 3.0, "3", -1)]
+    + [("full_page_image", value, "finite") for value in (math.nan, math.inf, -math.inf, -0.1, 1.1, "0.5")]
+)
+
+
+@pytest.mark.parametrize("key, value, kind", _REFUSED)
+def test_a_value_the_rule_cannot_trust_raises_naming_its_key(key, value, kind):
+    page = inputs(invisible=60)
+    page[key] = value
+    with pytest.raises(ValueError, match=re.escape(key)):
+        text_layer_route(page)
+
+
+@pytest.mark.parametrize("key", ROUTE_KEYS)
+def test_a_missing_key_raises_naming_it(key):
+    page = inputs(invisible=60)
+    del page[key]
+    with pytest.raises(ValueError, match=re.escape(key) + " is missing"):
+        text_layer_route(page)
+
+
+@pytest.mark.parametrize("content, reason", [
+    (b"BT /F1 10 Tf 3 Tr 20 100 Td (ab) Tj ET" + FULL, ROUTE),
+    (b"BT /F1 10 Tf 3 Tr 20 100 Td (ab) Tj ET" + place(0, 0, 200, 100), None),
+    (b"BT /F1 10 Tf 20 100 Td (ab) Tj ET" + FULL, ROUTE),
+    (FULL + b"BT /F1 10 Tf 20 100 Td (ab) Tj ET", None),
+    (b"BT /F1 10 Tf 7 Tr 20 100 Td (ab) Tj ET" + FULL, None),
+    (FULL, None),
+])
+def test_the_rule_over_the_probe(tmp_path, content, reason):
+    """Mode 3 under a full image routes, under half the page it does not; a visible layer drawn
+    before a full image routes and one drawn after it does not; mode 7 is never hidden text; a
+    page with no text gives None."""
+    page, _ = run(tmp_path, content)
+    assert text_layer_route(page) == reason
+
+
+def test_a_page_the_probe_nulled_never_routes_in_silence(tmp_path):
+    doc = Doc()
+    f2 = type0(doc, encoding=b"/UniJIS-UCS2-H")
+    page, _ = run(tmp_path, b"BT /F2 10 Tf 3 Tr 20 100 Td <0001> Tj ET" + FULL, doc=doc, fonts={"F2": f2})
+    with pytest.raises(ValueError, match="chars_shown is null"):
+        text_layer_route(page)
