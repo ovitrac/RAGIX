@@ -595,6 +595,9 @@ def _marks_doc(S, gt: dict, *, marks=None, undecided=None, refusals=None) -> dic
                  "rotation_applied": p["frame_check"]["rotation_expected"],
                  "content_rotation": None if unresolved else 0, "content_rotation_conf": None if unresolved else 12.5,
                  "content_rotation_source": "orientation/1", "skew_deg": 0.0}
+        if "word_order_check" in S.FRAME_KEYS:
+            frame.update(word_order_rotation=None, word_order_source="reading2/1",
+                         word_order_check=None if unresolved else "unavailable")
         page_marks = sorted((build(S, hdr, frame, n) for build in (marks or {}).get(n, [])), key=S.mark_order)
         held = sorted((build(S, hdr, frame, n) for build in (undecided or {}).get(n, [])), key=S.undecided_order)
         examined = {d: {"candidates": 0, "typed": 0, "undecided": 0, "dropped": {}} for d in S.EXAMINED_DETECTORS}
