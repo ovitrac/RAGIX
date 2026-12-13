@@ -417,6 +417,67 @@ COVERAGE_TAU = 0.5
 LOW_OCR_THRESHOLD = 0.9233621579332985
 
 
+#: The text-layer route's three thresholds (FREEZE_S2 1.6 and §7 M3; INTERFACES GC34, v1.0.116).
+#: A page that shows characters goes to perception for `invisible-text-layer` iff (R1 or R1′) and
+#: R2, each read as "value ≥ threshold": R1 is the share of codes shown in mode 3
+#: (chars_invisible / chars_shown), R1′ the share in a visible mode covered by an image placed
+#: later (chars_covered / chars_shown), and R2 the largest share of the page box one image covers
+#: (full_page_image). Fitted on the G2 calibration split by the placement rule M3 shares with M6
+#: (GC52, v1.0.115). Every class separates, so each value is its gap's midpoint (S-2, the workspace
+#: measurement's `out/fit.json` aba8663d8526d4e5): R1 and R1′ on (0.0, 1.0], S13c′ against the
+#: layers hidden by mode (S13a, S13e p1) and by z-order (S13d); R2 on (0.12514247704569487, 1.0],
+#: S13b and S13b′ against those four pages, written at full precision.
+INVISIBLE_SHARE_THRESHOLD = 0.5
+COVERED_SHARE_THRESHOLD = 0.5
+IMAGE_COVER_THRESHOLD = 0.5625712385228474
+
+#: The five per-page keys the probe measures and the route reads (FREEZE_S2 1.6).
+_TEXT_LAYER_ROUTE_KEYS = ("chars_shown", "chars_invisible", "chars_covered", "chars_clip_only",
+                          "full_page_image")
+
+
+def text_layer_route(page_inputs: dict[str, Any]) -> Optional[str]:
+    """The reason the text-layer rule gives one page: `"invisible-text-layer"`, or None.
+
+    It reads only the five keys the probe measures (`adapters/text_layer_probe.py`), never the
+    layer's text. A page that shows no character gives None: it has no layer to distrust, and the
+    route's other reason, no-text-layer, comes from the native reader. Otherwise the page routes
+    iff its mode-3 share reaches INVISIBLE_SHARE_THRESHOLD or its covered share reaches
+    COVERED_SHARE_THRESHOLD, and one image covers at least IMAGE_COVER_THRESHOLD of its page box.
+    `chars_clip_only` is checked and never enters the rule: mode 7 is recorded only (FREEZE_S2 §7
+    M6).
+
+    It never decides on a value it cannot trust (INTERFACES GC34, QS-3). A missing or null key, a
+    bool, a count that is not a non-negative integer, or a cover that is not a finite number in
+    [0, 1] raises ValueError naming the key. So a page the probe nulled never routes in silence:
+    the kernel states that page's route before it calls this.
+    """
+    values: dict[str, Any] = {}
+    for key in _TEXT_LAYER_ROUTE_KEYS:
+        try:
+            value = page_inputs[key]
+        except KeyError:
+            raise ValueError(f"text_layer_route: {key} is missing") from None
+        if value is None:
+            raise ValueError(f"text_layer_route: {key} is null")
+        if isinstance(value, bool):
+            raise ValueError(f"text_layer_route: {key} is a bool: {value!r}")
+        if key == "full_page_image":
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"text_layer_route: {key} is not a finite number in [0, 1]: {value!r}")
+        elif not isinstance(value, int) or value < 0:
+            raise ValueError(f"text_layer_route: {key} is not a non-negative integer: {value!r}")
+        values[key] = value
+    shown = values["chars_shown"]
+    if shown == 0:
+        return None
+    hidden = (values["chars_invisible"] / shown >= INVISIBLE_SHARE_THRESHOLD
+              or values["chars_covered"] / shown >= COVERED_SHARE_THRESHOLD)
+    if hidden and values["full_page_image"] >= IMAGE_COVER_THRESHOLD:
+        return "invisible-text-layer"
+    return None
+
+
 ABSTENTION_SOURCES = {
     "grid_tables": AbstentionSource(
         records="abstained", reason="rule", locator=("flow", "table_index")),
