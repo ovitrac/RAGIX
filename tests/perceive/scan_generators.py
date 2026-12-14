@@ -1143,7 +1143,11 @@ SCAN_PRESETS: dict[str, Preset] = {
     "sweep_jpeg": Preset("sweep_jpeg", 300, 0.0, False, (0.0, 0.0), (0.0, 0.0), 0.0, None, (95, 75, 50, 30)),
     "sweep_dpi": Preset("sweep_dpi", 300, 0.0, False, (0.0, 0.0), (0.0, 0.0), 0.0, None, None),
 }
-STORAGES = {"upright": 0, "rot90key": 90, "sideways90": 90}
+STORAGES = {"upright": 0, "rot90key": 90, "sideways90": 90, "rot180key": 180, "rot270key": 270, "cropinset": 0}
+# set_g3 L6: the /Rotate that restores the upright display after a keyed storage turn
+# (counter-clockwise in pixels, /Rotate clockwise), and the crop twin's CropBox inset
+STORAGE_ROTATE = {"rot90key": 90, "rot180key": 180, "rot270key": 270}
+CROPINSET_PT = (24.0, 14.0, 30.0, 18.0)  # (left, bottom, right, top): the displayed frame starts at (24, 18)
 
 
 # --------------------------------------------------------------- frame algebra
@@ -1411,11 +1415,16 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
     # page boxes and display
     k_total = (k_recipe + k_store) % 360
     mw, mh = (page.h_pt, page.w_pt) if k_total in (90, 270) else (page.w_pt, page.h_pt)
-    rotate = (page.rotate_key + (90 if storage == "rot90key" else 0)) % 360
+    rotate = (page.rotate_key + STORAGE_ROTATE.get(storage, 0)) % 360
+    crop_inset = page.crop_inset
+    if storage == "cropinset":  # set_g3 L6: the twin's CropBox, off the origin
+        if crop_inset:
+            raise ScanGenError("a cropinset twin is built from a page without a CropBox of its own")
+        crop_inset = CROPINSET_PT
     U = _mul(_mat(mw / cur_w, 0, 0, 0, mh / cur_h, 0), P)  # design pt -> unrotated pt
     placed = placement_rect(page)
     if placed:  # set_g3 S13h/S13i: the scan scaled and centred on a page of its own size
-        if k_total or rotate or page.crop_inset:
+        if k_total or rotate or crop_inset:
             raise ScanGenError("a placed scan is upright, without /Rotate or a CropBox")
         x0p, ybp, iwp, ihp = placed
         mw, mh = (float(v) for v in page.placement["page_pt"])
@@ -1423,8 +1432,8 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
     cropbox = None
     cw, ch = mw, mh
     C = _mat(1, 0, 0, 0, 1, 0)
-    if page.crop_inset:
-        il, ib, ir, it = page.crop_inset
+    if crop_inset:
+        il, ib, ir, it = crop_inset
         cropbox = (il, ib, mw - ir, mh - it)
         C = _mat(1, 0, -il, 0, 1, -it)
         cw, ch = mw - il - ir, mh - ib - it
@@ -1439,6 +1448,11 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
                         k_raster=k_total, k_pixels=k_recipe, content_rotation=content_rotation, angle_offset=angle_offset,
                         degradations=degradations, ids=ids, ops=ops, stored=stored)
     truth["storage"] = storage  # a page field (FREEZE_S4 :101); the storage turn is not one of the steps
+    if storage == "cropinset":  # the inset keeps every item inside the crop: refused otherwise
+        outside = [box for box in _scan_boxes(truth)
+                   if box[0] < -0.01 or box[1] < -0.01 or box[2] > dw + 0.01 or box[3] > dh + 0.01]
+        if outside:
+            raise ScanGenError(f"cropinset: {len(outside)} truth boxes leave the CropBox, first {outside[0]}")
     if placed:
         content = [("image", k, (iwp, 0, 0, ihp * (rows[k + 1] - rows[k]) / H_img, x0p,
                                  ybp + ihp * (H_img - rows[k + 1]) / H_img)) for k in range(len(pdf_images))]
@@ -1446,6 +1460,19 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
         content = [("image", k, (mw, 0, 0, mh * (rows[k + 1] - rows[k]) / H_img, 0, mh * (H_img - rows[k + 1]) / H_img))
                    for k in range(len(pdf_images))]
     return ScanPage(pdf_images, (mw, mh), rotate, cropbox, truth, content)
+
+
+def _scan_boxes(obj):
+    """Every ``bbox_scan_pt`` in a truth page, at any depth."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "bbox_scan_pt" and v is not None:
+                yield v
+            else:
+                yield from _scan_boxes(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _scan_boxes(v)
 
 
 def _poly_box(poly):
@@ -3869,9 +3896,12 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
 ] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
   + [_r(f"{d}s", None, (), p, n, "sideways90", d) for d, p, n in
-     (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6))])
+     (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6))]
+  # set_g3 L6: three more storage twins of S01 (ids ruled with S1: S01r180, S01r270, S01crop)
+  + [_r(f"S01{suffix}", None, (), "clean", 3, storage, "S01") for suffix, storage in
+     (("r180", "rot180key"), ("r270", "rot270key"), ("crop", "cropinset"))])
 
-G3_RECIPES = ("S13f", "S13g", "S13h", "S13i", "S13j", "S13k", "S13l", "S17")  # set_g3's documents, added stage by stage
+G3_RECIPES = ("S13f", "S13g", "S13h", "S13i", "S13j", "S13k", "S13l", "S17", "S01r180", "S01r270", "S01crop")  # set_g3's documents, added stage by stage
 
 
 # ------------------------------------------------------------------- generate
@@ -3940,7 +3970,7 @@ def split_of(recipe: str, preset: str, seed: int) -> str | None:
 
 
 _DOC_ID = re.compile(r"^syn_(?P<recipe>[A-Za-z0-9]+)_(?P<preset>[a-z0-9_]+)_s(?P<seed>[0-9]+)$")
-_TWIN_SUFFIX = {"rot90key": "r", "sideways90": "s"}
+_TWIN_SUFFIX = {"rot90key": "r", "sideways90": "s", "rot180key": "r180", "rot270key": "r270", "cropinset": "crop"}
 
 
 def parse_doc_id(doc_id: str) -> tuple[str, str, int]:
