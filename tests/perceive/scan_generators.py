@@ -635,14 +635,20 @@ class DesignPage:
     mask that the contrast measurement subtracts.
     """
 
-    def __init__(self, fonts: FontSet, lang: str, landscape: bool = False, tag: str = "1"):
+    def __init__(self, fonts: FontSet, lang: str, landscape: bool = False, tag: str = "1",
+                 size: tuple[float, float] | None = None):
         np, Image, ImageDraw, *_ = _require_deps()
+        if size is not None and landscape:
+            raise ScanGenError("a page size override is given as (width, height); landscape does not apply")
         self.tag = tag  # design page number: keys are unique across a document
         self.np, self.Image, self.ImageDraw = np, Image, ImageDraw
         self.fonts = fonts
         self.lang = lang
         self.landscape = landscape
-        self.w_pt, self.h_pt = (A4_PT[1], A4_PT[0]) if landscape else A4_PT
+        if size is not None:  # R20: a page off A4 (set_g3 S17); the truth's sizes follow it
+            self.w_pt, self.h_pt = float(size[0]), float(size[1])
+        else:
+            self.w_pt, self.h_pt = (A4_PT[1], A4_PT[0]) if landscape else A4_PT
         self.wpx = round_half_up(self.w_pt * MASTER_DPI / 72.0)
         self.hpx = round_half_up(self.h_pt * MASTER_DPI / 72.0)
         self.sx = self.wpx / self.w_pt
@@ -755,10 +761,8 @@ class DesignPage:
         self.lines.append(line)
         return line
 
-    def flow(self, text: str, *, family: str = "sans", size: float = 10.0, role: str = "body",
-             x: float | None = None, width: float | None = None, gap: float = 1.35) -> list[dict]:
-        """Wrap ``text`` to the width, one ground-truth line per printed line."""
-        x = self.margin if x is None else x
+    def wrap(self, text: str, *, family: str = "sans", size: float = 10.0, width: float | None = None) -> list[str]:
+        """The printed lines ``flow`` would draw for ``text``, without drawing them."""
         width = self.content_width if width is None else width
         words, wrapped, cur = text.split(), [], ""
         for w in words:
@@ -770,6 +774,13 @@ class DesignPage:
                 cur = trial
         if cur:
             wrapped.append(cur)
+        return wrapped
+
+    def flow(self, text: str, *, family: str = "sans", size: float = 10.0, role: str = "body",
+             x: float | None = None, width: float | None = None, gap: float = 1.35) -> list[dict]:
+        """Wrap ``text`` to the width, one ground-truth line per printed line."""
+        x = self.margin if x is None else x
+        wrapped = self.wrap(text, family=family, size=size, width=width)
         out = []
         self.leftover = ""
         for i, t in enumerate(wrapped):  # what does not fit is not drawn, so it is not in the truth
@@ -1660,8 +1671,9 @@ class DocBuilder:
     def st(self, purpose: str) -> Stream:
         return Stream(self.seed, f"content:{self.base}:{purpose}")
 
-    def new_page(self, *, landscape: bool = False, recipes: Sequence[str] = ()) -> DesignPage:
-        page = DesignPage(self.fonts, self.lang, landscape, tag=str(len(self.pages) + 1))
+    def new_page(self, *, landscape: bool = False, recipes: Sequence[str] = (),
+                 size: tuple[float, float] | None = None) -> DesignPage:
+        page = DesignPage(self.fonts, self.lang, landscape, tag=str(len(self.pages) + 1), size=size)
         page.recipes.extend(recipes)
         self.pages.append(page)
         return page
@@ -2578,6 +2590,81 @@ def doc_s16(b: DocBuilder) -> None:
     _body_paragraphs(pages[3], st, lang, n_par=3)
 
 
+# -- set_g3 (S4's L5/L6 proposal, pinned at INTERFACES v1.0.116) ------------------------
+# R20: a scan page off A4 whose OCR canvas rounds up. The OCR renders a page at
+# scale 3 on a canvas of ceil(3 h) px, so its effective scale is ceil(3 h) / h. A
+# region edge below y* lands 0.5 px or more lower than at scale 3, and a region
+# that crosses y* is cropped 1 px taller than the region gives (S1's root cause,
+# verified by Coord). On A4, y* = 1275.6 pt, beyond the page.
+
+OCR_SCALE = 3
+S17_SIZES = ((595.2, 841.68), (595.2, 841.44))  # by seed parity: 2480 x 3507 and 2480 x 3506 px at 300 dpi
+R20_LINES = 12  # the crossing paragraph's designed length, about 80 pt on each side of y*
+R20_MIN_PT = 20.0  # the reach on each side of y* the build asserts
+
+
+def ocr_flip_line_pt(h_pt: float, scale: int = OCR_SCALE) -> float:
+    """y*, in pt from the top: where ``scale * y`` and ``ceil(scale * h) / h * y``
+    part by 0.5 px. Infinite when ``scale * h`` is a whole number."""
+    excess = math.ceil(scale * h_pt) / h_pt - scale
+    return math.inf if excess <= 0 else 0.5 / excess
+
+
+def r20_check_crossing(lines: Sequence[dict], y_star: float, min_pt: float = R20_MIN_PT) -> tuple[float, float]:
+    """The paragraph's top and bottom (design pt); a paragraph that does not cross
+    y* by ``min_pt`` on each side is refused."""
+    if not lines:
+        raise ScanGenError("R20: the crossing paragraph has no line")
+    top, bottom = min(ln["box"][1] for ln in lines), max(ln["box"][3] for ln in lines)
+    if top > y_star - min_pt or bottom < y_star + min_pt:
+        raise ScanGenError(f"R20: the paragraph spans [{top:.1f}, {bottom:.1f}] pt; it must cross "
+                           f"y* = {y_star:.1f} pt by {min_pt} pt on each side")
+    return top, bottom
+
+
+def r20_crossing_paragraph(page: DesignPage, st: Stream, lang: str, y_star: float,
+                           n_lines: int = R20_LINES) -> dict:
+    """R20: body paragraphs down to the crossing paragraph, which starts half its
+    length above y*, then body paragraphs to the footer. The crossing paragraph
+    is recorded as a truth paragraph, and checked by ``r20_check_crossing``."""
+    step = 10.0 * 1.35  # flow's line step at 10 pt
+    start = y_star - n_lines * step / 2.0
+    if not (page.y <= start and start + (n_lines + 1) * step <= page.bottom):
+        raise ScanGenError(f"R20: y* = {y_star:.1f} pt leaves no room for the crossing paragraph "
+                           f"on a page {page.h_pt} pt high")
+    while True:  # paragraphs above, each kept whole
+        text = " ".join(st.choice(BODY[lang]) for _ in range(st.randint(3, 5)))
+        if page.y + len(page.wrap(text)) * step + 8.0 > start:
+            break
+        page.flow(text)
+        page.y += 8.0
+    page.y = start
+    sentences: list[str] = []
+    while len(page.wrap(" ".join(sentences))) < n_lines:
+        sentences.append(st.choice(BODY[lang]))
+    lines = page.flow(" ".join(sentences))
+    if page.leftover:
+        raise ScanGenError("R20: the crossing paragraph runs past the footer")
+    r20_check_crossing(lines, y_star)
+    g = {"_key": page._key("P"), "line_keys": [ln["_key"] for ln in lines]}
+    page.paragraphs.append(g)
+    page.y += 8.0
+    _body_paragraphs(page, st, lang, n_par=3)
+    return g
+
+
+def doc_s17(b: DocBuilder) -> None:
+    """S17 (set_g3, L8): page 1 is a scan page off A4 (R20), 595.2 x 841.68 pt at an
+    even seed and 595.2 x 841.44 pt at an odd one, with a paragraph across y*;
+    page 2 is a standard A4 scan page, which shows whether a refusal of page 1
+    stays on its page or takes the whole document."""
+    b.band = True
+    page = b.new_page(recipes=("R02", "R20"), size=S17_SIZES[b.seed % 2])
+    r20_crossing_paragraph(page, b.st(f"body:{page.tag}"), b.lang, ocr_flip_line_pt(page.h_pt))
+    page2 = b.new_page(recipes=("R02",))
+    _body_paragraphs(page2, b.st(f"body:{page2.tag}"), b.lang, n_par=7)
+
+
 def doc_s07(b: DocBuilder) -> None:
     """S07: rotated frames (/Rotate 270 and 180), sideways sparse pages, a CropBox."""
     r03_table_page(b, recipe="R03a")
@@ -3172,10 +3259,14 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("G4C", doc_g4c, ("R09",), "office", 4),
     _r("G4G", doc_g4g, ("R09",), "hard", 8),
     _r("G4D", doc_g4d, ("R10", "R10b"), "office", 2),
+    # set_g3 (S4 proposal, pinned v1.0.116): L5, L6 and S17
+    _r("S17", doc_s17, ("R02", "R20"), "office", 2),
 ] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
   + [_r(f"{d}s", None, (), p, n, "sideways90", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6))])
+
+G3_RECIPES = ("S17",)  # set_g3's documents, added stage by stage
 
 
 # ------------------------------------------------------------------- generate
