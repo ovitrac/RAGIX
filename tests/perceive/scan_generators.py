@@ -390,10 +390,38 @@ class PdfPage:
     rotate: int = 0
     cropbox: tuple[float, float, float, float] | None = None
     uses_courier: bool = False
+    type3: Type3Font | None = None  # set_g3 S13k/S13l: resource /T1
+
+
+@dataclass
+class Type3Font:
+    """A Type3 bitmap font as written (set_g3 L5 case (iv)): code k + 1 shows the
+    glyph named ``names[k]`` (``/Differences``), with no ``/ToUnicode``. Glyph
+    space is 1/1000 em (``/FontMatrix`` [0.001 0 0 0.001 0 0]); ``widths`` are
+    the numbers written in ``/Widths`` and in each procedure's ``d1``."""
+
+    names: list[str]
+    widths: list[float]
+    procs: list[bytes]
+    bbox: tuple[int, int, int, int]
+    codes: dict[str, int]  # character -> code
 
 
 def _stream_obj(payload: bytes, extra: str = "") -> bytes:
     return f"<< /Length {len(payload)}{extra} >>\nstream\n".encode("ascii") + payload + b"\nendstream"
+
+
+def _type3_objects(font: Type3Font, add) -> int:
+    """The glyph procedures, then the font dictionary; returns its object number."""
+    procs = [add(_stream_obj(proc)) for proc in font.procs]
+    n = len(font.names)
+    body = ("<< /Type /Font /Subtype /Type3 /FontBBox [" + " ".join(str(v) for v in font.bbox) + "]"
+            " /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << "
+            + " ".join(f"{name} {o} 0 R" for name, o in zip(font.names, procs, strict=True)) + " >>"
+            " /Encoding << /Type /Encoding /Differences [1 " + " ".join(font.names) + "] >>"
+            f" /FirstChar 1 /LastChar {n} /Widths [" + " ".join(_num(w) for w in font.widths) + "]"
+            " /Resources << >> >>")
+    return add(body.encode("ascii"))
 
 
 def build_pdf(pages: list[PdfPage], title: str) -> bytes:
@@ -429,9 +457,12 @@ def build_pdf(pages: list[PdfPage], title: str) -> bytes:
             else:
                 ops += item[1]
         contents = add(_stream_obj(bytes(ops)))
+        fonts = [f"/F1 {font_obj} 0 R"] if page.uses_courier else []
+        if page.type3 is not None:
+            fonts.append(f"/T1 {_type3_objects(page.type3, add)} 0 R")
         res = "<< /XObject << " + " ".join(f"/Im{i + 1} {o} 0 R" for i, o in enumerate(img_objs)) + " >>"
-        if page.uses_courier:
-            res += f" /Font << /F1 {font_obj} 0 R >>"
+        if fonts:
+            res += " /Font << " + " ".join(fonts) + " >>"
         res += " >>"
         mb = f"[0 0 {_num(page.mediabox[0])} {_num(page.mediabox[1])}]"
         body = f"<< /Type /Page /Parent 2 0 R /MediaBox {mb}"
@@ -1232,6 +1263,7 @@ class ScanPage:
     truth: dict
     content: list[tuple]
     uses_courier: bool = False
+    type3: Type3Font | None = None
 
 
 def _geometry(img, ops, *, mask: bool = False):
@@ -1550,7 +1582,7 @@ def _page_truth(page: DesignPage, *, file_page, D, UC, P, raster, mediabox, crop
             rec.update({"bbox_design_pt": _qbox(_poly_box(back)), "bbox_scan_pt": _qbox(b0),
                         "polygon_scan_pt": _qpoly(_box_poly(b0)),
                         "bbox_unrotated_pt": _qbox(_poly_box([_apply(UC, x, y) for x, y in back]))})
-        elif line.get("_courier"):  # a native line: drawn by the PDF, so it cannot leave the stored raster
+        elif line.get("_courier") or line.get("_t3"):  # a native line: drawn by the PDF, never clipped
             rec.update(boxes(line["box"], raster_element=False))
         else:
             rec.update(boxes(line.get("poly") or line["box"]))
@@ -2927,6 +2959,8 @@ def _layer_design(b: DocBuilder, page: DesignPage) -> None:
         raise ScanGenError("an R17 overlay goes with a poor layer")
     if q in ("good", "native", "misaligned"):
         for ln in page.lines:
+            if ln.get("_type3"):  # set_g3 S13k/S13l: shown in a Type3 font, decodable to no text
+                continue
             errs = ([{"type": "misplace", "detail": {"line": ln["_key"], "frame": "upright-normalised"}}]
                     if q == "misaligned" else [])
             lines.append({"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": errs,
@@ -3002,6 +3036,74 @@ def _courier_line(text: str, x0: float, top: float, x1: float, size: float, page
     ops = (f"BT /F1 {_num(s)} Tf {_num(tz)} Tz {mode} Tr 1 0 0 1 {_num(x)} {_num(yb)} Tm ".encode("ascii")
            + pdf_text_string(text) + b" Tj ET\n")
     return ops, box, adv
+
+
+# set_g3 L5 case (iv): text shown in a Type3 bitmap font. Each glyph is an image
+# mask rendered from the pinned DejaVu Sans at TYPE3_EM_PX px per em, named
+# /<prefix>1, /<prefix>2, ... in /Differences, with no /ToUnicode. The names lie
+# outside the Adobe Glyph List, so pypdf maps no code to Unicode: S2's probe counts
+# every code in chars_unmapped (pypdf 6.17.0, _cmap.get_encoding). Extents are
+# readable: /Widths, /FontMatrix without skew, /FontBBox for the band.
+
+TYPE3_EM_PX = 64
+
+
+def type3_font(fonts: FontSet, chars: str, prefix: str) -> Type3Font:
+    """One Type3 font for ``chars`` (codes in order of first appearance). The build
+    refuses a glyph name that pypdf's glyph list knows: it would map."""
+    np, Image, ImageDraw = _require_deps()[:3]
+    try:
+        from pypdf._codecs import adobe_glyphs
+    except ImportError as exc:  # pragma: no cover - environment dependent
+        raise ScanGenUnavailable("pypdf's glyph list is needed to check Type3 glyph names") from exc
+    order = list(dict.fromkeys(chars))
+    if not 1 <= len(order) <= 255:
+        raise ScanGenError(f"a Type3 font carries 1 to 255 glyphs, not {len(order)}")
+    names = [f"/{prefix}{i}" for i in range(1, len(order) + 1)]
+    known = [n for n in names if n in adobe_glyphs]
+    if known:
+        raise ScanGenError(f"Type3 glyph names in the Adobe Glyph List would map to Unicode: {known}")
+    pil = _font(fonts, "sans", TYPE3_EM_PX)
+    k = 1000.0 / TYPE3_EM_PX
+    widths, procs, boxes = [], [], []
+    for ch in order:
+        wx = float(_num(pil.getlength(ch) * k))
+        widths.append(wx)
+        left, top, right, bottom = pil.getbbox(ch, anchor="ls")
+        bits = None
+        if right > left and bottom > top:
+            im = Image.new("L", (right - left, bottom - top), 0)
+            ImageDraw.Draw(im).text((-left, -top), ch, font=pil, fill=255, anchor="ls")
+            ink = np.asarray(im) >= 128
+            bits = np.packbits(ink, axis=1) if ink.any() else None
+        if bits is None:  # a space: an advance, no mark
+            procs.append(f"{_num(wx)} 0 0 0 0 0 d1\n".encode("ascii"))
+            continue
+        llx, lly, urx, ury = (float(_num(v)) for v in (left * k, -bottom * k, right * k, -top * k))
+        boxes.append((llx, lly, urx, ury))
+        procs.append((f"{_num(wx)} 0 {_num(llx)} {_num(lly)} {_num(urx)} {_num(ury)} d1 q {_num(urx - llx)} 0 0"
+                      f" {_num(ury - lly)} {_num(llx)} {_num(lly)} cm BI /W {right - left} /H {bottom - top}"
+                      f" /IM true /BPC 1 /D [1 0] /F /AHx ID {bits.tobytes().hex()}> EI Q\n").encode("ascii"))
+    if not boxes:
+        raise ScanGenError("a Type3 font with no visible glyph")
+    bbox = (math.floor(min(b[0] for b in boxes)), math.floor(min(b[1] for b in boxes)),
+            math.ceil(max(b[2] for b in boxes)), math.ceil(max(b[3] for b in boxes)))
+    return Type3Font(names, widths, procs, bbox, {ch: i + 1 for i, ch in enumerate(order)})
+
+
+def _type3_line(font: Type3Font, text: str, x0: float, top: float, size: float,
+                page_h: float) -> tuple[bytes, list[float]]:
+    """One line in the Type3 font at ``size``, Tz 100, its box's top at ``top``
+    (top-left frame). Returns the operators and the box recomputed from the
+    numbers as written: the advances from /Widths, the band from /FontBBox."""
+    s, x = float(_num(size)), float(_num(x0))
+    asc, desc = font.bbox[3] / 1000.0, font.bbox[1] / 1000.0
+    yb = float(_num(page_h - top - asc * s))
+    adv = sum(font.widths[font.codes[ch] - 1] for ch in text) * s / 1000.0
+    box = [x, page_h - (yb + asc * s), x + adv, page_h - (yb + desc * s)]
+    codes = bytes(font.codes[ch] for ch in text).hex()
+    ops = f"BT /T1 {_num(s)} Tf 100 Tz 0 Tr 1 0 0 1 {_num(x)} {_num(yb)} Tm <{codes}> Tj ET\n".encode("ascii")
+    return ops, box
 
 
 def _strict(text: str) -> str:
@@ -3131,7 +3233,7 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
         ops, box, adv = _courier_line(ll["text"], x0, y0, x1, size, mh, ll["mode"])
         lid = f"p{fp}-x{k}"
         hidden = ll["mode"] == 3 or (before and under_image(box))
-        text_items.append((ops, ll["mode"], len(ll["text"]), box, hidden, adv))
+        text_items.append((ops, ll["mode"], len(ll["text"]), box, hidden, adv, False))
         for s, e in _word_spans(ll["text"]):
             words.append((ll["text"][s:e], [box[0] + s * adv, box[1], box[0] + e * adv, box[3]]))
         layer_out.append({"id": lid, "text": ll["text"], "claims_line": ids[ll["claims"]] if ll["claims"] else None,
@@ -3145,6 +3247,11 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
                     v = [ids[x] for x in v]
                 detail[f] = v
             injected.append({"layer_line": lid, "type": err["type"], "detail": detail})
+    for ln in page.lines:  # set_g3 S13k/S13l: visible Type3 text, in no layer line
+        if ln.get("_t3"):
+            if before:
+                raise ScanGenError("Type3 text is not drawn before an image")
+            text_items.append((ln["_t3"], 0, len(ln["text"]), ln["box"], False, None, True))
     content = ([("raw", t[0]) for t in text_items if invisible or not t[4]] + images if before else
                images + [("raw", t[0]) for t in text_items if invisible or not t[4]])
     sp.content, sp.uses_courier = content, True
@@ -3176,7 +3283,20 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
     if ov and ov["hidden"] != (covered if before else hidden3):
         raise ScanGenError(f"the overlay was sized for {ov['hidden']} hidden characters; the file holds "
                            f"{covered if before else hidden3}")
-    truth["route_reference"] = "perceive" if is_scan and not faithful else "native"
+    # set_g3 case (iv): a code is undecodable when its font maps it to no Unicode value (S2's
+    # chars_unmapped): every code shown in the Type3 font, and no other
+    unmapped = sum(t[2] for t in text_items if t[6])
+    und = spec.get("undecodable")
+    if und:
+        lo, hi, closed = und
+        share = unmapped / shown
+        if not (lo <= share <= hi if closed else lo <= share < hi):
+            raise ScanGenError(f"undecodable share {share:.6f} outside {und}")
+        truth["rule_inputs"]["undecodable_char_share"] = q6(share)
+    elif unmapped:
+        raise ScanGenError("Type3 text on a page that does not declare its undecodable share")
+    # route_reference, extended by set_g3-A: fixed per recipe on case (iv) pages
+    truth["route_reference"] = spec.get("route") or ("perceive" if is_scan and not faithful else "native")
 
 
 def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, ids: dict[str, str]) -> ScanPage:
@@ -3187,9 +3307,17 @@ def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, i
     if page.tables or page.marks or page.distractors or page.pictures:
         raise ScanGenError("a native R17 page carries lines and identifiers only")
     mw, mh = page.w_pt, page.h_pt
+    t3 = [ln for ln in page.lines if ln.get("_type3")]
+    font3 = type3_font(page.fonts, "".join(ln["text"] for ln in t3), page.layer["type3_prefix"]) if t3 else None
     for ln in page.lines:
         x, y = ln["_origin"]
         size = ln["font"]["size_pt"]
+        if ln.get("_type3"):  # set_g3 S13k/S13l: the design font's glyphs, as Type3 bitmaps
+            ops, box = _type3_line(font3, ln["text"], x, y, size, mh)
+            if box[2] > mw - page.margin / 2.0:
+                raise ScanGenError(f"a Type3 line runs into the margin: {box}")
+            ln["box"], ln["angle"], ln["_t3"] = box, 0.0, ops
+            continue
         w = page.text_width(ln["text"], _family_key(ln["font"]), size)
         _ops, box, _adv = _courier_line(ln["text"], x, y, x + w, size, mh, 0)
         ln["box"], ln["angle"], ln["_courier"] = box, 0.0, (x, y, x + w, size)
@@ -3232,7 +3360,7 @@ def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, i
     truth["storage"] = "upright"
     if not images:  # b': no stored image at all
         truth.update(scan_dpi=None, raster_px=None, affine_design_to_scanpx=None, content_rotation_raster=None)
-    return ScanPage(images, (mw, mh), 0, None, truth, content)
+    return ScanPage(images, (mw, mh), 0, None, truth, content, type3=font3)
 
 
 def _r17_page(b: DocBuilder, *, layer: dict | None, recipes: Sequence[str] = ("R17",), stamp: bool = False,
@@ -3591,6 +3719,90 @@ def doc_s13j(b: DocBuilder) -> None:
                   "pasted": (0.0, top, float(_num(page.w_pt)), S13J_BOTTOM), "hidden_lines": hidden}
 
 
+# -- set_g3 L5 case (iv): S13k (must route) and S13l (must not) -------------------------
+# Text shown in a Type3 bitmap font with no /ToUnicode and glyph names outside the
+# Adobe Glyph List: native extraction reads no text from it. undecodable_char_share
+# = codes shown in such a font / codes shown, q6 (S2's chars_unmapped / chars_shown).
+# Ranges ruled by Olivier, adjacent at 0.25.
+
+S13K_SHARE = (0.25, 1.0)  # closed
+S13L_SHARE = (0.005, 0.25)  # half-open: [0.005, 0.25)
+S13L_SYMBOLS = ("\u2713", "\u2717", "\u2610", "\u2611", "\u2022", "\u25a0")  # tick, cross, box, ticked box, bullet, square
+S13L_CELLS = (10, 22)  # symbols drawn per checklist row, before the last row is trimmed
+S13L_COLUMN = 200.0  # the symbols' column, from the margin
+
+
+def doc_s13k(b: DocBuilder) -> None:
+    """S13k, case (iv), must route: a native page whose body lines, from the top,
+    are shown in a Type3 bitmap font (glyph names /1, /2, ..., no /ToUnicode)
+    until the drawn share is reached; the title, the page number and the label
+    stay in Courier. undecodable_char_share in [0.25, 1.0]."""
+    page = b.new_page(recipes=("R17",))
+    st = b.st(f"r17k:{page.tag}")
+    target = q6(st.uniform(*S13K_SHARE))
+    page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
+    page.y += 26.0
+    body = _body_paragraphs(page, st, b.lang, n_par=4)
+    yf = page.h_pt - page.margin + 16.0  # the label's line (finalize); the page number right-aligned on it
+    page.text(page.w_pt - page.margin - page.text_width(OVERLAY_PAGE, "sans", BAND_SIZE), yf, OVERLAY_PAGE,
+              size=BAND_SIZE, role="footer")
+    total = sum(len(ln["text"]) for ln in page.lines) + len(LABEL_TEXT)  # the label comes at finalize
+    n3 = 0
+    for ln in body:
+        if n3 / total >= target:
+            break
+        ln["_type3"] = True
+        n3 += len(ln["text"])
+    lo, hi = S13K_SHARE
+    if not lo <= n3 / total <= hi:
+        raise ScanGenError(f"S13k: share {n3 / total:.6f} with {n3} of {total} characters in Type3")
+    page.layer = {"quality": "native", "mode": 0, "native": True, "type3_prefix": "",
+                  "undecodable": (lo, hi, True), "route": "perceive"}
+
+
+def doc_s13l(b: DocBuilder) -> None:
+    """S13l, case (iv), must not route: a native Courier page with a checklist whose
+    ticks, crosses, boxes and bullets are shown in a small Type3 symbol font
+    (glyph names /s1, /s2, ..., no /ToUnicode). Rows are added, the last one
+    trimmed, until the drawn share is reached. undecodable_char_share in
+    [0.005, 0.25)."""
+    page = b.new_page(recipes=("R17",))
+    st = b.st(f"r17l:{page.tag}")
+    target = q6(st.uniform(*S13L_SHARE))
+    lo, hi = S13L_SHARE
+    page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
+    page.y += 26.0
+    _body_paragraphs(page, st, b.lang, n_par=1, per=(2, 3))
+    page.y += 6.0
+    courier = sum(len(ln["text"]) for ln in page.lines) + len(LABEL_TEXT)  # the label comes at finalize
+    n = 0
+
+    def share(codes: int) -> float:
+        return codes / (courier + codes)
+
+    for label in st.sample(CHECK_LABELS[b.lang], len(CHECK_LABELS[b.lang])):
+        if page.y > page.bottom:
+            break
+        courier += len(label)
+        cells = st.randint(*S13L_CELLS)
+        k = next((j for j in range(1, cells + 1) if share(n + 2 * j - 1) >= target), cells)
+        reached = share(n + 2 * k - 1) >= target
+        if reached and share(n + 2 * k - 1) >= hi:  # one symbol (and its space) less
+            k -= 1
+        page.text(page.margin, page.y, label, size=10.0)
+        if k:
+            run = " ".join(st.choice(S13L_SYMBOLS) for _ in range(k))
+            page.text(page.margin + S13L_COLUMN, page.y, run, size=10.0)["_type3"] = True
+            n += 2 * k - 1
+        page.y += 15.0
+        if reached:
+            break
+    if not lo <= share(n) < hi:
+        raise ScanGenError(f"S13l: share {share(n):.6f} with {n} symbol codes and {courier} in Courier")
+    page.layer = {"quality": "native", "mode": 0, "native": True, "type3_prefix": "s",
+                  "undecodable": (lo, hi, False), "route": "native"}
+
+
 # ------------------------------------------------------------------- registry
 
 
@@ -3651,13 +3863,15 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("S13h", doc_s13h, ("R17",), "office", 1),
     _r("S13i", doc_s13i, ("R17",), "office", 1),
     _r("S13j", doc_s13j, ("R17",), "office", 1),
+    _r("S13k", doc_s13k, ("R17",), "office", 1),
+    _r("S13l", doc_s13l, ("R17",), "office", 1),
     _r("S17", doc_s17, ("R02", "R20"), "office", 2),
 ] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
   + [_r(f"{d}s", None, (), p, n, "sideways90", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6))])
 
-G3_RECIPES = ("S13f", "S13g", "S13h", "S13i", "S13j", "S17")  # set_g3's documents, added stage by stage
+G3_RECIPES = ("S13f", "S13g", "S13h", "S13i", "S13j", "S13k", "S13l", "S17")  # set_g3's documents, added stage by stage
 
 
 # ------------------------------------------------------------------- generate
@@ -3800,8 +4014,8 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet,
                     t[edge] = {"table_id": ids[t[edge]], "file_page": _file_page_of(ids[t[edge]])}
     sequences, missing = b.sequences()
     doc_id = f"syn_{recipe}_{preset}_s{seed}"
-    pdf = build_pdf([PdfPage(sp.mediabox, sp.images, sp.content, sp.rotate, sp.cropbox, sp.uses_courier)
-                     for sp in scans], title=f"SYNTHETIC scan {doc_id}")
+    pdf = build_pdf([PdfPage(sp.mediabox, sp.images, sp.content, sp.rotate, sp.cropbox, sp.uses_courier,
+                             type3=sp.type3) for sp in scans], title=f"SYNTHETIC scan {doc_id}")
     f = b.fields if b.cover_printed else None
     gt = {
         "schema": GT_SCHEMA, "synthetic": True, "label": LABEL,
