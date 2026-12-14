@@ -3932,7 +3932,7 @@ def _file_page_of(element_id: str) -> int:
 # the set that lists it (GC34 (11)), so one doc_id has one truth however it is
 # generated; a document no set lists has split null.
 GROUND_TRUTH_DIR = Path(__file__).resolve().parent / "ground_truth"
-SET_FILES = ("set_g2.json", "set_g2_test.json", "set_g4_stamps.json")
+SET_FILES = ("set_g2.json", "set_g2_test.json", "set_g4_stamps.json", "set_g3.json")
 SPLITS = ("calibration", "test")
 _SPLIT_INDEX: dict[tuple[str, str, int], str] | None = None
 
@@ -4102,8 +4102,8 @@ def toolchain_key(toolchain: dict) -> str:
 
 EXPECTED_SHA256 = GROUND_TRUTH_DIR / "expected_sha256.json"
 G2_SETS = ("set_g2.json", "set_g2_test.json")
-#: The sets whose hashes ``expected_sha256.json`` records: G2, then the G4 stamp set (GC39).
-EXPECTED_SETS = G2_SETS + ("set_g4_stamps.json",)
+#: The sets whose hashes ``expected_sha256.json`` records: G2, then the G4 stamp set (GC39), then set_g3.
+EXPECTED_SETS = G2_SETS + ("set_g4_stamps.json", "set_g3.json")
 
 
 # ------------------------------------------------------- the G4 stamp set: sizing (§7.2)
@@ -4203,8 +4203,14 @@ def write_g4_stamps(*, fonts: FontSet | None = None, path: Path = SET_G4_STAMPS,
 
     PYTHONPATH=. python -B -c "from tests.perceive import scan_generators as G; G.write_g4_stamps(log=print)"
     """
-    global _SPLIT_INDEX
     data = size_g4_stamps(fonts=fonts, log=log)
+    _write_set_file(path, data)
+    return data
+
+
+def _write_set_file(path: Path, data: dict) -> None:
+    """A set file as the G2 and G4 ones are written: the head, one document per line, the totals."""
+    global _SPLIT_INDEX
     head = {k: v for k, v in data.items() if k not in ("documents", "totals")}
     out = ["{"] + [f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}," for k, v in head.items()]
     out.append('  "documents": [')
@@ -4214,6 +4220,113 @@ def write_g4_stamps(*, fonts: FontSet | None = None, path: Path = SET_G4_STAMPS,
     out.append("}")
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
     _SPLIT_INDEX = None  # the split labels now include this file
+
+
+# ------------------------------------------------------- the G3 set (S4's L5/L6 proposal §4)
+
+SET_G3 = GROUND_TRUTH_DIR / "set_g3.json"
+#: Calibration 5000-5099, test 6000-6099 (Coord's Q5 ruling): both free, the test seeds above TEST_SEED_MIN.
+G3_SEED0 = {"calibration": 5000, "test": 6000}
+G3_SEED_SPAN = 100
+#: (case, recipes, seeds per split): k = 4 for L5, 2 for L6 and for S17 (R1, the challenge-test page).
+#: An L6 base and its twins share a seed.
+G3_CASES = (("L5 (i)", ("S13f", "S13g"), 4), ("L5 (ii)", ("S13h",), 4), ("L5 (iii)", ("S13i", "S13j"), 4),
+            ("L5 (iv)", ("S13k", "S13l"), 4), ("L6", ("S01", "S01r180", "S01r270", "S01crop"), 2),
+            ("R1", ("S17",), 2))
+#: The G4 calibration step's measurement-only top-up (GC39 (3)(c)): reserved, in no set file.
+G4_TOPUP_SEEDS = tuple(range(4000, 4036))
+#: S1's fix 1 to the OSD trace, the line between S17's two expected outcomes (INTERFACES v1.0.117).
+S17_FIX = "S1's fix 1 to the OSD trace, commit 44fa093, merged as fa2a34b"
+
+
+def seeds_in_use() -> dict[str, set[int]]:
+    """Every seed taken outside set_g3, which set_g3 never takes (Q5): the documents of the other
+    committed set files, the G4 sizing walks (G4_MAX_SEEDS from each start), the G4 top-up and
+    the reserved exploration seeds."""
+    used = {name: {d["seed"] for d in load_set(GROUND_TRUTH_DIR / name)["documents"]}
+            for name in SET_FILES if name != SET_G3.name}
+    used["G4 sizing walks"] = {s for s0 in G4_SEED0.values() for s in range(s0, s0 + G4_MAX_SEEDS)}
+    used["G4 top-up, GC39 (3)(c)"] = set(G4_TOPUP_SEEDS)
+    used.update({k: set(v) for k, v in RESERVED_EXPLORATION_SEEDS.items()})
+    return used
+
+
+def _ranges(seeds: set[int]) -> str:
+    """1, 2, 3, 7 -> "1-3, 7"."""
+    out, run = [], []
+    for s in sorted(seeds):
+        if run and s != run[-1] + 1:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else f"{run[0]}")
+            run = []
+        run.append(s)
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else f"{run[0]}")
+    return ", ".join(out)
+
+
+def s17_expected(seed: int) -> dict:
+    """S17's two expected outcomes (proposal §3b, Q8), recorded in its set row: refused whole before
+    S17_FIX, perceived with both pages after it. Claimed: S1's root cause (verified by Coord) and
+    S1's fix-1 tests, which include both page sizes; this set does not run the perceive kernel."""
+    w, h = S17_SIZES[seed % 2]
+    return {"before_fix": {"code": f"before {S17_FIX}", "outcome": "refused, the whole document",
+                           "refusal": "perception-unavailable", "component": "osd-trace", "pages_kept": 0,
+                           "reason": "page 1 region k: OSD saw [w, h+1] px, the region gives [w, h]"},
+            "after_fix": {"code": f"{S17_FIX}, and later", "outcome": "perceived", "pages_kept": 2,
+                          "page_1_size_pt": [w, h], "size_tol_pt": 0.01, "rotation_applied": 0},
+            "flip_line_pt": round(ocr_flip_line_pt(h), 2), "status": "claimed"}
+
+
+def g3_set() -> dict:
+    """set_g3.json's content: per split, each recipe of G3_CASES at the first k seeds from
+    G3_SEED0, in case order. Refused if a seed is in use elsewhere, leaves its split's span, or
+    is a test seed below TEST_SEED_MIN. Nothing is built: pages come from the registry, and
+    SCAN_BASELINE=1 checks them against every built document."""
+    used = seeds_in_use()
+    docs = []
+    for split in SPLITS:
+        for case, recipes, k in G3_CASES:
+            for recipe in recipes:
+                spec = SCAN_RECIPES[recipe]
+                for seed in range(G3_SEED0[split], G3_SEED0[split] + k):
+                    clash = sorted(name for name, seeds in used.items() if seed in seeds)
+                    if clash:
+                        raise ScanGenError(f"set_g3: seed {seed} is in use ({'; '.join(clash)})")
+                    if seed >= G3_SEED0[split] + G3_SEED_SPAN or (split == "test" and seed < TEST_SEED_MIN):
+                        raise ScanGenError(f"set_g3: seed {seed} is outside the {split} seeds")
+                    row = {"name": f"{recipe}-{'t' if split == 'test' else 'c'}{seed}", "recipe": recipe,
+                           "preset": spec.preset, "seed": seed, "doc_id": f"syn_{recipe}_{spec.preset}_s{seed}",
+                           "pages": spec.pages, "language": language_of(seed), "storage": spec.storage,
+                           "twin_of": spec.twin_of, "split": split, "case": case}
+                    if recipe == "S17":
+                        row["expected"] = s17_expected(seed)
+                    docs.append(row)
+    totals = {split: {"documents": sum(d["split"] == split for d in docs),
+                      "pages": sum(d["pages"] for d in docs if d["split"] == split)} for split in SPLITS}
+    return {"schema": "scan-set/1", "set": "g3", "split": None, "synthetic": True, "label": LABEL,
+            "author": "Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-14",
+            "description": ("SYNTHETIC. The G3 set (S4's L5/L6 proposal §4; Coord's Q5 ruling), both splits: "
+                            "L5's route cases (i) to (iv) (S13f to S13l), L6's storage twins of S01 (S01r180, "
+                            "S01r270, S01crop, with their base) and R1's challenge-test page S17. Order of use: "
+                            "S2's probe exists, the fit reads the calibration split, the test split is read "
+                            "once, as for G2. S17's rows carry its two expected outcomes, around S1's fix 1; "
+                            "they are claims, and this set does not run the perceive kernel."),
+            "seed_rule": (f"calibration {G3_SEED0['calibration']}-{G3_SEED0['calibration'] + G3_SEED_SPAN - 1}, "
+                          f"test {G3_SEED0['test']}-{G3_SEED0['test'] + G3_SEED_SPAN - 1}; each recipe takes the "
+                          "first k seeds of its split (k = 4 for L5, 2 for L6 and R1); an L6 base and its twins "
+                          "share a seed; even seeds are English, odd seeds French. Never a seed in use: "
+                          + "; ".join(f"{k} {_ranges(v)}" for k, v in used.items())),
+            "k": {case: k for case, _, k in G3_CASES},
+            "documents": docs, "totals": totals}
+
+
+def write_g3_set(*, path: Path = SET_G3) -> dict:
+    """Write ``set_g3.json`` from ``g3_set()``, one document per line.
+
+    PYTHONPATH=. python -B -c "from tests.perceive import scan_generators as G; G.write_g3_set()"
+    """
+    data = g3_set()
+    _write_set_file(path, data)
     return data
 
 
@@ -4227,7 +4340,7 @@ def document_hashes(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> d
 
 def record_expected(*, fonts: FontSet | None = None, path: Path = EXPECTED_SHA256) -> str:
     """Write this toolchain's entry of ``expected_sha256.json`` from the set files
-    of ``EXPECTED_SETS`` (G2, then G4); other toolchains' entries are kept. Returns the toolchain key. A
+    of ``EXPECTED_SETS`` (G2, then G4, then G3); other toolchains' entries are kept. Returns the toolchain key. A
     generator change shows as a reviewed diff of this file (S4 draft §4).
 
     PYTHONPATH=. python -B -c "from tests.perceive import scan_generators as G; G.record_expected()"
@@ -4245,7 +4358,8 @@ def record_expected(*, fonts: FontSet | None = None, path: Path = EXPECTED_SHA25
     head = {"schema": "scan-expected-sha256/1", "synthetic": True, "label": LABEL,
             "author": "Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-08",
             "description": ("SYNTHETIC. Per toolchain fingerprint (key: SHA-256 of its canonical JSON), the "
-                            "SHA-256 of each G2 and G4 document's PDF and ground truth (FREEZE_S4 §1; G4: GC39), "
+                            "SHA-256 of each G2, G4 and G3 document's PDF and ground truth (FREEZE_S4 §1; G4: GC39; "
+                            "G3: S4's L5/L6 proposal §4), "
                             "in set-file order. Hashes are compared only under an equal fingerprint. Written "
                             "by record_expected()."),
             "sets": list(EXPECTED_SETS)}

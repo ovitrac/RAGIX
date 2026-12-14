@@ -390,14 +390,15 @@ def _this_toolchain(scan_fonts) -> dict:
 
 
 def test_expected_file_lists_exactly_the_set_documents(scan_set_g2):
-    """Every toolchain entry holds the G2 documents, then the G4 stamp set's (GC39), in
-    set-file order, each once."""
+    """Every toolchain entry holds the G2 documents, then the G4 stamp set's (GC39), then
+    set_g3's, in set-file order, each once."""
     data = _expected()
-    assert G.EXPECTED_SETS == G.G2_SETS + ("set_g4_stamps.json",)
+    assert G.EXPECTED_SETS == G.G2_SETS + ("set_g4_stamps.json", "set_g3.json")
     assert (data["schema"], data["synthetic"], data["sets"]) == ("scan-expected-sha256/1", True,
                                                                   list(G.EXPECTED_SETS))
     want = [d["doc_id"] for d in scan_set_g2["documents"]] + \
-        [d["doc_id"] for d in G.load_set(G.SET_G4_STAMPS)["documents"]]
+        [d["doc_id"] for d in G.load_set(G.SET_G4_STAMPS)["documents"]] + \
+        [d["doc_id"] for d in G.load_set(G.SET_G3)["documents"]]
     assert len(set(want)) == len(want)
     assert data["toolchains"]
     for key, entry in data["toolchains"].items():

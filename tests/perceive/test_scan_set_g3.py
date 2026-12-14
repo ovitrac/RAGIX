@@ -15,10 +15,14 @@ text in a Type3 bitmap font with no /ToUnicode (undecodable_char_share, the same
 amendment), recomputed here with pypdf 6.17.0's own _cmap, the probe's source.
 The L6 twins store S01 turned 180 or 270 degrees (with the /Rotate that restores
 it) or seen through an off-origin CropBox; each is its base in the displayed frame.
+set_g3.json lists every document above with its split (38 documents and 56 pages
+per split), on seeds no other set, walk, top-up or reservation takes; its hashes
+join expected_sha256.json, and SCAN_BASELINE=1 rebuilds all 76 documents.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import re
 
@@ -26,7 +30,7 @@ import pytest
 
 from tests.perceive import scan_generators as G
 from tests.perceive.test_scan_generators import _TWIN_MAY_DIFFER, _rasters, _without
-from tests.perceive.test_scan_ground_truth import GT_VALIDATOR, _errors
+from tests.perceive.test_scan_ground_truth import GT_VALIDATOR, _errors, _this_toolchain
 from tests.perceive.test_scan_recipes import _page_rasters
 from tests.perceive.test_scan_text_layer import _walk
 
@@ -971,3 +975,159 @@ def test_l6_storages_and_the_widened_registry_key():
     assert set(G.STORAGES) == set(enum) and set(G._TWIN_SUFFIX) == set(enum) - {"upright"}
     assert {k: G.STORAGES[k] for k in ("rot180key", "rot270key", "cropinset")} == {"rot180key": 180, "rot270key": 270,
                                                                                    "cropinset": 0}
+
+
+# ------------------------------------------------------------- the set file (stage 6)
+
+G3_SET_RECIPES = {r for _, recipes, _ in G.G3_CASES for r in recipes}
+L6_FAMILY = {"S01", "S01r180", "S01r270", "S01crop"}
+
+
+@pytest.fixture(scope="module")
+def g3_set() -> dict:
+    return G.load_set(G.SET_G3)
+
+
+def _rows(g3_set, split=None, recipe=None) -> list[dict]:
+    return [d for d in g3_set["documents"]
+            if (split is None or d["split"] == split) and (recipe is None or d["recipe"] == recipe)]
+
+
+def test_set_g3_is_what_the_builder_writes(g3_set):
+    """The committed file is g3_set()'s output: a change of rule shows as a diff of the file."""
+    assert json.loads(G.SET_G3.read_text(encoding="utf-8")) == json.loads(json.dumps(G.g3_set(), ensure_ascii=False))
+    assert (g3_set["schema"], g3_set["set"], g3_set["split"], g3_set["synthetic"]) == ("scan-set/1", "g3", None, True)
+    assert g3_set["label"] == G.LABEL and g3_set["author"].endswith("| Adservio | 2026-12-14")
+
+
+def test_set_g3_has_38_documents_and_56_pages_per_split(g3_set):
+    """Coord's ruling (2026-12-13): L5 S13f to S13l at k = 4 (28 one-page documents), L6 S01 and
+    its three twins at 2 seeds (8 documents of 3 pages), S17 at 2 seeds (2 documents of 2 pages)."""
+    assert G3_SET_RECIPES == set(G.G3_RECIPES) | {"S01"}
+    for split in G.SPLITS:
+        rows = _rows(g3_set, split)
+        assert (len(rows), sum(d["pages"] for d in rows)) == (38, 56)
+        assert g3_set["totals"][split] == {"documents": 38, "pages": 56}
+        for case, recipes, k in G.G3_CASES:
+            assert k == (4 if case.startswith("L5") else 2) == g3_set["k"][case]
+            for recipe in recipes:
+                seeds = [d["seed"] for d in _rows(g3_set, split, recipe)]
+                assert seeds == list(range(G.G3_SEED0[split], G.G3_SEED0[split] + k)), (split, recipe)
+                assert {d["case"] for d in _rows(g3_set, split, recipe)} == {case}
+        assert {d["language"] for d in rows} == {"en", "fr"}
+
+
+def test_set_g3_rows_name_their_document(g3_set):
+    """Each row is its registry entry at its seed, and split_of reads the row's split."""
+    for d in g3_set["documents"]:
+        spec = G.SCAN_RECIPES[d["recipe"]]
+        assert d["name"] == f"{d['recipe']}-{'t' if d['split'] == 'test' else 'c'}{d['seed']}"
+        assert d["doc_id"] == f"syn_{d['recipe']}_{d['preset']}_s{d['seed']}"
+        assert G.parse_doc_id(d["doc_id"]) == (d["recipe"], d["preset"], d["seed"])
+        assert (d["preset"], d["pages"], d["storage"], d["twin_of"]) == \
+            (spec.preset, spec.pages, spec.storage, spec.twin_of)
+        assert d["language"] == G.language_of(d["seed"])
+        assert G.split_of(d["recipe"], d["preset"], d["seed"]) == d["split"]
+    assert G.split_of("S13h", "office", 5004) is None and G.split_of("S01", "clean", 5002) is None
+    families = {}
+    for d in _rows(g3_set):
+        if d["case"] == "L6":
+            families.setdefault(d["seed"], set()).add(d["recipe"])
+    assert families == {s: L6_FAMILY for s in (5000, 5001, 6000, 6001)}
+
+
+def test_set_g3_takes_no_seed_in_use(g3_set):
+    """Q5: no set_g3 seed is a seed of the G2 or G4 sets, of a G4 sizing walk, of the G4 top-up
+    or a reserved one; the test seeds are fresh, the splits disjoint, the head says so."""
+    used = G.seeds_in_use()
+    assert set(used) == {"set_g2.json", "set_g2_test.json", "set_g4_stamps.json", "G4 sizing walks",
+                         "G4 top-up, GC39 (3)(c)", *G.RESERVED_EXPLORATION_SEEDS}
+    assert used["G4 sizing walks"] == set(range(2000, 2200)) | set(range(3000, 3200))
+    assert used["G4 top-up, GC39 (3)(c)"] == set(range(4000, 4036))
+    assert (min(used["set_g2.json"]), max(used["set_g2.json"])) == (1, 137)
+    assert (min(used["set_g2_test.json"]), max(used["set_g2_test.json"])) == (1001, 1137)
+    taken = set().union(*used.values())
+    for split in G.SPLITS:
+        seeds = {d["seed"] for d in _rows(g3_set, split)}
+        assert not seeds & taken
+        assert seeds <= set(range(G.G3_SEED0[split], G.G3_SEED0[split] + G.G3_SEED_SPAN))
+    assert min(d["seed"] for d in _rows(g3_set, "test")) >= G.TEST_SEED_MIN
+    keys = {s: {(d["recipe"], d["preset"], d["seed"]) for d in _rows(g3_set, s)} for s in G.SPLITS}
+    assert not keys["calibration"] & keys["test"]
+    for name, seeds in used.items():
+        assert f"{name} {G._ranges(seeds)}" in g3_set["seed_rule"]
+
+
+def test_set_g3_refuses_a_seed_in_use_or_outside_its_split(monkeypatch):
+    """The build refuses a seed another set, walk, top-up or reservation takes, and a seed outside
+    its split's span or a test seed below TEST_SEED_MIN."""
+    with monkeypatch.context() as m:
+        m.setattr(G, "G4_TOPUP_SEEDS", (4000, 5002))
+        with pytest.raises(G.ScanGenError, match=r"seed 5002 is in use \(G4 top-up"):
+            G.g3_set()
+    with monkeypatch.context() as m:
+        m.setattr(G, "G3_SEED0", {"calibration": 20, "test": 6000})
+        with pytest.raises(G.ScanGenError, match=r"seed 20 is in use \(S1 runs A and B; S15 bins"):
+            G.g3_set()
+    with monkeypatch.context() as m:
+        m.setattr(G, "G3_SEED0", {"calibration": 5000, "test": 600})
+        with pytest.raises(G.ScanGenError, match="seed 600 is outside the test seeds"):
+            G.g3_set()
+    with monkeypatch.context() as m:
+        m.setattr(G, "G3_SEED0", {"calibration": 4997, "test": 6000})
+        m.setattr(G, "G3_SEED_SPAN", 3)
+        with pytest.raises(G.ScanGenError, match="seed 5000 is outside the calibration seeds"):
+            G.g3_set()
+    assert G._ranges({1, 2, 3, 7, 9, 10}) == "1-3, 7, 9-10" and G._ranges(set()) == ""
+
+
+def test_s17_rows_carry_both_expected_outcomes(scan_doc, g3_set):
+    """Proposal §3b: refused whole before S1's fix 1, perceived with both pages after it, page 1 at
+    its size within 0.01 pt; the size is the truth's own, the outcomes are claims (Q8)."""
+    rows = _rows(g3_set, recipe="S17")
+    assert [d["seed"] for d in rows] == list(S17_SEEDS)
+    for d in rows:
+        e, h = d["expected"], _s17_height(d["seed"])
+        before, after = e["before_fix"], e["after_fix"]
+        assert (before["refusal"], before["component"], before["pages_kept"]) == \
+            ("perception-unavailable", "osd-trace", 0)
+        assert before["reason"] == "page 1 region k: OSD saw [w, h+1] px, the region gives [w, h]"
+        assert (after["outcome"], after["pages_kept"], after["rotation_applied"]) == ("perceived", 2, 0)
+        assert after["page_1_size_pt"] == [595.2, h] and after["size_tol_pt"] == 0.01
+        assert "44fa093" in before["code"] and "fa2a34b" in after["code"] and e["status"] == "claimed"
+        assert e["flip_line_pt"] == round(G.ocr_flip_line_pt(h), 2) == (438.38 if h == 841.68 else 618.71)
+        gt = scan_doc(d["doc_id"]).gt
+        assert gt["pages"][0]["size_scan_pt"] == pytest.approx(after["page_1_size_pt"], abs=after["size_tol_pt"])
+        assert gt["document"]["split"] == d["split"] and len(gt["pages"]) == d["pages"]
+    assert "expected" not in {k for d in g3_set["documents"] if d["recipe"] != "S17" for k in d}
+
+
+@pytest.mark.parametrize("recipe", sorted(G3_SET_RECIPES))
+def test_the_first_test_document_hashes_as_recorded(scan_doc, scan_fonts, g3_set, recipe):
+    """expected_sha256.json holds each recipe's first test document's PDF and truth hashes, and the
+    truth carries the split label and page count its row gives."""
+    entry = _this_toolchain(scan_fonts)
+    d = _rows(g3_set, "test", recipe)[0]
+    doc = scan_doc(d["doc_id"])
+    assert entry["documents"][d["doc_id"]] == {"pdf_sha256": doc.manifest["sha256"],
+                                               "gt_sha256": doc.manifest["gt_sha256"]}
+    assert doc.gt["document"]["split"] == "test" and doc.gt["source"]["pages_in_file"] == d["pages"]
+
+
+def test_full_g3_set_hashes_schema_and_labels(requires_scan_baseline, scan_fonts, tmp_path_factory, g3_set):
+    """Every set_g3 document: its hashes as recorded, its truth valid under the schema, its split,
+    page count, storage and base as its row says (SCAN_BASELINE=1, as G2's and G4's)."""
+    entry = _this_toolchain(scan_fonts)
+    listed = {d["doc_id"]: d for d in g3_set["documents"]}
+    out = tmp_path_factory.mktemp("g3_set")
+    docs = G.generate_set(G.SET_G3, out, fonts=scan_fonts)
+    assert [doc.doc_id for doc in docs] == list(listed)
+    for doc in docs:
+        row = listed[doc.doc_id]
+        assert entry["documents"][doc.doc_id] == {"pdf_sha256": doc.manifest["sha256"],
+                                                  "gt_sha256": doc.manifest["gt_sha256"]}, doc.doc_id
+        errs = _errors(GT_VALIDATOR, doc.gt)
+        assert not errs, f"{doc.doc_id}: " + "\n".join(errs[:5])
+        assert doc.gt["document"]["split"] == row["split"]
+        assert doc.gt["source"]["pages_in_file"] == row["pages"]
+        assert (doc.gt["generator"]["storage"], doc.gt["generator"]["twin_of"]) == (row["storage"], row["twin_of"])
