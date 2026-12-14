@@ -1,5 +1,5 @@
-"""The set_g3 documents of WP-SCAN (lane S4): S13f and S13g (L5 case (i)) and
-S17 (L8) so far; the rest of L5 and L6 follow.
+"""The set_g3 documents of WP-SCAN (lane S4): S13f to S13l (L5 cases (i) to
+(iv)) and S17 (L8) so far; L6 follows.
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-14
 
@@ -8,6 +8,11 @@ SYNTHETIC. S13f (must route) and S13g (must not) draw mode3_char_share in
 [0.5, 0.98] and [0.02, 0.5). S17's page 1 is a scan page off A4 (R20) whose OCR
 canvas rounds up: at scale 3 the canvas is ceil(3 h) px, and a region crossing y*
 is cropped 1 px taller than the region gives (S1's root cause, verified by Coord).
+S13h and S13i place the scan, scaled, on a page of its own size or of the other
+size (R2 drawn); S13i and S13j carry covered_char_share (R1', schema amendment
+"set_g3-A"), recomputed here per character from the file. S13k and S13l show
+text in a Type3 bitmap font with no /ToUnicode (undecodable_char_share, the same
+amendment), recomputed here with pypdf 6.17.0's own _cmap, the probe's source.
 """
 
 from __future__ import annotations
@@ -169,6 +174,29 @@ def test_size_override_refuses_landscape(scan_fonts):
 # ----------------------------------------------------------------- L5 case (i): S13f and S13g
 
 
+def _apply(m, x, y):
+    a, b, c, d, e, f = m
+    return a * x + b * y + c, d * x + e * y + f
+
+
+def _inverse(m):
+    a, b, c, d, e, f = m
+    det = a * e - b * d
+    return [e / det, -b / det, (b * f - c * e) / det, -d / det, a / det, (c * d - a * f) / det]
+
+
+def _aabb(m, box):
+    pts = [_apply(m, x, y) for x in (box[0], box[2]) for y in (box[1], box[3])]
+    return [min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)]
+
+
+def _check_design_box_maps_back(page, ln):
+    """A line drawn by the PDF: its design box is its scan box mapped back through
+    the inverse of affine_design_to_scan (q2 boxes, q6 affine: 0.02 pt)."""
+    back = _aabb(_inverse(page["affine_design_to_scan"]), ln["bbox_scan_pt"])
+    assert ln["bbox_design_pt"] == pytest.approx(back, abs=0.02), (ln["id"], back)
+
+
 def _layer_split(page):
     tl = page["text_layer"]
     return ([ll for ll in tl["layer_lines"] if ll["render_mode"] == 3],
@@ -193,7 +221,8 @@ def test_s13f_routes_on_r1_with_visible_lines_over_the_scan(scan_doc, seed):
         assert ll["text"] == ln["text"] and ln["role"] in ("header", "footer")
         assert ln["font"] == {"family": "Courier", "size_pt": G.OVERLAY_SIZE, "weight": "regular"}
         assert ln["angle_deg"] == 0.0  # PDF text: the scan's skew does not apply
-        assert ln["bbox_scan_pt"] == ln["bbox_design_pt"] == ln["bbox_unrotated_pt"] == ll["bbox_scan_pt"]
+        assert ln["bbox_scan_pt"] == ln["bbox_unrotated_pt"] == ll["bbox_scan_pt"]
+        _check_design_box_maps_back(page, ln)  # the frame rule of every truth line
         assert ln["struck_by"] is None and ln["occluded_by"] == []
     assert all(lines[ll["claims_line"]]["font"]["family"] != "Courier" for ll in hidden)
     n_hidden = sum(len(ll["text"]) for ll in hidden)
@@ -230,7 +259,7 @@ def test_s13g_stays_native_with_a_minority_copied_in_mode_3(scan_doc, seed):
     assert abs(ri["mode3_char_share"] - G.q6(n_hidden / (n_hidden + n_visible))) <= 1e-12
 
 
-@pytest.mark.parametrize("recipe", ["S13f", "S13g"])
+@pytest.mark.parametrize("recipe", ["S13f", "S13g", "S13h"])
 @pytest.mark.parametrize("seed", L5_SEEDS)
 def test_l5_rule_inputs_recomputed_from_the_content_stream(scan_doc, recipe, seed):
     """P-S4.25 on the new pages: the shares and the cover, from pypdf's operators."""
@@ -309,3 +338,504 @@ def test_overlay_counts_carry_every_reachable_total():
     for v in (lo - 1, top + 1):
         with pytest.raises(G.ScanGenError, match="S13f"):
             G._overlay_counts(G.Stream(1, "counts:test"), v)
+
+
+# ----------------------------------------------------------------- L5 cases (ii) and (iii): S13h, S13i, S13j
+
+A4_Q2 = [G.q2(G.A4_PT[0]), G.q2(G.A4_PT[1])]
+LETTER_Q2 = [612.0, 792.0]
+R2_FITTED = 0.5625712385228474  # S2's fitted max_image_cover threshold (contract.py, blob 9bbc585f)
+
+
+def _one_image(wp):
+    (rect, order), = wp["images"]
+    return rect, order
+
+
+def _rect_top_left(rect, h):
+    """An image rect in user space (y up) as (x0, top, x1, bottom) from the page's top."""
+    x0, y0, x1, y1 = rect
+    return x0, h - y1, x1, h - y0
+
+
+def _within(box, frame, eps=0.01):
+    return frame[0] - eps <= box[0] and box[2] <= frame[2] + eps and frame[1] - eps <= box[1] and box[3] <= frame[3] + eps
+
+
+def _clear_of(box, frame):
+    return box[3] <= frame[1] or box[1] >= frame[3] or box[2] <= frame[0] or box[0] >= frame[2]
+
+
+def _check_affine_from_file(page, rect, h):
+    """affine_design_to_scan = (raster px -> page pt, the placement read from the
+    file) composed with affine_design_to_scanpx."""
+    x0, top, x1, bottom = _rect_top_left(rect, h)
+    w_px, h_px = page["raster_px"]
+    sx, sy = (x1 - x0) / w_px, (bottom - top) / h_px
+    a, b, c, d, e, f = page["affine_design_to_scanpx"]
+    expect = [sx * a, sx * b, x0 + sx * c, sy * d, sy * e, top + sy * f]
+    assert page["affine_design_to_scan"] == pytest.approx(expect, abs=2e-5)
+
+
+def _covered_from_file(wp):
+    """covered_char_share's two counts, from pypdf's operators: a character's box is
+    its line's box cut into equal advances (Courier, one Tz per line); it is covered
+    when it lies wholly inside an image placement drawn after it."""
+    covered = shown = 0
+    for text, _mode, (x0, y0, _x1, y1), adv, order in wp["texts"]:
+        for i in range(len(text)):
+            c0, c1 = x0 + i * adv, x0 + (i + 1) * adv
+            shown += 1
+            covered += any(o > order and r[0] <= c0 and c1 <= r[2] and r[1] <= y0 and y1 <= r[3] for r, o in wp["images"])
+    return covered, shown
+
+
+@pytest.mark.parametrize("recipe", ["S13h", "S13i"])
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_placed_scan_frames(scan_doc, recipe, seed):
+    """Every frame of a placed scan, against the file: the page is the MediaBox
+    (even seeds: the design's own size; odd seeds: the other of A4 and Letter); the
+    raster is the design's at 300 dpi; one image, centred, aspect kept; the affine
+    is the placement composed with the raster's; scanned lines lie in the image."""
+    d = scan_doc(recipe, "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    design, mb = page["size_design_pt"], page["mediabox_pt"]
+    assert design in (A4_Q2, LETTER_Q2) and mb in (A4_Q2, LETTER_Q2)
+    assert (design == mb) == (seed % 2 == 0)
+    assert page["size_scan_pt"] == page["frame_check"]["size_expected_pt"] == mb
+    assert page["frame_check"]["rotation_expected"] == 0 and page["rotate"] == 0 and page["storage"] == "upright"
+    assert page["raster_px"] == [G.round_half_up(v * 300 / 72) for v in (G.A4_PT if design == A4_Q2 else LETTER_Q2)]
+    assert wp["mediabox"][2:] == pytest.approx(mb, abs=0.01)
+    rect, _order = _one_image(wp)
+    w, h = wp["mediabox"][2:]
+    x0, y0, x1, y1 = rect
+    assert 0 <= x0 and 0 <= y0 and x1 <= w and y1 <= h
+    assert abs(x0 + x1 - w) <= 1e-3 and abs(y0 + y1 - h) <= 1e-3  # centred
+    assert abs((x1 - x0) / (y1 - y0) - page["raster_px"][0] / page["raster_px"][1]) <= 1e-3  # aspect kept
+    assert abs((x1 - x0) * (y1 - y0) / (w * h) - page["rule_inputs"]["max_image_cover"]) <= 1e-6
+    _check_affine_from_file(page, rect, h)
+    image = _rect_top_left(rect, h)
+    for ln in page["lines"]:
+        if ln["font"]["family"] == "Courier":  # S13i's visible lines: in the border, drawn by the PDF
+            assert _clear_of(ln["bbox_scan_pt"], image), ln["id"]
+            _check_design_box_maps_back(page, ln)
+        else:  # scanned: D maps the design box onto the scan box, inside the image
+            assert _within(ln["bbox_scan_pt"], image), ln["id"]
+            assert ln["bbox_scan_pt"] == pytest.approx(_aabb(page["affine_design_to_scan"], ln["bbox_design_pt"]), abs=0.02)
+            assert not ln.get("clipped")
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13h_routes_on_r1_with_a_drawn_cover(scan_doc, seed):
+    page = scan_doc("S13h", "office", seed).gt["pages"][0]
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "perceive"
+    assert ri["mode3_char_share"] == 1.0 and 0.2 <= ri["max_image_cover"] <= 0.99
+    assert ri["layer_occluded"] is False and "covered_char_share" not in ri
+    assert tl["quality"] == "poor" and tl["render_mode"] == 3 and tl["occluded_by_image"] is False
+
+
+def test_placed_scans_spread_over_both_mismatches_and_r2(scan_doc):
+    """Both mismatch directions occur in each split, and S13h's cover falls on both
+    sides of S2's fitted R2 (S2's ruling: [0.2, 0.99], so that a test draw can)."""
+    pairs = {(tuple(p["size_design_pt"]), tuple(p["mediabox_pt"]))
+             for s in L5_SEEDS[4:] for p in scan_doc("S13h", "office", s).gt["pages"]}
+    assert pairs == {(tuple(A4_Q2), tuple(A4_Q2)), (tuple(A4_Q2), tuple(LETTER_Q2)), (tuple(LETTER_Q2), tuple(A4_Q2))}
+    covers = [scan_doc("S13h", "office", s).gt["pages"][0]["rule_inputs"]["max_image_cover"] for s in L5_SEEDS]
+    assert min(covers) < R2_FITTED < max(covers)
+    for half in (L5_SEEDS[:4], L5_SEEDS[4:]):
+        assert any(scan_doc("S13h", "office", s).gt["pages"][0]["rule_inputs"]["max_image_cover"] < R2_FITTED for s in half)
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13i_routes_on_r1_prime_with_visible_lines_in_the_border(scan_doc, seed):
+    d = scan_doc("S13i", "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "perceive"
+    assert 0.5 <= ri["covered_char_share"] <= 0.98 and 0.6 <= ri["max_image_cover"] <= 0.99
+    assert ri["mode3_char_share"] == 0.0 and ri["layer_occluded"] is False  # the visible lines are not under it
+    assert tl["quality"] == "poor" and tl["render_mode"] == 0 and tl["occluded_by_image"] is False
+    hidden, visible = _layer_split(page)
+    assert hidden == []  # mode 0 only: the layer is hidden by the image drawn after it
+    overlay = [ln for ln in page["lines"] if ln["font"]["family"] == "Courier"]
+    assert 1 <= len(overlay) <= 4
+    by_id = {ll["claims_line"]: ll for ll in visible}
+    rect, img_order = _one_image(wp)
+    image = _rect_top_left(rect, wp["mediabox"][3])
+    for ln in overlay:
+        assert ln["role"] in ("header", "footer") and by_id[ln["id"]]["text"] == ln["text"]
+        assert ln["font"] == {"family": "Courier", "size_pt": G.OVERLAY_SIZE, "weight": "regular"}
+        assert ln["bbox_scan_pt"][1] >= 0 and ln["bbox_scan_pt"][3] <= wp["mediabox"][3]
+    # every layer line not claiming a visible line lies under the image
+    under = [ll for ll in visible if ll["claims_line"] not in {ln["id"] for ln in overlay}]
+    assert under and all(_within(ll["bbox_scan_pt"], image) for ll in under)
+    n_under = sum(len(ll["text"]) for ll in under)
+    n_all = sum(len(ll["text"]) for ll in visible)
+    assert abs(ri["covered_char_share"] - G.q6(n_under / n_all)) <= 1e-12
+    assert all(o < img_order for *_rest, o in wp["texts"])  # the whole layer is drawn before the image
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13j_stays_native_with_a_minority_under_the_patch(scan_doc, seed):
+    d = scan_doc("S13j", "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "native"
+    assert 0.02 <= ri["covered_char_share"] < 0.5 and 0.6 <= ri["max_image_cover"] <= G.S13J_COVER[1]
+    assert ri["mode3_char_share"] == 0.0 and ri["layer_occluded"] is False
+    assert tl["quality"] == "native" and tl["render_mode"] == 0 and tl["injected_errors"] == []
+    assert page["affine_design_to_scan"] == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    rect, img_order = _one_image(wp)
+    w, h = wp["mediabox"][2:]
+    patch = _rect_top_left(rect, h)
+    assert patch[0] == 0.0 and patch[2] == pytest.approx(w, abs=1e-3) and patch[3] == pytest.approx(G.S13J_BOTTOM, abs=1e-3)
+    assert abs(page["raster_px"][1] - (patch[3] - patch[1]) * 150 / 72) <= 0.5  # the patch, at 150 dpi
+    assert page["raster_px"][0] == G.round_half_up(w * 150 / 72)
+    _check_affine_from_file(page, rect, h)
+    assert all(o < img_order for *_rest, o in wp["texts"])  # pasted after the text
+    hidden, visible = _layer_split(page)
+    assert hidden == []
+    assert [ll["text"] for ll in visible if ll["claims_line"]] == [ln["text"] for ln in page["lines"]]
+    under = [ll for ll in visible if ll["claims_line"] is None]
+    assert under and all(_within(ll["bbox_scan_pt"], patch) for ll in under)
+    assert all(_clear_of(ln["bbox_scan_pt"], patch) for ln in page["lines"])  # every truth line stays visible
+    n_under = sum(len(ll["text"]) for ll in under)
+    assert abs(ri["covered_char_share"] - G.q6(n_under / sum(len(ll["text"]) for ll in visible))) <= 1e-12
+
+
+@pytest.mark.parametrize("recipe", ["S13i", "S13j"])
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_covered_share_recomputed_from_the_file(scan_doc, recipe, seed):
+    """P-S4.25 for R1': covered_char_share from pypdf's operators, per character."""
+    d = scan_doc(recipe, "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    covered, shown = _covered_from_file(wp)
+    ri = page["rule_inputs"]
+    assert abs(covered / shown - ri["covered_char_share"]) <= 1e-6
+    assert abs(sum(len(tx[0]) for tx in wp["texts"] if tx[1] == 3) / shown - ri["mode3_char_share"]) <= 1e-6
+    rect, _o = _one_image(wp)
+    w, h = wp["mediabox"][2:]
+    assert abs((rect[2] - rect[0]) * (rect[3] - rect[1]) / (w * h) - ri["max_image_cover"]) <= 1e-6
+
+
+def test_covered_shares_spread_over_their_ranges(scan_doc):
+    i = sorted(scan_doc("S13i", "office", s).gt["pages"][0]["rule_inputs"]["covered_char_share"] for s in L5_SEEDS)
+    j = sorted(scan_doc("S13j", "office", s).gt["pages"][0]["rule_inputs"]["covered_char_share"] for s in L5_SEEDS)
+    assert i[0] < 0.6 and i[-1] > 0.85 and j[0] < 0.25 and j[-1] > 0.4
+
+
+@pytest.mark.parametrize("recipe", ["S13h", "S13i", "S13j"])
+@pytest.mark.parametrize("seed", (5001, 5003))
+def test_l5_placed_truth_matches_the_schema(scan_doc, recipe, seed):
+    errs = _errors(GT_VALIDATOR, scan_doc(recipe, "office", seed).gt)
+    assert not errs, "\n".join(errs[:8])
+
+
+def test_covered_share_key_only_on_s13i_and_s13j(scan_doc):
+    """Schema amendment set_g3-A: the key is optional and emitted on the new
+    recipes' pages only; no G2 truth changes (S13d keeps its three keys)."""
+    for recipe, has in (("S13i", True), ("S13j", True), ("S13h", False), ("S13f", False), ("S13g", False),
+                        ("S13d", False)):
+        for page in scan_doc(recipe, "office", L5_SEEDS[0]).gt["pages"]:
+            assert ("covered_char_share" in page["rule_inputs"]) is has, recipe
+    s13d = scan_doc("S13d", "office", 1).gt["pages"]
+    assert all(set(p["rule_inputs"]) == {"mode3_char_share", "max_image_cover", "layer_occluded"} for p in s13d)
+    ri = GT_VALIDATOR.schema["$defs"]["page"]["properties"]["rule_inputs"]
+    assert "covered_char_share" in ri["properties"] and "covered_char_share" not in ri["required"]
+    assert ri["additionalProperties"] is False and "set_g3-A" in ri["description"]
+
+
+def test_placed_geometry_refuses_an_unreachable_cover():
+    """The cover is capped by what fits; a range above the cap is refused, not drawn."""
+    from types import SimpleNamespace
+
+    st = G.Stream(1, "geometry:test")
+    G._placed_geometry(SimpleNamespace(seed=0), st, G.S13H_COVER)
+    for seed, cover, border in ((1, (0.95, 0.99), 0.0), (3, (0.95, 0.99), 0.0), (0, (0.6, 0.99), 200.0)):
+        with pytest.raises(G.ScanGenError, match="cover"):
+            G._placed_geometry(SimpleNamespace(seed=seed), st, cover, border)
+
+
+# ----------------------------------------------------------------- L5 case (iv): S13k, S13l
+
+CASE_IV = ("S13k", "S13l")
+
+
+def _type3_lines(page):
+    return [ln for ln in page["lines"] if ln["font"]["family"] != "Courier"]
+
+
+def _shown(pdf_path):
+    """The page's font dictionaries and, per Tj, (font name, size, Tm, codes), from
+    pypdf's operators."""
+    pypdf = pytest.importorskip("pypdf")
+    from pypdf.generic import ContentStream
+
+    reader = pypdf.PdfReader(str(pdf_path))
+    page = reader.pages[0]
+    fonts = {str(k): v.get_object() for k, v in page["/Resources"]["/Font"].items()}
+    out, name, size, tm = [], None, None, None
+    for operands, op in ContentStream(page.get_contents(), reader).operations:
+        if op == b"Tf":
+            name, size = str(operands[0]), float(operands[1])
+        elif op == b"Tm":
+            tm = [float(v) for v in operands]
+        elif op == b"Tj":
+            raw = operands[0].original_bytes if hasattr(operands[0], "original_bytes") else bytes(operands[0])
+            out.append((name, size, tm, bytes(raw)))
+    return fonts, out, [float(v) for v in page.mediabox]
+
+
+def _unmapped_from_cmap(pdf_path):
+    """S2's chars_unmapped and chars_shown, through pypdf 6.17.0's
+    _cmap.get_encoding (the function the native extraction builds fonts from): a
+    code is unmapped when /ToUnicode gives it nothing (or U+FFFD) and its
+    encoding entry is a glyph name pypdf kept as written (outside the Adobe Glyph
+    List) or U+FFFD."""
+    from pypdf._cmap import get_encoding
+
+    fonts, shown, _mb = _shown(pdf_path)
+    maps = {name: get_encoding(font) for name, font in fonts.items()}
+    unmapped = total = 0
+    for name, _size, _tm, codes in shown:
+        enc, umap = maps[name]
+        for code in codes:
+            total += 1
+            raw = enc.get(code) if isinstance(enc, dict) else bytes([code]).decode(enc, "surrogatepass")
+            if raw in umap:
+                unmapped += not umap[raw] or umap[raw] == "\ufffd"
+            else:
+                unmapped += raw is None or (len(raw) > 1 and raw.startswith("/")) or raw == "\ufffd"
+    return unmapped, total
+
+
+@pytest.mark.parametrize("recipe", CASE_IV)
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_undecodable_share_recomputed_with_pypdfs_cmap(scan_doc, recipe, seed):
+    """The probe's source, exactly: the q6 shares are equal, not close."""
+    d = scan_doc(recipe, "office", seed)
+    unmapped, shown = _unmapped_from_cmap(d.pdf_path)
+    (page,) = d.gt["pages"]
+    assert G.q6(unmapped / shown) == page["rule_inputs"]["undecodable_char_share"]
+    assert unmapped == sum(len(ln["text"]) for ln in _type3_lines(page))
+    assert shown == sum(len(ln["text"]) for ln in page["lines"])  # one code per character, spaces included
+
+
+@pytest.mark.parametrize("recipe", CASE_IV)
+@pytest.mark.parametrize("seed", L5_SEEDS[:4])
+def test_type3_font_as_written(scan_doc, recipe, seed):
+    """/Differences names /1, /2, ... (S13k) or /s1, /s2, ... (S13l), none in pypdf's
+    glyph list; no /ToUnicode; readable extents: /Widths equal to each d1, a
+    FontMatrix without skew, a FontBBox. The Courier font is unchanged."""
+    from pypdf._codecs import adobe_glyphs
+
+    fonts, _shown_, _mb = _shown(scan_doc(recipe, "office", seed).pdf_path)
+    assert set(fonts) == {"/F1", "/T1"}
+    f1 = fonts["/F1"]
+    assert (f1["/Subtype"], f1["/BaseFont"], f1["/Encoding"]) == ("/Type1", "/Courier", "/WinAnsiEncoding")
+    t3 = fonts["/T1"]
+    assert t3["/Subtype"] == "/Type3" and "/ToUnicode" not in t3
+    assert [float(v) for v in t3["/FontMatrix"]] == [0.001, 0, 0, 0.001, 0, 0]
+    diffs = list(t3["/Encoding"]["/Differences"])
+    n = len(diffs) - 1
+    prefix = "" if recipe == "S13k" else "s"
+    assert diffs[0] == 1 and [str(x) for x in diffs[1:]] == [f"/{prefix}{i}" for i in range(1, n + 1)]
+    assert not any(str(x) in adobe_glyphs for x in diffs[1:])
+    assert (t3["/FirstChar"], t3["/LastChar"], len(t3["/Widths"])) == (1, n, n)
+    procs = t3["/CharProcs"]
+    assert sorted(str(k) for k in procs) == sorted(str(x) for x in diffs[1:])
+    payloads = []
+    for name, w in zip(diffs[1:], t3["/Widths"], strict=True):
+        data = procs[name].get_object().get_data().decode("ascii")
+        assert float(data.split()[0]) == float(w) and data.split()[6] == "d1", data[:60]
+        if " ID " in data:
+            payloads.append(data.split(" ID ", 1)[1])
+    assert len(payloads) == len(set(payloads))  # every visible glyph its own bitmap: no .notdef stands in
+    bbox = [float(v) for v in t3["/FontBBox"]]
+    assert bbox[1] < 0 < bbox[3] and bbox[0] < bbox[2]
+
+
+@pytest.mark.parametrize("recipe", CASE_IV)
+@pytest.mark.parametrize("seed", L5_SEEDS[:4])
+def test_type3_line_boxes_from_the_file(scan_doc, recipe, seed):
+    """Each Type3 line's box: advances from /Widths at Tz 100, the band from
+    /FontBBox, at the Tm written (the probe reads the same numbers)."""
+    d = scan_doc(recipe, "office", seed)
+    fonts, shown, mb = _shown(d.pdf_path)
+    t3 = fonts["/T1"]
+    widths = [float(w) for w in t3["/Widths"]]
+    _l, desc, _r, asc = (float(v) / 1000.0 for v in t3["/FontBBox"])
+    boxes = []
+    for name, size, tm, codes in shown:
+        if name == "/T1":
+            x, yb = tm[4], tm[5]
+            adv = sum(widths[c - 1] for c in codes) * size / 1000.0
+            boxes.append([x, mb[3] - (yb + asc * size), x + adv, mb[3] - (yb + desc * size)])
+    lines = _type3_lines(d.gt["pages"][0])
+    assert len(boxes) == len(lines) >= 1
+    for box, ln in zip(boxes, lines, strict=True):
+        assert ln["bbox_scan_pt"] == pytest.approx(box, abs=0.006)
+        assert ln["bbox_design_pt"] == ln["bbox_scan_pt"] == ln["bbox_unrotated_pt"]
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13k_reference_perceive_with_most_text_undecodable(scan_doc, seed):
+    """Body lines from the top are in the Type3 font; the title, the page number
+    and the label stay in Courier, and only they are layer lines."""
+    (page,) = scan_doc("S13k", "office", seed).gt["pages"]
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "perceive"
+    assert 0.25 <= ri["undecodable_char_share"] <= 1.0
+    assert ri["mode3_char_share"] == 0.0 and ri["max_image_cover"] == 0.0 and ri["layer_occluded"] is False
+    assert "covered_char_share" not in ri and page["raster_px"] is None
+    assert tl["quality"] == "native" and tl["render_mode"] == 0 and tl["injected_errors"] == []
+    t3 = _type3_lines(page)
+    body = [ln for ln in page["lines"] if ln["role"] == "body"]
+    assert t3 == body[:len(t3)] and t3  # a prefix of the body, top-down
+    assert all(ln["font"] == {"family": "DejaVu Sans", "size_pt": 10.0, "weight": "regular"} for ln in t3)
+    courier = [ln for ln in page["lines"] if ln not in t3]
+    assert {ln["role"] for ln in courier} >= {"title", "footer", "label"}
+    assert any(ln["text"] == G.OVERLAY_PAGE for ln in courier)
+    assert [ll["claims_line"] for ll in tl["layer_lines"]] == [ln["id"] for ln in courier]
+    assert all(ll["text"] == ln["text"] for ll, ln in zip(tl["layer_lines"], courier, strict=True))
+    n3 = sum(len(ln["text"]) for ln in t3)
+    assert ri["undecodable_char_share"] == G.q6(n3 / sum(len(ln["text"]) for ln in page["lines"]))
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13l_stays_native_with_a_few_symbols(scan_doc, seed):
+    """A checklist: Courier labels, and on the same row, in the symbols' column, a
+    run of symbols and spaces in the Type3 font."""
+    (page,) = scan_doc("S13l", "office", seed).gt["pages"]
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "native"
+    assert 0.005 <= ri["undecodable_char_share"] < 0.25
+    assert ri["mode3_char_share"] == 0.0 and ri["max_image_cover"] == 0.0 and page["raster_px"] is None
+    assert tl["quality"] == "native" and tl["render_mode"] == 0
+    t3 = _type3_lines(page)
+    labels = {ln["bbox_design_pt"][1]: ln for ln in page["lines"] if ln["text"] in G.CHECK_LABELS[
+        scan_doc("S13l", "office", seed).gt["document"]["language"]]}
+    assert t3
+    for ln in t3:
+        cells = ln["text"].split(" ")
+        assert all(c in G.S13L_SYMBOLS for c in cells) and " ".join(cells) == ln["text"]
+        assert ln["bbox_scan_pt"][0] == pytest.approx(56.7 + G.S13L_COLUMN, abs=0.01)
+        row = min(labels, key=lambda top: abs(top - ln["bbox_design_pt"][1]))
+        assert abs(row - ln["bbox_design_pt"][1]) <= 3.0  # a label on the same row
+    claimed = {ll["claims_line"] for ll in tl["layer_lines"]}
+    assert not claimed & {ln["id"] for ln in t3}
+    assert claimed == {ln["id"] for ln in page["lines"]} - {ln["id"] for ln in t3}
+    n3 = sum(len(ln["text"]) for ln in t3)
+    assert ri["undecodable_char_share"] == G.q6(n3 / sum(len(ln["text"]) for ln in page["lines"]))
+
+
+@pytest.mark.parametrize("recipe", CASE_IV)
+@pytest.mark.parametrize("seed", L5_SEEDS[:4])
+def test_type3_text_is_not_extracted(scan_doc, recipe, seed):
+    """The toolchain's extractors return no decodable text for the Type3 codes:
+    pdfium gives only the codes themselves (no letter, no symbol) inside each
+    Type3 line's box, and neither pypdf nor pdfium returns a symbol or a word
+    found only in the Type3 lines. The Courier lines are read (non-vacuity)."""
+    pypdf = pytest.importorskip("pypdf")
+    pdfium = pytest.importorskip("pypdfium2")
+    d = scan_doc(recipe, "office", seed)
+    (page,) = d.gt["pages"]
+    h = page["mediabox_pt"][1]
+    t3 = _type3_lines(page)
+    courier = [ln for ln in page["lines"] if ln not in t3]
+    text_pypdf = pypdf.PdfReader(str(d.pdf_path)).pages[0].extract_text()
+    doc = pdfium.PdfDocument(str(d.pdf_path))
+    try:
+        tp = doc[0].get_textpage()
+        text_pdfium = tp.get_text_range()
+        for ln in t3:
+            x0, y0, x1, y1 = ln["bbox_scan_pt"]
+            got = tp.get_text_bounded(left=x0, bottom=h - y1 + 1.0, right=x1, top=h - y0 - 1.0)
+            assert got and not any(c.isalnum() or c in G.S13L_SYMBOLS for c in got), (ln["id"], got[:40])
+    finally:
+        doc.close()
+    courier_words = {w for ln in courier for w in ln["text"].split()}
+    only = {w for ln in t3 for w in ln["text"].split() if w not in courier_words and len(w) >= 5}
+    courier_text = "\n".join(ln["text"] for ln in courier)  # BODY repeats sentences: keep what Courier lacks
+    heads = [ln["text"][:20] for ln in t3 if len(ln["text"]) >= 20 and ln["text"][:20] not in courier_text]
+    if recipe == "S13k":
+        assert only and heads
+    for text in (text_pypdf, text_pdfium):
+        tokens = set(text.split())
+        assert not any(s in text for s in G.S13L_SYMBOLS)
+        assert not only & tokens  # whole words: "pièce" may sit inside a Courier "pièces"
+        assert not [head for head in heads if head in text]
+        seen = [w for w in courier_words if len(w) >= 4]
+        assert seen and all(w in text for w in seen)
+
+
+@pytest.mark.parametrize("recipe", CASE_IV)
+def test_type3_glyphs_render(scan_doc, recipe):
+    """pdfium draws the glyph bitmaps: ink inside every Type3 line's box."""
+    pdfium = pytest.importorskip("pypdfium2")
+    np = pytest.importorskip("numpy")
+    d = scan_doc(recipe, "office", L5_SEEDS[0])
+    doc = pdfium.PdfDocument(str(d.pdf_path))
+    try:
+        arr = np.asarray(doc[0].render(scale=150 / 72).to_pil().convert("L"))
+    finally:
+        doc.close()
+    k = 150 / 72
+    for ln in _type3_lines(d.gt["pages"][0]):
+        x0, y0, x1, y1 = (round(v * k) for v in ln["bbox_scan_pt"])
+        assert (arr[y0:y1, x0:x1] < 128).sum() > 20 * len(ln["text"].replace(" ", "")), ln["id"]
+
+
+def test_undecodable_shares_spread_over_their_ranges(scan_doc):
+    k = sorted(scan_doc("S13k", "office", s).gt["pages"][0]["rule_inputs"]["undecodable_char_share"] for s in L5_SEEDS)
+    sl = sorted(scan_doc("S13l", "office", s).gt["pages"][0]["rule_inputs"]["undecodable_char_share"] for s in L5_SEEDS)
+    assert k[0] < 0.5 and k[-1] > 0.9 and sl[0] < 0.1 and sl[-1] > 0.2
+
+
+@pytest.mark.parametrize("recipe", CASE_IV)
+def test_case_iv_truth_matches_the_schema(scan_doc, recipe):
+    for seed in (5000, 6001):
+        errs = _errors(GT_VALIDATOR, scan_doc(recipe, "office", seed).gt)
+        assert not errs, "\n".join(errs[:8])
+
+
+def test_undecodable_key_only_on_case_iv(scan_doc):
+    """Amendment set_g3-A: optional, emitted on S13k and S13l only."""
+    for recipe, has in (("S13k", True), ("S13l", True), ("S13f", False), ("S13g", False), ("S13h", False),
+                        ("S13i", False), ("S13j", False), ("S13d", False), ("S17", False)):
+        for page in scan_doc(recipe, "office", L5_SEEDS[0]).gt["pages"]:
+            assert ("undecodable_char_share" in page["rule_inputs"]) is has, recipe
+    page_def = GT_VALIDATOR.schema["$defs"]["page"]["properties"]
+    ri = page_def["rule_inputs"]
+    assert "undecodable_char_share" in ri["properties"] and "undecodable_char_share" not in ri["required"]
+    assert "undecodable_char_share" in ri["description"] and "set_g3-A" in page_def["route_reference"]["description"]
+
+
+def test_type3_font_refuses_names_pypdf_knows_and_empty_sets(scan_fonts):
+    """/a1 is a Zapf Dingbats name in the Adobe Glyph List: it would map."""
+    font = G.type3_font(scan_fonts, "ab ", "")
+    assert font.names == ["/1", "/2", "/3"] and font.codes == {"a": 1, "b": 2, " ": 3}
+    assert font.procs[2].split()[6] == b"d1" and b" ID " not in font.procs[2]  # the space: an advance, no mark
+    with pytest.raises(G.ScanGenError, match="Glyph List"):
+        G.type3_font(scan_fonts, "ab", "a")
+    for chars in ("", " "):
+        with pytest.raises(G.ScanGenError):
+            G.type3_font(scan_fonts, chars, "")
+
+
+def test_type3_text_needs_its_declared_share(scan_fonts):
+    """Mutation: a page with Type3 text that does not declare undecodable_char_share
+    is refused, as is a share outside the declared range."""
+    for layer_patch, match in (({"undecodable": None}, "does not declare"),
+                               ({"undecodable": (0.99, 1.0, True)}, "outside")):
+        b = G.DocBuilder(scan_fonts, 5000, "S13k", G.language_of(5000))
+        G.doc_s13k(b)
+        b.finalize()
+        page = b.pages[0]
+        page.layer.update(layer_patch)
+        G._layer_design(b, page)
+        ids: dict[str, str] = {}
+        sp = G._native_page(page, doc_key="S13k", seed=5000, file_page=1, ids=ids)
+        with pytest.raises(G.ScanGenError, match=match):
+            G._attach_layer(sp, page, ids, invisible=True)
