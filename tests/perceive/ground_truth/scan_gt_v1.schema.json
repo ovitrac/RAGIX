@@ -206,13 +206,16 @@
         "text_layer": {"$ref": "#/$defs/textLayer"},
         "route_reference": {"enum": ["native", "perceive"]},
         "rule_inputs": {
+          "description": "The route's inputs, exact from the numbers as written (P-S4.25). Amendment set_g3-A (S4's L5/L6 proposal, pinned at INTERFACES v1.0.116; v1.0.118), additive: covered_char_share is written on case (iii) pages only (S13i, S13j), and makes G1_S4_synthetic.md:844 ('rule_inputs gives the covered character share exactly') true there. No G2 or G4 truth changes.",
           "type": "object",
           "additionalProperties": false,
           "required": ["mode3_char_share", "max_image_cover", "layer_occluded"],
           "properties": {
             "mode3_char_share": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
             "max_image_cover": {"type": "number", "minimum": 0, "maximum": 1},
-            "layer_occluded": {"type": "boolean"}
+            "layer_occluded": {"type": "boolean"},
+            "covered_char_share": {"description": "Characters whose box (the line's Courier box cut into equal advances) lies wholly inside an image placement drawn after the text, over characters shown; q6. Null when no character is shown.",
+                                   "type": ["number", "null"], "minimum": 0, "maximum": 1}
           }
         },
         "affine_design_to_scan": {"$ref": "#/$defs/affine"},

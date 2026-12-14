@@ -1,5 +1,5 @@
-"""The set_g3 documents of WP-SCAN (lane S4): S13f and S13g (L5 case (i)) and
-S17 (L8) so far; the rest of L5 and L6 follow.
+"""The set_g3 documents of WP-SCAN (lane S4): S13f to S13j (L5 cases (i) to
+(iii)) and S17 (L8) so far; case (iv) and L6 follow.
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-14
 
@@ -8,6 +8,9 @@ SYNTHETIC. S13f (must route) and S13g (must not) draw mode3_char_share in
 [0.5, 0.98] and [0.02, 0.5). S17's page 1 is a scan page off A4 (R20) whose OCR
 canvas rounds up: at scale 3 the canvas is ceil(3 h) px, and a region crossing y*
 is cropped 1 px taller than the region gives (S1's root cause, verified by Coord).
+S13h and S13i place the scan, scaled, on a page of its own size or of the other
+size (R2 drawn); S13i and S13j carry covered_char_share (R1', schema amendment
+"set_g3-A"), recomputed here per character from the file.
 """
 
 from __future__ import annotations
@@ -169,6 +172,29 @@ def test_size_override_refuses_landscape(scan_fonts):
 # ----------------------------------------------------------------- L5 case (i): S13f and S13g
 
 
+def _apply(m, x, y):
+    a, b, c, d, e, f = m
+    return a * x + b * y + c, d * x + e * y + f
+
+
+def _inverse(m):
+    a, b, c, d, e, f = m
+    det = a * e - b * d
+    return [e / det, -b / det, (b * f - c * e) / det, -d / det, a / det, (c * d - a * f) / det]
+
+
+def _aabb(m, box):
+    pts = [_apply(m, x, y) for x in (box[0], box[2]) for y in (box[1], box[3])]
+    return [min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)]
+
+
+def _check_design_box_maps_back(page, ln):
+    """A line drawn by the PDF: its design box is its scan box mapped back through
+    the inverse of affine_design_to_scan (q2 boxes, q6 affine: 0.02 pt)."""
+    back = _aabb(_inverse(page["affine_design_to_scan"]), ln["bbox_scan_pt"])
+    assert ln["bbox_design_pt"] == pytest.approx(back, abs=0.02), (ln["id"], back)
+
+
 def _layer_split(page):
     tl = page["text_layer"]
     return ([ll for ll in tl["layer_lines"] if ll["render_mode"] == 3],
@@ -193,7 +219,8 @@ def test_s13f_routes_on_r1_with_visible_lines_over_the_scan(scan_doc, seed):
         assert ll["text"] == ln["text"] and ln["role"] in ("header", "footer")
         assert ln["font"] == {"family": "Courier", "size_pt": G.OVERLAY_SIZE, "weight": "regular"}
         assert ln["angle_deg"] == 0.0  # PDF text: the scan's skew does not apply
-        assert ln["bbox_scan_pt"] == ln["bbox_design_pt"] == ln["bbox_unrotated_pt"] == ll["bbox_scan_pt"]
+        assert ln["bbox_scan_pt"] == ln["bbox_unrotated_pt"] == ll["bbox_scan_pt"]
+        _check_design_box_maps_back(page, ln)  # the frame rule of every truth line
         assert ln["struck_by"] is None and ln["occluded_by"] == []
     assert all(lines[ll["claims_line"]]["font"]["family"] != "Courier" for ll in hidden)
     n_hidden = sum(len(ll["text"]) for ll in hidden)
@@ -230,7 +257,7 @@ def test_s13g_stays_native_with_a_minority_copied_in_mode_3(scan_doc, seed):
     assert abs(ri["mode3_char_share"] - G.q6(n_hidden / (n_hidden + n_visible))) <= 1e-12
 
 
-@pytest.mark.parametrize("recipe", ["S13f", "S13g"])
+@pytest.mark.parametrize("recipe", ["S13f", "S13g", "S13h"])
 @pytest.mark.parametrize("seed", L5_SEEDS)
 def test_l5_rule_inputs_recomputed_from_the_content_stream(scan_doc, recipe, seed):
     """P-S4.25 on the new pages: the shares and the cover, from pypdf's operators."""
@@ -309,3 +336,220 @@ def test_overlay_counts_carry_every_reachable_total():
     for v in (lo - 1, top + 1):
         with pytest.raises(G.ScanGenError, match="S13f"):
             G._overlay_counts(G.Stream(1, "counts:test"), v)
+
+
+# ----------------------------------------------------------------- L5 cases (ii) and (iii): S13h, S13i, S13j
+
+A4_Q2 = [G.q2(G.A4_PT[0]), G.q2(G.A4_PT[1])]
+LETTER_Q2 = [612.0, 792.0]
+R2_FITTED = 0.5625712385228474  # S2's fitted max_image_cover threshold (contract.py, blob 9bbc585f)
+
+
+def _one_image(wp):
+    (rect, order), = wp["images"]
+    return rect, order
+
+
+def _rect_top_left(rect, h):
+    """An image rect in user space (y up) as (x0, top, x1, bottom) from the page's top."""
+    x0, y0, x1, y1 = rect
+    return x0, h - y1, x1, h - y0
+
+
+def _within(box, frame, eps=0.01):
+    return frame[0] - eps <= box[0] and box[2] <= frame[2] + eps and frame[1] - eps <= box[1] and box[3] <= frame[3] + eps
+
+
+def _clear_of(box, frame):
+    return box[3] <= frame[1] or box[1] >= frame[3] or box[2] <= frame[0] or box[0] >= frame[2]
+
+
+def _check_affine_from_file(page, rect, h):
+    """affine_design_to_scan = (raster px -> page pt, the placement read from the
+    file) composed with affine_design_to_scanpx."""
+    x0, top, x1, bottom = _rect_top_left(rect, h)
+    w_px, h_px = page["raster_px"]
+    sx, sy = (x1 - x0) / w_px, (bottom - top) / h_px
+    a, b, c, d, e, f = page["affine_design_to_scanpx"]
+    expect = [sx * a, sx * b, x0 + sx * c, sy * d, sy * e, top + sy * f]
+    assert page["affine_design_to_scan"] == pytest.approx(expect, abs=2e-5)
+
+
+def _covered_from_file(wp):
+    """covered_char_share's two counts, from pypdf's operators: a character's box is
+    its line's box cut into equal advances (Courier, one Tz per line); it is covered
+    when it lies wholly inside an image placement drawn after it."""
+    covered = shown = 0
+    for text, _mode, (x0, y0, _x1, y1), adv, order in wp["texts"]:
+        for i in range(len(text)):
+            c0, c1 = x0 + i * adv, x0 + (i + 1) * adv
+            shown += 1
+            covered += any(o > order and r[0] <= c0 and c1 <= r[2] and r[1] <= y0 and y1 <= r[3] for r, o in wp["images"])
+    return covered, shown
+
+
+@pytest.mark.parametrize("recipe", ["S13h", "S13i"])
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_placed_scan_frames(scan_doc, recipe, seed):
+    """Every frame of a placed scan, against the file: the page is the MediaBox
+    (even seeds: the design's own size; odd seeds: the other of A4 and Letter); the
+    raster is the design's at 300 dpi; one image, centred, aspect kept; the affine
+    is the placement composed with the raster's; scanned lines lie in the image."""
+    d = scan_doc(recipe, "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    design, mb = page["size_design_pt"], page["mediabox_pt"]
+    assert design in (A4_Q2, LETTER_Q2) and mb in (A4_Q2, LETTER_Q2)
+    assert (design == mb) == (seed % 2 == 0)
+    assert page["size_scan_pt"] == page["frame_check"]["size_expected_pt"] == mb
+    assert page["frame_check"]["rotation_expected"] == 0 and page["rotate"] == 0 and page["storage"] == "upright"
+    assert page["raster_px"] == [G.round_half_up(v * 300 / 72) for v in (G.A4_PT if design == A4_Q2 else LETTER_Q2)]
+    assert wp["mediabox"][2:] == pytest.approx(mb, abs=0.01)
+    rect, _order = _one_image(wp)
+    w, h = wp["mediabox"][2:]
+    x0, y0, x1, y1 = rect
+    assert 0 <= x0 and 0 <= y0 and x1 <= w and y1 <= h
+    assert abs(x0 + x1 - w) <= 1e-3 and abs(y0 + y1 - h) <= 1e-3  # centred
+    assert abs((x1 - x0) / (y1 - y0) - page["raster_px"][0] / page["raster_px"][1]) <= 1e-3  # aspect kept
+    assert abs((x1 - x0) * (y1 - y0) / (w * h) - page["rule_inputs"]["max_image_cover"]) <= 1e-6
+    _check_affine_from_file(page, rect, h)
+    image = _rect_top_left(rect, h)
+    for ln in page["lines"]:
+        if ln["font"]["family"] == "Courier":  # S13i's visible lines: in the border, drawn by the PDF
+            assert _clear_of(ln["bbox_scan_pt"], image), ln["id"]
+            _check_design_box_maps_back(page, ln)
+        else:  # scanned: D maps the design box onto the scan box, inside the image
+            assert _within(ln["bbox_scan_pt"], image), ln["id"]
+            assert ln["bbox_scan_pt"] == pytest.approx(_aabb(page["affine_design_to_scan"], ln["bbox_design_pt"]), abs=0.02)
+            assert not ln.get("clipped")
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13h_routes_on_r1_with_a_drawn_cover(scan_doc, seed):
+    page = scan_doc("S13h", "office", seed).gt["pages"][0]
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "perceive"
+    assert ri["mode3_char_share"] == 1.0 and 0.2 <= ri["max_image_cover"] <= 0.99
+    assert ri["layer_occluded"] is False and "covered_char_share" not in ri
+    assert tl["quality"] == "poor" and tl["render_mode"] == 3 and tl["occluded_by_image"] is False
+
+
+def test_placed_scans_spread_over_both_mismatches_and_r2(scan_doc):
+    """Both mismatch directions occur in each split, and S13h's cover falls on both
+    sides of S2's fitted R2 (S2's ruling: [0.2, 0.99], so that a test draw can)."""
+    pairs = {(tuple(p["size_design_pt"]), tuple(p["mediabox_pt"]))
+             for s in L5_SEEDS[4:] for p in scan_doc("S13h", "office", s).gt["pages"]}
+    assert pairs == {(tuple(A4_Q2), tuple(A4_Q2)), (tuple(A4_Q2), tuple(LETTER_Q2)), (tuple(LETTER_Q2), tuple(A4_Q2))}
+    covers = [scan_doc("S13h", "office", s).gt["pages"][0]["rule_inputs"]["max_image_cover"] for s in L5_SEEDS]
+    assert min(covers) < R2_FITTED < max(covers)
+    for half in (L5_SEEDS[:4], L5_SEEDS[4:]):
+        assert any(scan_doc("S13h", "office", s).gt["pages"][0]["rule_inputs"]["max_image_cover"] < R2_FITTED for s in half)
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13i_routes_on_r1_prime_with_visible_lines_in_the_border(scan_doc, seed):
+    d = scan_doc("S13i", "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "perceive"
+    assert 0.5 <= ri["covered_char_share"] <= 0.98 and 0.6 <= ri["max_image_cover"] <= 0.99
+    assert ri["mode3_char_share"] == 0.0 and ri["layer_occluded"] is False  # the visible lines are not under it
+    assert tl["quality"] == "poor" and tl["render_mode"] == 0 and tl["occluded_by_image"] is False
+    hidden, visible = _layer_split(page)
+    assert hidden == []  # mode 0 only: the layer is hidden by the image drawn after it
+    overlay = [ln for ln in page["lines"] if ln["font"]["family"] == "Courier"]
+    assert 1 <= len(overlay) <= 4
+    by_id = {ll["claims_line"]: ll for ll in visible}
+    rect, img_order = _one_image(wp)
+    image = _rect_top_left(rect, wp["mediabox"][3])
+    for ln in overlay:
+        assert ln["role"] in ("header", "footer") and by_id[ln["id"]]["text"] == ln["text"]
+        assert ln["font"] == {"family": "Courier", "size_pt": G.OVERLAY_SIZE, "weight": "regular"}
+        assert ln["bbox_scan_pt"][1] >= 0 and ln["bbox_scan_pt"][3] <= wp["mediabox"][3]
+    # every layer line not claiming a visible line lies under the image
+    under = [ll for ll in visible if ll["claims_line"] not in {ln["id"] for ln in overlay}]
+    assert under and all(_within(ll["bbox_scan_pt"], image) for ll in under)
+    n_under = sum(len(ll["text"]) for ll in under)
+    n_all = sum(len(ll["text"]) for ll in visible)
+    assert abs(ri["covered_char_share"] - G.q6(n_under / n_all)) <= 1e-12
+    assert all(o < img_order for *_rest, o in wp["texts"])  # the whole layer is drawn before the image
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13j_stays_native_with_a_minority_under_the_patch(scan_doc, seed):
+    d = scan_doc("S13j", "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "native"
+    assert 0.02 <= ri["covered_char_share"] < 0.5 and 0.6 <= ri["max_image_cover"] <= G.S13J_COVER[1]
+    assert ri["mode3_char_share"] == 0.0 and ri["layer_occluded"] is False
+    assert tl["quality"] == "native" and tl["render_mode"] == 0 and tl["injected_errors"] == []
+    assert page["affine_design_to_scan"] == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    rect, img_order = _one_image(wp)
+    w, h = wp["mediabox"][2:]
+    patch = _rect_top_left(rect, h)
+    assert patch[0] == 0.0 and patch[2] == pytest.approx(w, abs=1e-3) and patch[3] == pytest.approx(G.S13J_BOTTOM, abs=1e-3)
+    assert abs(page["raster_px"][1] - (patch[3] - patch[1]) * 150 / 72) <= 0.5  # the patch, at 150 dpi
+    assert page["raster_px"][0] == G.round_half_up(w * 150 / 72)
+    _check_affine_from_file(page, rect, h)
+    assert all(o < img_order for *_rest, o in wp["texts"])  # pasted after the text
+    hidden, visible = _layer_split(page)
+    assert hidden == []
+    assert [ll["text"] for ll in visible if ll["claims_line"]] == [ln["text"] for ln in page["lines"]]
+    under = [ll for ll in visible if ll["claims_line"] is None]
+    assert under and all(_within(ll["bbox_scan_pt"], patch) for ll in under)
+    assert all(_clear_of(ln["bbox_scan_pt"], patch) for ln in page["lines"])  # every truth line stays visible
+    n_under = sum(len(ll["text"]) for ll in under)
+    assert abs(ri["covered_char_share"] - G.q6(n_under / sum(len(ll["text"]) for ll in visible))) <= 1e-12
+
+
+@pytest.mark.parametrize("recipe", ["S13i", "S13j"])
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_covered_share_recomputed_from_the_file(scan_doc, recipe, seed):
+    """P-S4.25 for R1': covered_char_share from pypdf's operators, per character."""
+    d = scan_doc(recipe, "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    covered, shown = _covered_from_file(wp)
+    ri = page["rule_inputs"]
+    assert abs(covered / shown - ri["covered_char_share"]) <= 1e-6
+    assert abs(sum(len(tx[0]) for tx in wp["texts"] if tx[1] == 3) / shown - ri["mode3_char_share"]) <= 1e-6
+    rect, _o = _one_image(wp)
+    w, h = wp["mediabox"][2:]
+    assert abs((rect[2] - rect[0]) * (rect[3] - rect[1]) / (w * h) - ri["max_image_cover"]) <= 1e-6
+
+
+def test_covered_shares_spread_over_their_ranges(scan_doc):
+    i = sorted(scan_doc("S13i", "office", s).gt["pages"][0]["rule_inputs"]["covered_char_share"] for s in L5_SEEDS)
+    j = sorted(scan_doc("S13j", "office", s).gt["pages"][0]["rule_inputs"]["covered_char_share"] for s in L5_SEEDS)
+    assert i[0] < 0.6 and i[-1] > 0.85 and j[0] < 0.25 and j[-1] > 0.4
+
+
+@pytest.mark.parametrize("recipe", ["S13h", "S13i", "S13j"])
+@pytest.mark.parametrize("seed", (5001, 5003))
+def test_l5_placed_truth_matches_the_schema(scan_doc, recipe, seed):
+    errs = _errors(GT_VALIDATOR, scan_doc(recipe, "office", seed).gt)
+    assert not errs, "\n".join(errs[:8])
+
+
+def test_covered_share_key_only_on_s13i_and_s13j(scan_doc):
+    """Schema amendment set_g3-A: the key is optional and emitted on the new
+    recipes' pages only; no G2 truth changes (S13d keeps its three keys)."""
+    for recipe, has in (("S13i", True), ("S13j", True), ("S13h", False), ("S13f", False), ("S13g", False),
+                        ("S13d", False)):
+        for page in scan_doc(recipe, "office", L5_SEEDS[0]).gt["pages"]:
+            assert ("covered_char_share" in page["rule_inputs"]) is has, recipe
+    s13d = scan_doc("S13d", "office", 1).gt["pages"]
+    assert all(set(p["rule_inputs"]) == {"mode3_char_share", "max_image_cover", "layer_occluded"} for p in s13d)
+    ri = GT_VALIDATOR.schema["$defs"]["page"]["properties"]["rule_inputs"]
+    assert "covered_char_share" in ri["properties"] and "covered_char_share" not in ri["required"]
+    assert ri["additionalProperties"] is False and "set_g3-A" in ri["description"]
+
+
+def test_placed_geometry_refuses_an_unreachable_cover():
+    """The cover is capped by what fits; a range above the cap is refused, not drawn."""
+    from types import SimpleNamespace
+
+    st = G.Stream(1, "geometry:test")
+    G._placed_geometry(SimpleNamespace(seed=0), st, G.S13H_COVER)
+    for seed, cover, border in ((1, (0.95, 0.99), 0.0), (3, (0.95, 0.99), 0.0), (0, (0.6, 0.99), 200.0)):
+        with pytest.raises(G.ScanGenError, match="cover"):
+            G._placed_geometry(SimpleNamespace(seed=seed), st, cover, border)
