@@ -17,7 +17,9 @@ The L6 twins store S01 turned 180 or 270 degrees (with the /Rotate that restores
 it) or seen through an off-origin CropBox; each is its base in the displayed frame.
 set_g3.json lists every document above with its split (38 documents and 56 pages
 per split), on seeds no other set, walk, top-up or reservation takes; its hashes
-join expected_sha256.json, and SCAN_BASELINE=1 rebuilds all 76 documents.
+join expected_sha256.json, and SCAN_BASELINE=1 rebuilds all 76 documents. L5's
+test rows sit at 6004-6007 (N81): no test here probes, routes, extracts or prints a
+value of them; they are hashed and checked for schema and labels only.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from tests.perceive.test_scan_recipes import _page_rasters
 from tests.perceive.test_scan_text_layer import _walk
 
 S17_SEEDS = (5000, 5001, 6000, 6001)  # both sizes in each split (calibration 5000-5099, test 6000-6099)
-L5_SEEDS = (5000, 5001, 5002, 5003, 6000, 6001, 6002, 6003)  # k = 4 per split
+L5_SEEDS = (5000, 5001, 5002, 5003, 6000, 6001, 6002, 6003)  # calibration, and 6000-6003: read, retired for L5 tests (N81)
 
 
 def _s17_height(seed: int) -> float:
@@ -443,7 +445,7 @@ def test_s13h_routes_on_r1_with_a_drawn_cover(scan_doc, seed):
 
 
 def test_placed_scans_spread_over_both_mismatches_and_r2(scan_doc):
-    """Both mismatch directions occur in each split, and S13h's cover falls on both
+    """Both mismatch directions occur in each block of seeds, and S13h's cover falls on both
     sides of S2's fitted R2 (S2's ruling: [0.2, 0.99], so that a test draw can)."""
     pairs = {(tuple(p["size_design_pt"]), tuple(p["mediabox_pt"]))
              for s in L5_SEEDS[4:] for p in scan_doc("S13h", "office", s).gt["pages"]}
@@ -1012,7 +1014,8 @@ def test_set_g3_has_38_documents_and_56_pages_per_split(g3_set):
             assert k == (4 if case.startswith("L5") else 2) == g3_set["k"][case]
             for recipe in recipes:
                 seeds = [d["seed"] for d in _rows(g3_set, split, recipe)]
-                assert seeds == list(range(G.G3_SEED0[split], G.G3_SEED0[split] + k)), (split, recipe)
+                want = 6004 if (case.startswith("L5") and split == "test") else G.G3_SEED0[split]
+                assert seeds == G.g3_seeds(case, split, k) == list(range(want, want + k)), (split, recipe)
                 assert {d["case"] for d in _rows(g3_set, split, recipe)} == {case}
         assert {d["language"] for d in rows} == {"en", "fr"}
 
@@ -1029,6 +1032,8 @@ def test_set_g3_rows_name_their_document(g3_set):
         assert d["language"] == G.language_of(d["seed"])
         assert G.split_of(d["recipe"], d["preset"], d["seed"]) == d["split"]
     assert G.split_of("S13h", "office", 5004) is None and G.split_of("S01", "clean", 5002) is None
+    assert G.split_of("S13h", "office", 6000) is None and G.split_of("S13h", "office", 6004) == "test"
+    assert G.split_of("S01", "clean", 6000) == "test" and G.split_of("S17", "office", 6001) == "test"
     families = {}
     for d in _rows(g3_set):
         if d["case"] == "L6":
@@ -1056,6 +1061,13 @@ def test_set_g3_takes_no_seed_in_use(g3_set):
     assert not keys["calibration"] & keys["test"]
     for name, seeds in used.items():
         assert f"{name} {G._ranges(seeds)}" in g3_set["seed_rule"]
+    # N81: L5's test rows avoid 6000-6003, read in Coord's stage checks; L6 and R1 keep 6000-6001
+    assert g3_set["retired"] == {"L5 test": [6000, 6001, 6002, 6003]}
+    assert ("L5's test split 6000-6003: read in Coord's stage checks (v1.0.119–v1.0.122), retired for "
+            "L5's test split") in g3_set["seed_rule"]
+    l5_test = {d["seed"] for d in _rows(g3_set, "test") if d["case"].startswith("L5")}
+    assert l5_test == {6004, 6005, 6006, 6007}
+    assert {d["seed"] for d in _rows(g3_set, "test") if not d["case"].startswith("L5")} == {6000, 6001}
 
 
 def test_set_g3_refuses_a_seed_in_use_or_outside_its_split(monkeypatch):
@@ -1079,6 +1091,9 @@ def test_set_g3_refuses_a_seed_in_use_or_outside_its_split(monkeypatch):
         with pytest.raises(G.ScanGenError, match="seed 5000 is outside the calibration seeds"):
             G.g3_set()
     assert G._ranges({1, 2, 3, 7, 9, 10}) == "1-3, 7, 9-10" and G._ranges(set()) == ""
+    assert G.g3_seeds("L5 (ii)", "test", 4) == [6004, 6005, 6006, 6007]
+    assert G.g3_seeds("L5 (i)", "calibration", 4) == [5000, 5001, 5002, 5003]
+    assert G.g3_seeds("L6", "test", 2) == [6000, 6001] == G.g3_seeds("R1", "test", 2)
 
 
 def test_s17_rows_carry_both_expected_outcomes(scan_doc, g3_set):
@@ -1103,31 +1118,58 @@ def test_s17_rows_carry_both_expected_outcomes(scan_doc, g3_set):
 
 
 @pytest.mark.parametrize("recipe", sorted(G3_SET_RECIPES))
-def test_the_first_test_document_hashes_as_recorded(scan_doc, scan_fonts, g3_set, recipe):
-    """expected_sha256.json holds each recipe's first test document's PDF and truth hashes, and the
-    truth carries the split label and page count its row gives."""
+def test_a_document_per_recipe_hashes_as_recorded(scan_doc, scan_fonts, g3_set, recipe):
+    """expected_sha256.json holds a document's PDF and truth hashes per recipe, and the truth carries
+    the split label and page count its row gives: L6's and R1's first test document, L5's first
+    calibration document (N81: the default run builds no L5 test row; SCAN_BASELINE=1 hashes them)."""
     entry = _this_toolchain(scan_fonts)
-    d = _rows(g3_set, "test", recipe)[0]
+    l5 = recipe in {r for case, rs, _ in G.G3_CASES if case.startswith("L5") for r in rs}
+    d = _rows(g3_set, "calibration" if l5 else "test", recipe)[0]
     doc = scan_doc(d["doc_id"])
     assert entry["documents"][d["doc_id"]] == {"pdf_sha256": doc.manifest["sha256"],
                                                "gt_sha256": doc.manifest["gt_sha256"]}
-    assert doc.gt["document"]["split"] == "test" and doc.gt["source"]["pages_in_file"] == d["pages"]
+    assert doc.gt["document"]["split"] == d["split"] and doc.gt["source"]["pages_in_file"] == d["pages"]
 
 
 def test_full_g3_set_hashes_schema_and_labels(requires_scan_baseline, scan_fonts, tmp_path_factory, g3_set):
     """Every set_g3 document: its hashes as recorded, its truth valid under the schema, its split,
-    page count, storage and base as its row says (SCAN_BASELINE=1, as G2's and G4's)."""
+    page count, storage and base as its row says (SCAN_BASELINE=1, as G2's and G4's). A schema
+    breach is reported by its path only, so no value of a test document is printed (N81)."""
     entry = _this_toolchain(scan_fonts)
     listed = {d["doc_id"]: d for d in g3_set["documents"]}
     out = tmp_path_factory.mktemp("g3_set")
-    docs = G.generate_set(G.SET_G3, out, fonts=scan_fonts)
+    docs = G.generate_set(G.SET_G3, out, fonts=scan_fonts, quiet=True)  # a refusal names its document only
     assert [doc.doc_id for doc in docs] == list(listed)
     for doc in docs:
         row = listed[doc.doc_id]
         assert entry["documents"][doc.doc_id] == {"pdf_sha256": doc.manifest["sha256"],
                                                   "gt_sha256": doc.manifest["gt_sha256"]}, doc.doc_id
-        errs = _errors(GT_VALIDATOR, doc.gt)
-        assert not errs, f"{doc.doc_id}: " + "\n".join(errs[:5])
+        errs = sorted("/".join(str(p) for p in e.absolute_path) for e in GT_VALIDATOR.iter_errors(doc.gt))
+        assert not errs, f"{doc.doc_id}: schema breach at " + ", ".join(errs[:5])
         assert doc.gt["document"]["split"] == row["split"]
         assert doc.gt["source"]["pages_in_file"] == row["pages"]
         assert (doc.gt["generator"]["storage"], doc.gt["generator"]["twin_of"]) == (row["storage"], row["twin_of"])
+
+
+# ------------------------------------------------------ doc_s13j's partial line (stage 7)
+
+#: Calibration-span seeds in no set at which no whole hidden line fits under S13j's drawn target:
+#: refused before Coord's ruling A (N81), one partial line since. No test seed is built here.
+S13J_PARTIAL_SEEDS = (5005, 5007)
+
+
+@pytest.mark.parametrize("seed", S13J_PARTIAL_SEEDS)
+def test_s13j_places_one_partial_line_when_no_whole_line_fits(scan_doc, seed):
+    """When the first hidden line already overshoots the drawn target, S13j places one partial line,
+    a strict prefix of a wrapped body line, cut to the target and raised to the 0.02 floor. The range
+    check is unchanged, and the page passes every S13j check, the share recomputed from the file."""
+    assert G.split_of("S13j", "office", seed) is None and seed < G.G3_SEED0["test"]
+    test_s13j_stays_native_with_a_minority_under_the_patch(scan_doc, seed)
+    test_covered_share_recomputed_from_the_file(scan_doc, "S13j", seed)
+    gt = scan_doc("S13j", "office", seed).gt
+    page = gt["pages"][0]
+    under = [ll["text"] for ll in _layer_split(page)[1] if ll["claims_line"] is None]
+    assert len(under) == 1 and not under[0].endswith(" ")
+    per_line = int((page["size_design_pt"][0] - 2 * 56.7) // (G.COURIER_ADVANCE_EM * 10.0))
+    wrapped = {ln for s in G.BODY[gt["document"]["language"]] for ln in G._wrap_chars(s, per_line)}
+    assert any(ln.startswith(under[0]) and len(under[0]) < len(ln) for ln in wrapped)

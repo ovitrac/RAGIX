@@ -3706,7 +3706,9 @@ def _wrap_chars(text: str, n: int) -> list[str]:
 def doc_s13j(b: DocBuilder) -> None:
     """S13j, case (iii), must not route: a native page (visible Courier) whose lower
     part is one pale patch pasted over text, drawn after it; the visible text is
-    above the patch. covered_char_share in [0.02, 0.5); cover in [0.6, 0.72]."""
+    above the patch. covered_char_share in [0.02, 0.5); cover in [0.6, 0.72]. Hidden
+    lines are whole while they fit under the drawn share; when not even one fits, one
+    partial line is cut to it (Coord's ruling A, N81)."""
     page = b.new_page(recipes=("R17",))
     st = b.st(f"r17j:{page.tag}")
     cover = st.uniform(*S13J_COVER)
@@ -3739,6 +3741,19 @@ def doc_s13j(b: DocBuilder) -> None:
         else:
             continue
         break
+    if n_hidden == 0:  # no whole line fits under a low target over short visible text: one partial line, cut
+        # to the target and raised to the range floor (Coord's ruling A, N81). A build that placed a whole
+        # line never comes here, so its bytes are unchanged.
+        n = max(1, math.floor(target * visible / (1.0 - target)))
+        while n / (visible + n) < S13J_SHARE[0]:
+            n += 1
+        while n < len(line) and line[n - 1] == " ":  # the cut ends on a character, not a space
+            n += 1
+        if n > len(line) or y + (COURIER_ASCENT_EM + COURIER_DESCENT_EM) * size > S13J_BOTTOM - 4.0:
+            raise ScanGenError("S13j: no partial line fits under the patch")
+        part = line[:n]
+        hidden.append((part, (page.margin, y, page.margin + adv * len(part), size)))
+        n_hidden += len(part)
     share = n_hidden / (visible + n_hidden)
     if not S13J_SHARE[0] <= share < S13J_SHARE[1]:
         raise ScanGenError(f"S13j: share {share:.6f} with {n_hidden} hidden and {visible} visible characters")
@@ -4066,10 +4081,25 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet,
     return pdf, gt
 
 
-def generate(recipe: str, preset: str, seed: int, out_dir: Path, *, fonts: FontSet) -> GeneratedDoc:
+def quiet_build(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> tuple[bytes, dict]:
+    """``build_document`` with a refusal's message withheld: a document of a split not yet read
+    must not print a value (N81). The refusal names the document only; the original exception is
+    neither chained nor shown. A missing dependency (ScanGenUnavailable) passes through."""
+    try:
+        return build_document(recipe, preset, seed, fonts=fonts)
+    except ScanGenUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any refusal, its message withheld
+        kind = type(exc).__name__
+    raise ScanGenError(f"syn_{recipe}_{preset}_s{seed}: refused by the generator ({kind}; message withheld)")
+
+
+def generate(recipe: str, preset: str, seed: int, out_dir: Path, *, fonts: FontSet,
+             quiet: bool = False) -> GeneratedDoc:
     """Write ``<doc_id>.pdf`` and ``<doc_id>.gt.json`` under ``out_dir``; return
-    them with the manifest record (which the caller appends). §3.1."""
-    pdf, gt = build_document(recipe, preset, seed, fonts=fonts)
+    them with the manifest record (which the caller appends). §3.1. ``quiet``
+    builds through ``quiet_build``."""
+    pdf, gt = (quiet_build if quiet else build_document)(recipe, preset, seed, fonts=fonts)
     doc_id = gt["document"]["doc_id"]
     gt_bytes = canonical_json(gt)
     out = Path(out_dir)
@@ -4088,9 +4118,10 @@ def generate(recipe: str, preset: str, seed: int, out_dir: Path, *, fonts: FontS
     return GeneratedDoc(doc_id, pdf_path, gt_path, manifest, gt)
 
 
-def generate_set(path: str | os.PathLike, out_dir: Path, *, fonts: FontSet) -> list[GeneratedDoc]:
-    """Every document of a set file, in the file's order."""
-    return [generate(d["recipe"], d["preset"], d["seed"], out_dir, fonts=fonts)
+def generate_set(path: str | os.PathLike, out_dir: Path, *, fonts: FontSet,
+                 quiet: bool = False) -> list[GeneratedDoc]:
+    """Every document of a set file, in the file's order (``quiet``: through ``quiet_build``)."""
+    return [generate(d["recipe"], d["preset"], d["seed"], out_dir, fonts=fonts, quiet=quiet)
             for d in load_set(path)["documents"]]
 
 
@@ -4233,6 +4264,11 @@ G3_SEED_SPAN = 100
 G3_CASES = (("L5 (i)", ("S13f", "S13g"), 4), ("L5 (ii)", ("S13h",), 4), ("L5 (iii)", ("S13i", "S13j"), 4),
             ("L5 (iv)", ("S13k", "S13l"), 4), ("L6", ("S01", "S01r180", "S01r270", "S01crop"), 2),
             ("R1", ("S17",), 2))
+#: Seeds retired for a case family in one split, with the reason (N81, Olivier): L5's test seeds
+#: 6000-6003 were read in Coord's stage checks, so L5's test rows take 6004-6007. L6's and R1's test
+#: rows stay at 6000-6001.
+G3_RETIRED = {("L5", "test"): (tuple(range(6000, 6004)),
+                               "read in Coord's stage checks (v1.0.119–v1.0.122), retired for L5's test split")}
 #: The G4 calibration step's measurement-only top-up (GC39 (3)(c)): reserved, in no set file.
 G4_TOPUP_SEEDS = tuple(range(4000, 4036))
 #: S1's fix 1 to the OSD trace, the line between S17's two expected outcomes (INTERFACES v1.0.117).
@@ -4277,22 +4313,34 @@ def s17_expected(seed: int) -> dict:
             "flip_line_pt": round(ocr_flip_line_pt(h), 2), "status": "claimed"}
 
 
+def g3_seeds(case: str, split: str, k: int) -> list[int]:
+    """The first k seeds from G3_SEED0[split] that G3_RETIRED does not retire for the case's family."""
+    retired = G3_RETIRED.get((case.split()[0], split), ((), ""))[0]
+    seeds, seed = [], G3_SEED0[split]
+    while len(seeds) < k:
+        if seed not in retired:
+            seeds.append(seed)
+        seed += 1
+    return seeds
+
+
 def g3_set() -> dict:
-    """set_g3.json's content: per split, each recipe of G3_CASES at the first k seeds from
-    G3_SEED0, in case order. Refused if a seed is in use elsewhere, leaves its split's span, or
-    is a test seed below TEST_SEED_MIN. Nothing is built: pages come from the registry, and
-    SCAN_BASELINE=1 checks them against every built document."""
+    """set_g3.json's content: per split, each recipe of G3_CASES at g3_seeds(), in case order.
+    Refused if a seed is in use elsewhere, leaves its split's span, or is a test seed below
+    TEST_SEED_MIN. Nothing is built: pages come from the registry, and SCAN_BASELINE=1 checks
+    them against every built document."""
     used = seeds_in_use()
     docs = []
     for split in SPLITS:
         for case, recipes, k in G3_CASES:
             for recipe in recipes:
                 spec = SCAN_RECIPES[recipe]
-                for seed in range(G3_SEED0[split], G3_SEED0[split] + k):
+                for seed in g3_seeds(case, split, k):
                     clash = sorted(name for name, seeds in used.items() if seed in seeds)
                     if clash:
                         raise ScanGenError(f"set_g3: seed {seed} is in use ({'; '.join(clash)})")
-                    if seed >= G3_SEED0[split] + G3_SEED_SPAN or (split == "test" and seed < TEST_SEED_MIN):
+                    if not G3_SEED0[split] <= seed < G3_SEED0[split] + G3_SEED_SPAN or \
+                            (split == "test" and seed < TEST_SEED_MIN):
                         raise ScanGenError(f"set_g3: seed {seed} is outside the {split} seeds")
                     row = {"name": f"{recipe}-{'t' if split == 'test' else 'c'}{seed}", "recipe": recipe,
                            "preset": spec.preset, "seed": seed, "doc_id": f"syn_{recipe}_{spec.preset}_s{seed}",
@@ -4309,14 +4357,19 @@ def g3_set() -> dict:
                             "L5's route cases (i) to (iv) (S13f to S13l), L6's storage twins of S01 (S01r180, "
                             "S01r270, S01crop, with their base) and R1's challenge-test page S17. Order of use: "
                             "S2's probe exists, the fit reads the calibration split, the test split is read "
-                            "once, as for G2. S17's rows carry its two expected outcomes, around S1's fix 1; "
-                            "they are claims, and this set does not run the perceive kernel."),
+                            "once, as for G2. L5's test rows sit at 6004-6007 (N81, Olivier): 6000-6003 were "
+                            "read in Coord's stage checks. S17's rows carry its two expected outcomes, around "
+                            "S1's fix 1; they are claims, and this set does not run the perceive kernel."),
             "seed_rule": (f"calibration {G3_SEED0['calibration']}-{G3_SEED0['calibration'] + G3_SEED_SPAN - 1}, "
                           f"test {G3_SEED0['test']}-{G3_SEED0['test'] + G3_SEED_SPAN - 1}; each recipe takes the "
-                          "first k seeds of its split (k = 4 for L5, 2 for L6 and R1); an L6 base and its twins "
-                          "share a seed; even seeds are English, odd seeds French. Never a seed in use: "
+                          "first k seeds of its split that are not retired for it (k = 4 for L5, 2 for L6 and "
+                          "R1); an L6 base and its twins share a seed; even seeds are English, odd seeds French. "
+                          "Retired: " + "; ".join(f"{fam}'s {sp} split {_ranges(set(s))}: {why}"
+                                                  for (fam, sp), (s, why) in G3_RETIRED.items())
+                          + "; L6's and R1's test rows stay at 6000-6001. Never a seed in use: "
                           + "; ".join(f"{k} {_ranges(v)}" for k, v in used.items())),
             "k": {case: k for case, _, k in G3_CASES},
+            "retired": {f"{fam} {sp}": list(s) for (fam, sp), (s, _) in G3_RETIRED.items()},
             "documents": docs, "totals": totals}
 
 
@@ -4332,8 +4385,8 @@ def write_g3_set(*, path: Path = SET_G3) -> dict:
 
 def document_hashes(recipe: str, preset: str, seed: int, *, fonts: FontSet) -> dict[str, str]:
     """The SHA-256 of the PDF and of the ground truth's canonical bytes, as
-    ``generate`` would write them, computed in memory."""
-    pdf, gt = build_document(recipe, preset, seed, fonts=fonts)
+    ``generate`` would write them, computed in memory, through ``quiet_build`` (N81)."""
+    pdf, gt = quiet_build(recipe, preset, seed, fonts=fonts)
     return {"pdf_sha256": hashlib.sha256(pdf).hexdigest(),
             "gt_sha256": hashlib.sha256(canonical_json(gt)).hexdigest()}
 
