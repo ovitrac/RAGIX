@@ -1,5 +1,5 @@
 """The set_g3 documents of WP-SCAN (lane S4): S13f to S13l (L5 cases (i) to
-(iv)) and S17 (L8) so far; L6 follows.
+(iv)), S01r180, S01r270 and S01crop (L6) and S17 (L8).
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-14
 
@@ -13,6 +13,8 @@ size (R2 drawn); S13i and S13j carry covered_char_share (R1', schema amendment
 "set_g3-A"), recomputed here per character from the file. S13k and S13l show
 text in a Type3 bitmap font with no /ToUnicode (undecodable_char_share, the same
 amendment), recomputed here with pypdf 6.17.0's own _cmap, the probe's source.
+The L6 twins store S01 turned 180 or 270 degrees (with the /Rotate that restores
+it) or seen through an off-origin CropBox; each is its base in the displayed frame.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import re
 import pytest
 
 from tests.perceive import scan_generators as G
+from tests.perceive.test_scan_generators import _TWIN_MAY_DIFFER, _rasters, _without
 from tests.perceive.test_scan_ground_truth import GT_VALIDATOR, _errors
 from tests.perceive.test_scan_recipes import _page_rasters
 from tests.perceive.test_scan_text_layer import _walk
@@ -839,3 +842,132 @@ def test_type3_text_needs_its_declared_share(scan_fonts):
         sp = G._native_page(page, doc_key="S13k", seed=5000, file_page=1, ids=ids)
         with pytest.raises(G.ScanGenError, match=match):
             G._attach_layer(sp, page, ids, invisible=True)
+
+
+# ----------------------------------------------------------------- L6: S01r180, S01r270, S01crop
+
+L6_TWINS = (("S01r180", "rot180key", 180), ("S01r270", "rot270key", 270), ("S01crop", "cropinset", 0))
+L6_SEEDS = (1, 5000, 6001)
+CROP_MAY_DIFFER = {"affine_design_to_scan", "bbox_scan_pt", "bbox_unrotated_pt", "crop_box_pt", "polygon_scan_pt",
+                   "frame_check", "size_scan_pt", "storage"}
+
+
+@pytest.mark.parametrize("twin,storage,rotate", L6_TWINS)
+@pytest.mark.parametrize("seed", L6_SEEDS)
+def test_l6_twin_truth_fields_for_s1s_pairing(scan_doc, twin, storage, rotate, seed):
+    """S1 pairs on generator.storage, generator.twin_of and generator.seed; its frozen
+    pairing regex (S\\d\\d)r_ matches none of the new ids."""
+    d = scan_doc(twin, "clean", seed)
+    gen = d.gt["generator"]
+    assert (gen["recipe"], gen["storage"], gen["twin_of"], gen["seed"]) == (twin, storage, "S01", seed)
+    assert gen["recipes"] == list(G.SCAN_RECIPES["S01"].recipes)
+    assert d.gt["document"]["doc_id"] == f"syn_{twin}_clean_s{seed}" == d.doc_id
+    assert G.twin_key("S01", storage) == twin and G.parse_doc_id(d.doc_id) == (twin, "clean", seed)
+    assert not re.search(r"(S\d\d)r_", f"{twin}_")
+    assert len(d.gt["pages"]) == 3
+    for page in d.gt["pages"]:
+        assert page["storage"] == storage and page["rotate"] == rotate
+        assert page["frame_check"]["rotation_expected"] == rotate
+
+
+@pytest.mark.parametrize("twin,k", [("S01r180", 2), ("S01r270", 3)])
+@pytest.mark.parametrize("seed", L6_SEEDS)
+def test_l6_turned_twins_are_their_base_in_the_display(scan_doc, twin, k, seed):
+    """The raster is the base's turned k x 90 degrees counter-clockwise (Pillow
+    ROTATE_k), /Rotate (clockwise) restores it, and the truth equals the base's
+    outside the storage frame (as P-S4.26 holds for rot90key)."""
+    np = pytest.importorskip("numpy")
+    a, b = scan_doc("S01", "clean", seed), scan_doc(twin, "clean", seed)
+    for pa, pb in zip(a.gt["pages"], b.gt["pages"], strict=True):
+        assert _without(pa, _TWIN_MAY_DIFFER) == _without(pb, _TWIN_MAY_DIFFER)
+        assert pb["degradations"][-2:] == [{"step": "storage", "storage": pb["storage"], "turn": 90 * k},
+                                           pa["degradations"][-1]]
+    assert a.gt["sequences"] == b.gt["sequences"] and a.gt["missing_pages"] == b.gt["missing_pages"]
+    for ra, rb in zip(_rasters(a.pdf_path.read_bytes()), _rasters(b.pdf_path.read_bytes()), strict=True):
+        assert np.array_equal(np.rot90(np.asarray(ra), k), np.asarray(rb))
+    assert re.findall(rb"/Rotate (\d+)", b.pdf_path.read_bytes()) == [str(90 * k).encode()] * 3
+
+
+@pytest.mark.parametrize("seed", L6_SEEDS)
+def test_l6_crop_twin_is_its_base_through_an_off_origin_cropbox(scan_doc, seed):
+    """CropBox [24 14 w-30 h-18]: the displayed frame's top-left corner sits at
+    (24, 18) pt from the MediaBox's (x right, y down). Every scan-frame box and
+    polygon moves by (-24, -18); nothing else changes; every box stays inside."""
+    np = pytest.importorskip("numpy")
+    pypdf = pytest.importorskip("pypdf")
+    a, c = scan_doc("S01", "clean", seed), scan_doc("S01crop", "clean", seed)
+    il, ib, ir, it = G.CROPINSET_PT
+    assert (il, ib, ir, it) == (24.0, 14.0, 30.0, 18.0)
+    reader = pypdf.PdfReader(str(c.pdf_path))
+    for pg, pa, pc in zip(reader.pages, a.gt["pages"], c.gt["pages"], strict=True):
+        w, h = (float(v) for v in pg.mediabox[2:])
+        assert [float(v) for v in pg.cropbox] == pytest.approx([il, ib, w - ir, h - it], abs=1e-6)
+        assert pg.get("/Rotate", 0) == 0
+        assert _without(pa, CROP_MAY_DIFFER) == _without(pc, CROP_MAY_DIFFER)
+        cw, ch = G.q2(w - il - ir), G.q2(h - ib - it)
+        assert pc["size_scan_pt"] == pc["frame_check"]["size_expected_pt"] == [cw, ch]
+        assert pc["crop_box_pt"] == [il, ib, G.q2(w - ir), G.q2(h - it)]
+        boxes_a, boxes_c = list(G._scan_boxes(pa)), list(G._scan_boxes(pc))
+        assert len(boxes_a) == len(boxes_c) > 10
+        for ba, bc in zip(boxes_a, boxes_c, strict=True):
+            assert bc == pytest.approx([ba[0] - il, ba[1] - it, ba[2] - il, ba[3] - it], abs=0.011)
+            assert -0.01 <= bc[0] and -0.01 <= bc[1] and bc[2] <= cw + 0.01 and bc[3] <= ch + 0.01
+        for la, lc in zip(pa["lines"], pc["lines"], strict=True):
+            moved = [v for x, y in la["polygon_scan_pt"] for v in (x - il, y - it)]
+            assert [v for pt in lc["polygon_scan_pt"] for v in pt] == pytest.approx(moved, abs=0.011)
+            assert lc["bbox_unrotated_pt"] == lc["bbox_scan_pt"]  # /Rotate 0: the cropped frame is the display
+        da, dc = pa["affine_design_to_scan"], pc["affine_design_to_scan"]
+        assert dc == pytest.approx([da[0], da[1], da[2] - il, da[3], da[4], da[5] - it], abs=2e-6)
+    for ra, rc in zip(_rasters(a.pdf_path.read_bytes()), _rasters(c.pdf_path.read_bytes()), strict=True):
+        assert np.array_equal(np.asarray(ra), np.asarray(rc))
+
+
+def _centres(page, frame):
+    return [((ln[frame][0] + ln[frame][2]) / 2, (ln[frame][1] + ln[frame][3]) / 2) for ln in page["lines"]]
+
+
+@pytest.mark.parametrize("twin", ["S01r180", "S01r270", "S01crop"])
+def test_l6_m1_residual_and_the_wrong_frame(scan_doc, twin):
+    """M1's frozen method as the proposal states it: the twin against its base at
+    the same seed, the items' median residual in the displayed frame <= 0.5 pt,
+    and the wrong frame rejected by > 10 pt (the stored frame for a turn, the
+    MediaBox frame for the crop, about 30 pt)."""
+    a, b = scan_doc("S01", "clean", 1), scan_doc(twin, "clean", 1)
+    shift = (G.CROPINSET_PT[0], G.CROPINSET_PT[3]) if twin == "S01crop" else (0.0, 0.0)
+    for pa, pb in zip(a.gt["pages"], b.gt["pages"], strict=True):
+        base = _centres(pa, "bbox_scan_pt")
+        right = [math.dist((x - shift[0], y - shift[1]), q) for (x, y), q in zip(base, _centres(pb, "bbox_scan_pt"))]
+        if twin == "S01crop":
+            wrong = [math.dist(p, q) for p, q in zip(base, _centres(pb, "bbox_scan_pt"))]
+        else:
+            wrong = [math.dist(p, q) for p, q in zip(base, _centres(pb, "bbox_unrotated_pt"))]
+        assert sorted(right)[len(right) // 2] <= 0.5
+        assert sorted(wrong)[len(wrong) // 2] > 10.0
+
+
+@pytest.mark.parametrize("twin", ["S01r180", "S01r270", "S01crop"])
+def test_l6_truth_matches_the_schema(scan_doc, twin):
+    errs = _errors(GT_VALIDATOR, scan_doc(twin, "clean", 5000).gt)
+    assert not errs, "\n".join(errs[:8])
+
+
+def test_l6_cropbox_assertion_refuses_an_item_outside(scan_fonts, monkeypatch):
+    """Mutation: an inset that cuts into the header leaves a truth box outside the
+    CropBox, and the build refuses the document instead of writing it."""
+    monkeypatch.setattr(G, "CROPINSET_PT", (24.0, 14.0, 30.0, 120.0))
+    with pytest.raises(G.ScanGenError, match="leave the CropBox"):
+        G.build_document("S01crop", "clean", 1, fonts=scan_fonts)
+
+
+def test_l6_storages_and_the_widened_registry_key():
+    """Amendment set_g3-A (GC51): Sxx, then a letter and letters or digits. The
+    ids' trailing digits are why the pattern was widened."""
+    pattern = re.compile(GT_VALIDATOR.schema["$defs"]["registryKey"]["pattern"])
+    for key in ("S01r180", "S01r270", "S01crop", "S01r", "S13cp", "S13f", "S17", "G4L"):
+        assert pattern.search(key), key
+    for key in ("S010", "S01R180", "S01-crop", "S01r180_", "S01_r", "G4L1", "S1r180"):
+        assert not pattern.search(key), key
+    enum = GT_VALIDATOR.schema["$defs"]["storage"]["enum"]
+    assert set(G.STORAGES) == set(enum) and set(G._TWIN_SUFFIX) == set(enum) - {"upright"}
+    assert {k: G.STORAGES[k] for k in ("rot180key", "rot270key", "cropinset")} == {"rot180key": 180, "rot270key": 270,
+                                                                                   "cropinset": 0}

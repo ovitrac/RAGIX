@@ -105,9 +105,9 @@
   },
   "$defs": {
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "registryKey": {"type": "string", "pattern": "^(S[0-9]{2}[a-z]*|G4[LCGD])$"},
+    "registryKey": {"description": "Amendment set_g3-A (INTERFACES v1.0.118, GC51): a letter, then letters or digits, after Sxx, for the L6 twins S01r180, S01r270 and S01crop.", "type": "string", "pattern": "^(S[0-9]{2}([a-z][a-z0-9]*)?|G4[LCGD])$"},
     "preset": {"anyOf": [{"enum": ["clean", "office", "fax", "hard"]}, {"type": "string", "pattern": "^sweep_[a-z0-9_]+$"}]},
-    "storage": {"enum": ["upright", "rot90key", "sideways90"]},
+    "storage": {"description": "rot180key, rot270key and cropinset: amendment set_g3-A (L6).", "enum": ["upright", "rot90key", "sideways90", "rot180key", "rot270key", "cropinset"]},
     "recipeNumber": {"type": "string", "pattern": "^R[0-9]{2}[a-e]?$"},
     "rotation": {"enum": [0, 90, 180, 270]},
     "box": {"description": "[left, top, right, bottom], pt, top-left origin, 0.01 pt", "type": "array",
@@ -261,7 +261,7 @@
                         "bits": {"enum": [1, 8]},
                         "tiles": {"type": "integer", "minimum": 2}}},
         {"type": "object", "additionalProperties": false, "required": ["step", "storage", "turn"],
-         "properties": {"step": {"const": "storage"}, "storage": {"enum": ["rot90key", "sideways90"]},
+         "properties": {"step": {"const": "storage"}, "storage": {"enum": ["rot90key", "sideways90", "rot180key", "rot270key"]},
                         "turn": {"enum": [90, 180, 270]}}}
       ]
     },
