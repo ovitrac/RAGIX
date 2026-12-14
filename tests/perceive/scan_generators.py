@@ -730,6 +730,19 @@ class DesignPage:
         self.lines.append(line)
         return line
 
+    def overlay_text(self, x: float, y: float, text: str, *, size: float = 8.0, role: str = "header") -> dict:
+        """A line the PDF draws in visible Courier over the stored image (set_g3 S13f):
+        in the truth, not in the raster. (x, y) is its box's top-left, in the page's
+        own frame, which is also its scan frame (the scan's skew does not apply)."""
+        x1 = x + COURIER_ADVANCE_EM * size * len(text)
+        _ops, box, _adv = _courier_line(text, x, y, x1, size, self.h_pt, 0)
+        line = {"_key": self._key("L"), "text": text, "role": role,
+                "font": {"family": "Courier", "size_pt": size, "weight": "regular"},
+                "box": box, "angle": 0.0, "struck_by": None, "occluded_by": [], "_origin": (x, y),
+                "_courier": (x, y, x1, size), "_overlay": True}
+        self.lines.append(line)
+        return line
+
     def text_rotated(self, x: float, y: float, text: str, angle: float, *, family: str = "sans",
                      size: float = 10.0, role: str = "body", fill: Sequence[int] = TEXT_INK) -> dict:
         """A line turned ``angle`` degrees counter-clockwise; (x, y) is the top-left
@@ -1497,7 +1510,13 @@ def _page_truth(page: DesignPage, *, file_page, D, UC, P, raster, mediabox, crop
                "angle_deg": q_angle(_norm_angle_line(line["angle"] + angle_offset)),
                "struck_by": ids.get(line["struck_by"]) if line["struck_by"] else None,
                "occluded_by": [ids[k] for k in line["occluded_by"]]}
-        rec.update(boxes(line.get("poly") or line["box"]))
+        if line.get("_overlay"):  # drawn by the PDF over the image: the page frame is its scan frame
+            b0 = line["box"]
+            rec["angle_deg"] = q_angle(_norm_angle_line(0.0))
+            rec.update({"bbox_design_pt": _qbox(b0), "bbox_scan_pt": _qbox(b0),
+                        "polygon_scan_pt": _qpoly(_box_poly(b0)), "bbox_unrotated_pt": _qbox(b0)})
+        else:
+            rec.update(boxes(line.get("poly") or line["box"]))
         lines_out.append(rec)
     idents_out = []
     by_line = {ln["_key"]: ln for ln in page.lines}
@@ -2867,6 +2886,8 @@ def _layer_design(b: DocBuilder, page: DesignPage) -> None:
             "identifier_corruption": 0, "stamp_word_present": None, "offset_frame": None}
     stamps = [mk for mk in page.marks if mk["kind"] == "stamp"]
     lines: list[dict] = []
+    if spec.get("overlay") and q != "poor":
+        raise ScanGenError("an R17 overlay goes with a poor layer")
     if q in ("good", "native", "misaligned"):
         for ln in page.lines:
             errs = ([{"type": "misplace", "detail": {"line": ln["_key"], "frame": "upright-normalised"}}]
@@ -2876,6 +2897,9 @@ def _layer_design(b: DocBuilder, page: DesignPage) -> None:
         if spec.get("copy"):  # b': an exact mode-3 copy over the visible text
             lines += [{"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": [], "mode": 3}
                       for ln in page.lines]
+        elif spec.get("copy_share") is not None:  # S13g: an exact mode-3 copy of some lines
+            lines += [{"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": [], "mode": 3}
+                      for ln in _copied_lines(b, page, spec["copy_share"])]
         spec["error_model"] = dict(zero, offset_frame="upright-normalised" if q == "misaligned" else None,
                                    stamp_word_present=False if stamps else None)
     else:  # poor
@@ -2910,6 +2934,10 @@ def _layer_design(b: DocBuilder, page: DesignPage) -> None:
         spec["error_model"] = dict(zero, substitution_rate=rate, confusion_share=LAYER_CONFUSION_SHARE,
                                    word_drop_rate=LAYER_WORD_DROP, merged_pairs=1 if merge_at is not None else 0,
                                    identifier_corruption=1, stamp_word_present=False if stamps else None)
+    if spec.get("overlay"):  # S13f: visible lines over the image, sized to the hidden text
+        hidden = sum(len(ll["text"]) for ll in lines if ll["mode"] == 3)
+        lines += [{"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": [], "mode": 0}
+                  for ln in _overlay_lines(b, page, hidden, spec["overlay"]["target"])]
     spec["lines"] = lines
 
 
@@ -3205,6 +3233,163 @@ def doc_s13e(b: DocBuilder) -> None:
     _r17_page(b, layer=None)
 
 
+
+# -- set_g3 L5 case (i): S13f (must route) and S13g (must not) ---------------------------
+# R1 = mode3_char_share. S13f joins a poor mode-3 scan to visible Courier lines
+# drawn by the PDF over the image (a header legend, a Bates number, a page
+# number, a second legend); S13g copies some of a native page's lines in mode 3.
+# A target is drawn per seed; the realised share is recorded exactly and lies in
+# the recipe's range by construction (checked, else ScanGenError).
+
+S13F_SHARE = (0.5, 0.98)  # closed
+S13G_SHARE = (0.02, 0.5)  # half-open: [0.02, 0.5)
+OVERLAY_SIZE = 8.0
+OVERLAY_LEGEND = (5, 96)  # a legend line's length: "No. d" up to the width inside the margins at 8 pt
+OVERLAY_BATES = "SYN{:07d}"  # 10 characters
+OVERLAY_PAGE = "Page 1 of 1"  # 11 characters
+OVERLAY_V = (12.0, 200.0)  # the visible characters S13f's design aims at
+S13F_HIDDEN = (120.0, 3000.0)  # the hidden characters S13f's design aims at
+LEGENDS = ("CONFIDENTIAL", "COPY", "FILE COPY", "ARCHIVE COPY", "RECEIVED", "SCANNED", "FOR INTERNAL USE",
+           "CERTIFIED TRUE COPY", "PRODUCED FOR REVIEW", "SUBJECT TO REVIEW", "ORIGINAL", "INDEXED", "LOGGED",
+           "VERIFIED", "DUPLICATE")
+
+
+def _legend(st: Stream, n: int) -> str:
+    """A legend of exactly ``n`` characters: distinct phrases joined by " - ", then
+    "No. " and digits taking up the rest."""
+    lo, hi = OVERLAY_LEGEND
+    if not lo <= n <= hi:
+        raise ScanGenError(f"a legend line has {lo} to {hi} characters, not {n}")
+    joined, used = "", set()
+    while True:
+        fits = [ph for ph in st.sample(LEGENDS, len(LEGENDS))
+                if ph not in used and len((joined + " - " if joined else "") + ph) + 6 <= n]
+        if not fits or n - len(joined) - 5 <= 8:
+            break
+        joined = (joined + " - " if joined else "") + fits[0]
+        used.add(fits[0])
+    prefix = (joined + " " if joined else "") + "No. "
+    digits = "".join(str(st.randint(0, 9)) for _ in range(n - len(prefix)))
+    out = prefix + digits
+    assert len(out) == n and digits, (n, out)
+    return out
+
+
+def _overlay_counts(st: Stream, v: int) -> list[int]:
+    """The lengths of S13f's visible lines, in slot order (legend, Bates, page
+    number, second legend), summing to ``v``; their number is drawn among the
+    ones that can carry ``v``."""
+    lo, hi = OVERLAY_LEGEND
+    nb, npg = len(OVERLAY_BATES.format(0)), len(OVERLAY_PAGE)
+    spans = {1: (lo, hi), 2: (lo + nb, hi + nb), 3: (lo + nb + npg, hi + nb + npg),
+             4: (2 * lo + nb + npg, 2 * hi + nb + npg)}
+    feasible = [n for n, (a, z) in spans.items() if a <= v <= z]
+    if not feasible:
+        raise ScanGenError(f"S13f: no set of visible lines carries {v} characters")
+    n = st.choice(feasible)
+    fixed = [nb, npg][:max(0, n - 1)]
+    rest = v - sum(fixed)
+    if n < 4:
+        return [rest] + fixed
+    first = st.randint(max(lo, rest - hi), min(hi, rest - lo))
+    return [first] + fixed + [rest - first]
+
+
+def _overlay_lines(b: DocBuilder, page: DesignPage, hidden: int, target: float) -> list[dict]:
+    """S13f's visible lines, drawn by the PDF over the image: ``v`` characters in
+    all, so that hidden / (hidden + v) is the target, nudged into S13F_SHARE."""
+    lo, hi = S13F_SHARE
+    v = round(hidden * (1.0 - target) / target)
+    while v > 0 and hidden / (hidden + v) < lo:
+        v -= 1
+    while hidden / (hidden + v) > hi:
+        v += 1
+    st = b.st(f"overlay:{page.tag}")
+    counts = _overlay_counts(st, v)
+    m, adv = page.margin, COURIER_ADVANCE_EM * OVERLAY_SIZE
+    out = [page.overlay_text(m, m - 26.0, _legend(st, counts[0]), size=OVERLAY_SIZE, role="header")]
+    if len(counts) > 1:
+        bates = OVERLAY_BATES.format(st.randint(1, 9_999_999))
+        out.append(page.overlay_text(page.w_pt - m - adv * len(bates), page.h_pt - 24.0, bates,
+                                     size=OVERLAY_SIZE, role="footer"))
+    if len(counts) > 2:
+        out.append(page.overlay_text(page.w_pt - m - adv * len(OVERLAY_PAGE), page.h_pt - m + 16.0, OVERLAY_PAGE,
+                                     size=OVERLAY_SIZE, role="footer"))
+    if len(counts) > 3:
+        out.append(page.overlay_text(m, m - 15.0, _legend(st, counts[3]), size=OVERLAY_SIZE, role="header"))
+    shown = sum(len(ln["text"]) for ln in out)
+    share = hidden / (hidden + shown)
+    if shown != v or not lo <= share <= hi:
+        raise ScanGenError(f"S13f: share {share:.6f} with {hidden} hidden and {shown} visible characters")
+    return out
+
+
+def _copied_lines(b: DocBuilder, page: DesignPage, target: float) -> list[dict]:
+    """S13g: the lines copied in mode 3, chosen in a seeded order while the share
+    copied / (visible + copied) stays at or under the target; at least the
+    share's floor, and never every line."""
+    lo, hi = S13G_SHARE
+    visible = sum(len(ln["text"]) for ln in page.lines)
+    order = b.st(f"copy:{page.tag}").sample(range(len(page.lines)), len(page.lines))
+    chosen, copied = [], 0
+    for i in order:
+        n = len(page.lines[i]["text"])
+        if (copied + n) / (visible + copied + n) <= target:
+            chosen.append(i)
+            copied += n
+    while copied / (visible + copied) < lo:  # the floor: the shortest line that reaches it
+        rest = sorted((i for i in range(len(page.lines)) if i not in chosen),
+                      key=lambda i: (len(page.lines[i]["text"]), i))
+        reach = [i for i in rest if (copied + len(page.lines[i]["text"])) / (visible + copied
+                                                                            + len(page.lines[i]["text"])) >= lo]
+        i = reach[0] if reach else rest[-1]
+        chosen.append(i)
+        copied += len(page.lines[i]["text"])
+    share = copied / (visible + copied)
+    if not (lo <= share < hi) or len(chosen) == len(page.lines):
+        raise ScanGenError(f"S13g: share {share:.6f} with {len(chosen)} of {len(page.lines)} lines copied")
+    return [page.lines[i] for i in sorted(chosen)]
+
+
+def doc_s13f(b: DocBuilder) -> None:
+    """S13f, case (i), must route: a poor mode-3 scan whose body is sized from the
+    drawn target, plus 1 to 4 visible Courier lines over the image (in the
+    layer, in mode 0). mode3_char_share in [0.5, 0.98]; cover 1.0."""
+    page = b.new_page(recipes=("R17",))
+    st = b.st(f"r17f:{page.tag}")
+    target = q6(st.uniform(*S13F_SHARE))
+    k = (1.0 - target) / target
+    v_goal = st.uniform(max(OVERLAY_V[0], S13F_HIDDEN[0] * k), min(OVERLAY_V[1], S13F_HIDDEN[1] * k))
+    h_goal = v_goal / k
+    page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
+    page.y += 26.0
+    chars = len(b.fields.title)
+    while page.y <= page.bottom:  # whole paragraphs, then sentences, while the body stays under h_goal
+        sentences: list[str] = []
+        for _ in range(st.randint(3, 5)):
+            s = st.choice(BODY[b.lang])
+            if chars + len(" ".join(sentences + [s])) > h_goal:
+                break
+            sentences.append(s)
+        if not sentences:
+            break
+        lines = page.flow(" ".join(sentences))
+        chars += sum(len(ln["text"]) for ln in lines)
+        page.y += 8.0
+        if page.leftover:
+            break
+    page.layer = {"quality": "poor", "mode": 3, "overlay": {"target": target}}
+
+
+def doc_s13g(b: DocBuilder) -> None:
+    """S13g, case (i), must not route: a c'-type native page (visible Courier over
+    a pale full-page background) with an exact mode-3 copy of a minority of its
+    lines. mode3_char_share in [0.02, 0.5); cover 1.0."""
+    page = _r17_page(b, layer=None)
+    target = q6(b.st(f"r17g:{page.tag}").uniform(*S13G_SHARE))
+    page.layer = {"quality": "native", "mode": 0, "native": True, "background": True, "copy_share": target}
+
+
 # ------------------------------------------------------------------- registry
 
 
@@ -3260,13 +3445,15 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("G4G", doc_g4g, ("R09",), "hard", 8),
     _r("G4D", doc_g4d, ("R10", "R10b"), "office", 2),
     # set_g3 (S4 proposal, pinned v1.0.116): L5, L6 and S17
+    _r("S13f", doc_s13f, ("R17",), "office", 1),
+    _r("S13g", doc_s13g, ("R17",), "office", 1),
     _r("S17", doc_s17, ("R02", "R20"), "office", 2),
 ] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
   + [_r(f"{d}s", None, (), p, n, "sideways90", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6))])
 
-G3_RECIPES = ("S17",)  # set_g3's documents, added stage by stage
+G3_RECIPES = ("S13f", "S13g", "S17")  # set_g3's documents, added stage by stage
 
 
 # ------------------------------------------------------------------- generate

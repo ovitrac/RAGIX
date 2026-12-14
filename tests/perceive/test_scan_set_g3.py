@@ -1,11 +1,13 @@
-"""The set_g3 documents of WP-SCAN (lane S4): S17 (L8) so far; L5 and L6 follow.
+"""The set_g3 documents of WP-SCAN (lane S4): S13f and S13g (L5 case (i)) and
+S17 (L8) so far; the rest of L5 and L6 follow.
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-14
 
 S4's L5/L6 proposal, pinned at INTERFACES v1.0.116 (§3b for S17). Every input is
-SYNTHETIC. S17's page 1 is a scan page off A4 (R20) whose OCR canvas rounds up:
-at scale 3 the canvas is ceil(3 h) px, and a region crossing y* is cropped 1 px
-taller than the region gives (S1's root cause, verified by Coord).
+SYNTHETIC. S13f (must route) and S13g (must not) draw mode3_char_share in
+[0.5, 0.98] and [0.02, 0.5). S17's page 1 is a scan page off A4 (R20) whose OCR
+canvas rounds up: at scale 3 the canvas is ceil(3 h) px, and a region crossing y*
+is cropped 1 px taller than the region gives (S1's root cause, verified by Coord).
 """
 
 from __future__ import annotations
@@ -17,8 +19,11 @@ import pytest
 
 from tests.perceive import scan_generators as G
 from tests.perceive.test_scan_ground_truth import GT_VALIDATOR, _errors
+from tests.perceive.test_scan_recipes import _page_rasters
+from tests.perceive.test_scan_text_layer import _walk
 
 S17_SEEDS = (5000, 5001, 6000, 6001)  # both sizes in each split (calibration 5000-5099, test 6000-6099)
+L5_SEEDS = (5000, 5001, 5002, 5003, 6000, 6001, 6002, 6003)  # k = 4 per split
 
 
 def _s17_height(seed: int) -> float:
@@ -159,3 +164,148 @@ def test_size_override_refuses_landscape(scan_fonts):
         G.DesignPage(scan_fonts, "en", landscape=True, size=G.S17_SIZES[0])
     page = G.DesignPage(scan_fonts, "en", size=G.S17_SIZES[1])
     assert (page.w_pt, page.h_pt, page.wpx, page.hpx) == (595.2, 841.44, 2480, 3506)
+
+
+# ----------------------------------------------------------------- L5 case (i): S13f and S13g
+
+
+def _layer_split(page):
+    tl = page["text_layer"]
+    return ([ll for ll in tl["layer_lines"] if ll["render_mode"] == 3],
+            [ll for ll in tl["layer_lines"] if ll["render_mode"] == 0])
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13f_routes_on_r1_with_visible_lines_over_the_scan(scan_doc, seed):
+    gt = scan_doc("S13f", "office", seed).gt
+    (page,) = gt["pages"]
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "perceive"
+    assert 0.5 <= ri["mode3_char_share"] <= 0.98
+    assert ri["max_image_cover"] == 1.0 and ri["layer_occluded"] is False
+    assert tl["quality"] == "poor" and tl["render_mode"] == 3 and tl["occluded_by_image"] is False
+    hidden, visible = _layer_split(page)
+    assert 1 <= len(visible) <= 4 and hidden
+    lines = {ln["id"]: ln for ln in page["lines"]}
+    overlay = [ln for ln in page["lines"] if ln["font"]["family"] == "Courier"]
+    assert [ll["claims_line"] for ll in visible] == [ln["id"] for ln in overlay]
+    for ll, ln in zip(visible, overlay, strict=True):
+        assert ll["text"] == ln["text"] and ln["role"] in ("header", "footer")
+        assert ln["font"] == {"family": "Courier", "size_pt": G.OVERLAY_SIZE, "weight": "regular"}
+        assert ln["angle_deg"] == 0.0  # PDF text: the scan's skew does not apply
+        assert ln["bbox_scan_pt"] == ln["bbox_design_pt"] == ln["bbox_unrotated_pt"] == ll["bbox_scan_pt"]
+        assert ln["struck_by"] is None and ln["occluded_by"] == []
+    assert all(lines[ll["claims_line"]]["font"]["family"] != "Courier" for ll in hidden)
+    n_hidden = sum(len(ll["text"]) for ll in hidden)
+    n_visible = sum(len(ll["text"]) for ll in visible)
+    assert abs(ri["mode3_char_share"] - G.q6(n_hidden / (n_hidden + n_visible))) <= 1e-12
+    # slots: a legend at the top always; then a Bates number, the page number, a second legend
+    texts = [ln["text"] for ln in overlay]
+    assert re.fullmatch(r"(?:[A-Z ]+ )?No\. \d+", texts[0].replace(" - ", " "))
+    if len(texts) > 1:
+        assert re.fullmatch(r"SYN\d{7}", texts[1])
+    if len(texts) > 2:
+        assert texts[2] == G.OVERLAY_PAGE
+
+
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_s13g_stays_native_with_a_minority_copied_in_mode_3(scan_doc, seed):
+    gt = scan_doc("S13g", "office", seed).gt
+    (page,) = gt["pages"]
+    ri, tl = page["rule_inputs"], page["text_layer"]
+    assert page["recipes"] == ["R17"] and page["route_reference"] == "native"
+    assert 0.02 <= ri["mode3_char_share"] < 0.5
+    assert ri["max_image_cover"] == 1.0 and ri["layer_occluded"] is False
+    assert tl["quality"] == "native" and tl["render_mode"] == 0 and tl["injected_errors"] == []
+    hidden, visible = _layer_split(page)
+    assert [ll["text"] for ll in visible] == [ln["text"] for ln in page["lines"]]
+    by_line = {ll["claims_line"]: ll for ll in visible}
+    assert 0 < len(hidden) < len(visible)
+    for ll in hidden:  # an exact copy, over its own line
+        assert ll["text"] == by_line[ll["claims_line"]]["text"]
+        assert ll["bbox_scan_pt"] == by_line[ll["claims_line"]]["bbox_scan_pt"]
+    assert len({ll["claims_line"] for ll in hidden}) == len(hidden)
+    n_hidden = sum(len(ll["text"]) for ll in hidden)
+    n_visible = sum(len(ll["text"]) for ll in visible)
+    assert abs(ri["mode3_char_share"] - G.q6(n_hidden / (n_hidden + n_visible))) <= 1e-12
+
+
+@pytest.mark.parametrize("recipe", ["S13f", "S13g"])
+@pytest.mark.parametrize("seed", L5_SEEDS)
+def test_l5_rule_inputs_recomputed_from_the_content_stream(scan_doc, recipe, seed):
+    """P-S4.25 on the new pages: the shares and the cover, from pypdf's operators."""
+    d = scan_doc(recipe, "office", seed)
+    (page,), (wp,) = d.gt["pages"], _walk(d.pdf_path)
+    ri = page["rule_inputs"]
+    _x0, _y0, w, h = wp["mediabox"]
+    shown = sum(len(tx[0]) for tx in wp["texts"])
+    hidden = sum(len(tx[0]) for tx in wp["texts"] if tx[1] == 3)
+    assert abs(hidden / shown - ri["mode3_char_share"]) <= 1e-6
+    cover = max((min(r[2], w) - max(r[0], 0.0)) * (min(r[3], h) - max(r[1], 0.0)) / (w * h) for r, _o in wp["images"])
+    assert abs(cover - ri["max_image_cover"]) <= 1e-6
+    # the text is drawn after the image: nothing is under it
+    assert all(o > max(oi for _r, oi in wp["images"]) for *_rest, o in wp["texts"])
+
+
+def test_l5_shares_spread_over_their_ranges(scan_doc):
+    f = sorted(scan_doc("S13f", "office", s).gt["pages"][0]["rule_inputs"]["mode3_char_share"] for s in L5_SEEDS)
+    g = sorted(scan_doc("S13g", "office", s).gt["pages"][0]["rule_inputs"]["mode3_char_share"] for s in L5_SEEDS)
+    assert f[0] < 0.6 and f[-1] > 0.9 and g[0] < 0.1 and g[-1] > 0.4
+    counts = {len(_layer_split(scan_doc("S13f", "office", s).gt["pages"][0])[1]) for s in L5_SEEDS}
+    assert counts == {1, 2, 3, 4}
+
+
+@pytest.mark.parametrize("recipe", ["S13f", "S13g"])
+def test_l5_truth_matches_the_schema(scan_doc, recipe):
+    errs = _errors(GT_VALIDATOR, scan_doc(recipe, "office", L5_SEEDS[0]).gt)
+    assert not errs, "\n".join(errs[:8])
+
+
+def test_s13f_visible_lines_are_not_in_the_raster(scan_doc):
+    """The stored image is blank paper under every visible line (clean preset):
+    the lines are drawn by the PDF, not scanned."""
+    np = pytest.importorskip("numpy")
+    d = scan_doc("S13f", "clean", L5_SEEDS[0])
+    (page,) = d.gt["pages"]
+    (raster,) = _page_rasters(d.pdf_path.read_bytes(), d.gt)
+    arr = np.asarray(raster.convert("L"))
+    a, b, c, dd, e, f = page["affine_design_to_scanpx"]
+    overlay = [ln for ln in page["lines"] if ln["font"]["family"] == "Courier"]
+    assert overlay
+    for ln in overlay:
+        x0, y0, x1, y1 = ln["bbox_design_pt"]
+        px0, py0 = int(a * x0 + b * y0 + c), int(dd * x0 + e * y0 + f)
+        px1, py1 = int(math.ceil(a * x1 + b * y1 + c)), int(math.ceil(dd * x1 + e * y1 + f))
+        assert arr[py0:py1, px0:px1].size and arr[py0:py1, px0:px1].min() >= 128, ln["text"]
+    # non-vacuity: the scanned title is ink
+    title = next(ln for ln in page["lines"] if ln["role"] == "title")
+    x0, y0, x1, y1 = title["bbox_design_pt"]
+    assert arr[int(dd * x0 + e * y0 + f):int(dd * x1 + e * y1 + f), int(a * x0 + c):int(a * x1 + c)].min() < 128
+
+
+def test_legend_is_exact_and_distinct():
+    for n in range(G.OVERLAY_LEGEND[0], G.OVERLAY_LEGEND[1] + 1):
+        for s in range(20):
+            out = G._legend(G.Stream(s, "legend:test"), n)
+            assert len(out) == n and re.search(r"No\. \d{1,11}$", out), out
+            prefix = out.rsplit("No. ", 1)[0].strip()
+            phrases = prefix.split(" - ") if prefix else []
+            assert all(ph in G.LEGENDS for ph in phrases), out
+            assert len(phrases) == len(set(phrases)), out
+    for n in (G.OVERLAY_LEGEND[0] - 1, G.OVERLAY_LEGEND[1] + 1):
+        with pytest.raises(G.ScanGenError, match="legend"):
+            G._legend(G.Stream(1, "legend:test"), n)
+
+
+def test_overlay_counts_carry_every_reachable_total():
+    lo, hi = G.OVERLAY_LEGEND
+    top = 2 * hi + 10 + len(G.OVERLAY_PAGE)
+    for v in range(lo, top + 1):
+        for s in range(5):
+            counts = G._overlay_counts(G.Stream(s, "counts:test"), v)
+            assert sum(counts) == v and 1 <= len(counts) <= 4
+            assert lo <= counts[0] <= hi and (len(counts) < 4 or lo <= counts[3] <= hi)
+            assert counts[1:3] == [10, len(G.OVERLAY_PAGE)][:len(counts) - 1]
+    for v in (lo - 1, top + 1):
+        with pytest.raises(G.ScanGenError, match="S13f"):
+            G._overlay_counts(G.Stream(1, "counts:test"), v)
