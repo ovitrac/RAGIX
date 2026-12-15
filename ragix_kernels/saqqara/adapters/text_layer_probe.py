@@ -3,24 +3,47 @@ saqqara.adapters.text_layer_probe — what a page's text layer shows, hides, and
 
 Author: Olivier Vitrac, PhD, HDR | olivier.vitrac@adservio.fr | Adservio | 2026-12-13
 
-WP-SCAN G2, M3 (draft §5.1; FREEZE_S2 1.6 and §7 M3). A scanned page often carries a text
-layer someone else wrote: an OCR engine's characters, set invisible (render mode 3) over the
-picture, or drawn first and then painted over by it. The native reader reads that layer as
-if it were the page, and the route exists to send such a page to perception instead. The
-route decides from five numbers per page, and this module measures them:
+WP-SCAN G2, M3 (draft §5.1; FREEZE_S2 1.6 and §7 M3; INTERFACES GC34, GC53 and GC54). A scanned
+page often carries a text layer someone else wrote: an OCR engine's characters, set invisible
+(render mode 3) over the picture, or drawn first and then painted over by it; or a layer
+whose font maps its codes to no character. The native reader reads that layer as if it were
+the page, and the route exists to send such a page to perception instead. The route record
+carries eight numbers per page, the rule reads six of them, and this module measures them:
 
 - `chars_shown`: every character code shown, in any render mode, spaces included;
 - `chars_invisible`: the codes shown in mode 3;
 - `chars_covered`: the codes shown in a visible mode (0, 1, 2, 4, 5, 6) whose box lies
   entirely inside an image placed later on the page;
-- `chars_clip_only`: the codes shown in mode 7, which only add to the clipping path;
-- `full_page_image`: the largest share of the page box one image placement covers.
+- `chars_clip_only`: the codes shown in mode 7, which only add to the clipping path
+  (recorded, never read by the rule);
+- `full_page_image`: the largest share of the page box one image placement covers;
+- `images_cover`: the share of the page box covered by the union of the page's image
+  placements, each clipped to the page box, overlaps counted once (GC53; recorded, never read
+  by the rule while placement boxes are not cut to their clip path, GC54);
+- `chars_invisible_on_image`: the codes shown in mode 3 whose box lies entirely inside the
+  union of the page's image placements, wherever they come in drawing order (GC54). The union,
+  not any one placement: a code across the seam of two placements that meet counts, a code
+  over a gap between them does not;
+- `chars_unmapped`: the codes the font maps to no Unicode value (GC34, R3).
 
-It also returns, for the fit and never for the meta, the image placements, the visible codes
-whose box could not be read (`chars_extent_unknown`), and the codes the font maps to no
-Unicode value (`chars_unmapped`). It is a pure function of the file: it writes no tree and
-no meta, and it never reads the layer's text, its quality or its language. The rule that
-turns these numbers into a route lives beside its thresholds, in `analyzers/contract.py`.
+It also returns, for the fit and never for the meta, the image placements and the visible
+codes whose box could not be read (`chars_extent_unknown`). It is a pure function of the
+file: it writes no tree and no meta, and it never reads the layer's text, its quality or its
+language. The rule that turns these numbers into a route lives beside its thresholds, in
+`analyzers/contract.py`.
+
+**A placement is a box, an upper bound of what it paints.** An image placement (an Image
+XObject drawn by `Do`, or an inline image) is its unit square under the transformation in
+force, taken as its axis-aligned bounding box in default user space, as in the image walk.
+For a transformation [a b c d e f] the box's area is (|a|+|c|)(|b|+|d|) against the painted
+|ad - bc|; the two are equal iff b = c = 0 or a = d = 0. So `full_page_image` exceeds the
+painted share by at most its placement's excess over the page box's area, and `images_cover`
+by at most the sum of those excesses (clipping to the page box only lowers both); and
+`chars_covered` and `chars_invisible_on_image` may count a code under a box's corner. Clip
+paths, soft masks and transparency are not read either: a clipped or masked image counts
+whole, with no bound (a placement box larger than its clip path is GC54's case). Every
+over-cover raises a number the rule compares from below, so it errs toward perception, never
+toward the native reader.
 
 **It reads the operators itself.** The text visitor of pypdf hands the text inside a Form
 XObject twice (hole H2, SPEC.md). A probe built on it would count those characters twice and
@@ -49,16 +72,19 @@ the file or from the 14 base fonts' published metrics, never from a default:
 - the ascent and descent from `/FontDescriptor`, else from the core metrics, else from
   `/FontBBox`.
 
-A code whose box cannot be read counts in `chars_extent_unknown` and is never counted as
-covered; so does every code after an unknown advance, until the next positioning operator
-(Td, TD, Tm, T*, ' or "), since its position is then unknown too. Vertical writing
-(Identity-V) is counted, and its boxes are unknown: vertical metrics are not read.
+A visible code whose box cannot be read counts in `chars_extent_unknown` and is never counted
+as covered; so does every visible code after an unknown advance, until the next positioning
+operator (Td, TD, Tm, T*, ' or "), since its position is then unknown too. A mode-3 code whose
+box cannot be read, by the same two causes, is never counted on an image, and
+`chars_extent_unknown` stays the visible codes' measure. Vertical writing (Identity-V) is
+counted, and its boxes are unknown: vertical metrics are not read.
 
 **Unmapped is the font's verdict, from the native extraction's own source.** A code is
 unmapped when its font gives it no Unicode value, read through `pypdf._cmap.get_encoding`, the
-function `extract_text` builds every font from (pypdf 6.17.0, `_font.py:376`):
+function `extract_text` builds every font from (read at pypdf 6.17.0, `_font.py:376`):
 
-- a `/ToUnicode` entry that is neither empty nor U+FFFD maps the code;
+- a `/ToUnicode` entry that is neither empty nor U+FFFD maps the code; a `/ToUnicode` that
+  parses to no entry at all counts as absent, the font being read again without it (GC54);
 - otherwise a Type0 code is unmapped;
 - otherwise a simple font's code is unmapped when its encoding gives a glyph name pypdf kept
   as written because the Adobe Glyph List lacks it (`/g1`), or U+FFFD.
@@ -67,14 +93,22 @@ U+25A1 is never looked at: a box glyph is a legitimate character. Two blind spot
 that source, and the probe and the reader share them by design: pypdf fills the undefined
 slots of the standard encodings with the byte's own value, so those codes count as mapped;
 and a symbolic TrueType font with neither `/Encoding` nor `/ToUnicode` falls back to the
-standard encoding, so its codes count as mapped although its text is usually not.
+standard encoding, so its codes count as mapped although its text is usually not. A third
+blind spot runs the other way and is the probe's alone, a known limit and not fixed (GC54): a
+Type0 font with Identity-H or Identity-V and no usable `/ToUnicode` has every code unmapped,
+although pypdf decodes its codes as UTF-16BE and reads the text right when they are Unicode
+values (alike under pypdf 6.16.2, 6.17.0 and 7.4.0).
 
 What it does not read: clipping paths, soft masks and transparency (a placement is its unit
 square under the transformation, as in the image walk); the glyph procedures of Type3 fonts;
 shadings. A form without `/Resources` gets none, as in the image walk. A `Tf` naming a font
 the resources do not hold shows one code per byte, with unknown extents, unmapped. Both
-private pypdf imports, `_codecs.core_font_metrics` and `_cmap.get_encoding`, are pinned at
-pypdf 6.17.0 and tested so that a move fails loudly.
+private pypdf imports, `_codecs.core_font_metrics` and `_cmap.get_encoding`, are tested so
+that a move fails loudly. pypdf 6.16.2, 6.17.0 and 7.4.0 give every key and every route
+outcome alike on the 181 calibration pages (INTERFACES GC53; the measurement to repeat if a
+name moves is `G2_prep/S2_pypdf_versions/`). They do not read alike a Type1 font whose
+embedded font file carries its own encoding: 6.x takes it as a map and only without
+`/ToUnicode`, 7.x takes it into the encoding and only without `/BaseEncoding`.
 """
 
 from __future__ import annotations
@@ -83,13 +117,16 @@ from pathlib import Path
 
 from .pdf import MAX_FORM_DEPTH, _apply, _concat, _deref, _form_matrix, _unit_square
 
-#: The five per-page keys the route reads (FREEZE_S2 1.6), in that order.
-ROUTE_KEYS = ("chars_shown", "chars_invisible", "chars_covered", "chars_clip_only", "full_page_image")
+#: The eight per-page keys of the route record, in that order (FREEZE_S2 1.6; INTERFACES GC34,
+#: GC53 and GC54): the rule validates all eight and reads six, `chars_clip_only` and `images_cover`
+#: being recorded only.
+ROUTE_KEYS = ("chars_shown", "chars_invisible", "chars_covered", "chars_clip_only",
+              "full_page_image", "images_cover", "chars_invisible_on_image", "chars_unmapped")
 #: What the fit reads beside them; never written to the meta.
-MEASURE_KEYS = ("image_placements", "chars_extent_unknown", "chars_unmapped")
+MEASURE_KEYS = ("image_placements", "chars_extent_unknown")
 #: The keys a nulled page sets to None.
 CHAR_KEYS = ("chars_shown", "chars_invisible", "chars_covered", "chars_clip_only",
-             "chars_extent_unknown", "chars_unmapped")
+             "chars_invisible_on_image", "chars_extent_unknown", "chars_unmapped")
 #: Every place the walk stops or declines, counted per document.
 PROBE_SKIPS = ("form-cycle", "form-too-deep", "xobject-unresolvable", "probe-cmap-unsupported")
 
@@ -167,6 +204,72 @@ def _cover(box, frame) -> float:
     if width <= 0 or height <= 0:
         return 0.0
     return width * height / ((frame[2] - frame[0]) * (frame[3] - frame[1]))
+
+
+def _union_cover(boxes, frame) -> float:
+    """The share of `frame` covered by the union of `boxes`, each clipped to it, overlaps once.
+
+    An exact union of axis-aligned rectangles by vertical slabs: between two consecutive edges
+    in x, the covered height is the merged length of the y-intervals of the boxes spanning the
+    slab. Capped at 1.0 against rounding in the sum.
+    """
+    clipped = []
+    for left, bottom, right, top in boxes:
+        left, bottom = max(left, frame[0]), max(bottom, frame[1])
+        right, top = min(right, frame[2]), min(top, frame[3])
+        if right > left and top > bottom:
+            clipped.append((left, bottom, right, top))
+    edges = sorted({x for box in clipped for x in (box[0], box[2])})
+    area = 0.0
+    for x0, x1 in zip(edges, edges[1:]):
+        spans = sorted((box[1], box[3]) for box in clipped if box[0] <= x0 and x1 <= box[2])
+        height, low, high = 0.0, None, None
+        for y0, y1 in spans:
+            if high is None or y0 > high:
+                if high is not None:
+                    height += high - low
+                low, high = y0, y1
+            elif y1 > high:
+                high = y1
+        if high is not None:
+            height += high - low
+        area += (x1 - x0) * height
+    return min(1.0, area / ((frame[2] - frame[0]) * (frame[3] - frame[1])))
+
+
+def _spans_cover(spans, low: float, high: float) -> bool:
+    """True when the closed y-intervals `spans` together contain [low, high]."""
+    reach, touched = low, False
+    for y0, y1 in sorted(spans):
+        if y0 > reach:
+            return False
+        if y1 >= reach:
+            reach, touched = y1, True
+        if touched and reach >= high:
+            return True
+    return False
+
+
+def _inside_union(box, placements) -> bool:
+    """True when `box` lies entirely inside the union of the closed boxes `placements`.
+
+    Exact on the coordinates, which it only compares: inside one placement, or else, between
+    every two consecutive x-edges of the placements that cross the box, the y-intervals of the
+    placements spanning that slab together contain the box's height. A box without width is
+    tested on its one x.
+    """
+    if any(_inside(box, placed) for placed in placements):
+        return True
+    left, bottom, right, top = box
+    if right == left:
+        return _spans_cover([(p[1], p[3]) for p in placements if p[0] <= left <= p[2]], bottom, top)
+    inner = {x for p in placements for x in (p[0], p[2]) if left < x < right}
+    edges = sorted({left, right} | inner)
+    for x0, x1 in zip(edges, edges[1:]):
+        spans = [(p[1], p[3]) for p in placements if p[0] <= x0 and x1 <= p[2]]
+        if not _spans_cover(spans, bottom, top):
+            return False
+    return True
 
 
 # ------------------------------------------------------------------------------- fonts
@@ -304,6 +407,12 @@ class _Font:
 
         try:
             self._encoding, self._unicode = get_encoding(font)
+            if not self._unicode and "/ToUnicode" in font:
+                # A /ToUnicode that parses to no entry counts as absent (GC54): pypdf 6.x
+                # reads an embedded Type1 font file's own encoding only without one.
+                bare = font.__class__(font)
+                del bare["/ToUnicode"]
+                self._encoding, self._unicode = get_encoding(bare)
             self._readable = True
         except Exception:
             self._encoding, self._unicode, self._readable = None, {}, False
@@ -404,6 +513,7 @@ class _Page:
     def __init__(self) -> None:
         self.shown = self.invisible = self.clip_only = self.extent_unknown = self.unmapped = 0
         self.boxes: list[tuple[int, tuple[float, float, float, float]]] = []
+        self.hidden: list[tuple[float, float, float, float]] = []
         self.placements: list[tuple[int, tuple[float, float, float, float]]] = []
         self.order = 0
         self.nulled = False
@@ -451,6 +561,8 @@ class _Probe:
         for order, box in state.boxes:
             if any(later > order and _inside(box, placed) for later, placed in state.placements):
                 covered += 1
+        placed = [box for _, box in state.placements]
+        on_image = sum(1 for box in state.hidden if _inside_union(box, placed))
         result = {
             "page": number,
             "chars_shown": state.shown,
@@ -459,9 +571,11 @@ class _Probe:
             "chars_clip_only": state.clip_only,
             "full_page_image": (max((_cover(box, frame) for _, box in state.placements), default=0.0)
                                 if frame is not None else None),
+            "images_cover": _union_cover(placed, frame) if frame is not None else None,
+            "chars_invisible_on_image": on_image,
+            "chars_unmapped": state.unmapped,
             "image_placements": [list(box) for _, box in state.placements],
             "chars_extent_unknown": state.extent_unknown,
-            "chars_unmapped": state.unmapped,
         }
         if state.nulled:
             result.update(dict.fromkeys(CHAR_KEYS))
@@ -612,7 +726,8 @@ class _Probe:
     # ............................................................................. show
 
     def show(self, data: bytes, g: _Graphics, tm, pen: bool, state: _Page):
-        """Count one string's codes, record the boxes of the visible ones, move the pen."""
+        """Count one string's codes, record the boxes of the visible and the mode-3 ones, move
+        the pen."""
         font = g.font if g.font is not None else _Font(None)
         if font.unsupported:
             if not state.nulled:
@@ -620,6 +735,7 @@ class _Probe:
                 self.skip("probe-cmap-unsupported")
             return tm, False
         visible = g.mode in VISIBLE_MODES
+        boxed = visible or g.mode == INVISIBLE_MODE
         for code in font.codes(data):
             state.shown += 1
             if g.mode == INVISIBLE_MODE:
@@ -636,15 +752,19 @@ class _Probe:
                 continue
             space = g.tw if (not font.two_byte and code == b" ") else 0.0
             tx = (advance * g.size + g.tc + space) * g.th
-            if visible:
+            if boxed:
                 if font.ascent is None or font.descent is None:
-                    state.extent_unknown += 1
+                    if visible:
+                        state.extent_unknown += 1
                 else:
                     low = g.rise + font.descent * g.size
                     high = g.rise + font.ascent * g.size
                     m = _concat(tm, g.ctm)
-                    corners = [_apply(m, x, y) for x in (0.0, tx) for y in (low, high)]
-                    state.boxes.append((state.tick(), _box_of(corners)))
+                    box = _box_of([_apply(m, x, y) for x in (0.0, tx) for y in (low, high)])
+                    if visible:
+                        state.boxes.append((state.tick(), box))
+                    else:
+                        state.hidden.append(box)
             tm = _translate(tx, 0.0, tm)
         return tm, pen
 
@@ -653,7 +773,7 @@ def probe(path: str | Path) -> dict:
     """Measure every page of the pdf at `path`.
 
     Returns `{"pages": [...], "skips": {...}}`: one dict per page in file order, holding its
-    number (`page`, from 1), the five `ROUTE_KEYS` and the three `MEASURE_KEYS`, in plain JSON
+    number (`page`, from 1), the eight `ROUTE_KEYS` and the two `MEASURE_KEYS`, in plain JSON
     types; and the document's counted skips, every name of `PROBE_SKIPS` present.
     `image_placements` lists each placement's box [left, bottom, right, top] in default user
     space, in drawing order.
