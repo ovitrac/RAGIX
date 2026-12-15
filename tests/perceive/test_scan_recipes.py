@@ -22,25 +22,57 @@ SEED = 20
 WRITTEN = sorted(n for n, r in G.SCAN_RECIPES.items() if not r.pending and r.twin_of is None)
 
 
+def _page_images(pdf: bytes):
+    """Per page, its image XObjects in name order (/Im1, /Im2, ...), decoded from the file (no renderer);
+    a soft mask is not a page resource, so it is not listed."""
+    import io
+
+    from PIL import Image
+    from pypdf import PdfReader
+
+    out = []
+    for page in PdfReader(io.BytesIO(pdf)).pages:
+        xo = page["/Resources"].get("/XObject") or {}
+        imgs = []
+        for name in sorted(xo, key=lambda n: int(n[3:])):
+            obj = xo[name].get_object()
+            w, h, bpc = int(obj["/Width"]), int(obj["/Height"]), int(obj["/BitsPerComponent"])
+            if obj["/Filter"] == "/FlateDecode":
+                mode = "1" if bpc == 1 else ("L" if obj["/ColorSpace"] == "/DeviceGray" else "RGB")
+                img = Image.frombytes(mode, (w, h), obj.get_data())
+            else:
+                img = Image.open(io.BytesIO(obj._data))
+                img.load()
+            imgs.append(img.convert("L"))
+        out.append(imgs)
+    return out
+
+
 def _page_rasters(pdf: bytes, gt: dict):
-    """One raster per page: R17 b's strips stacked again, None for b' (no image)."""
+    """One raster per page: R17 b's strips stacked again, set_g3's pieces pasted again in drawing
+    order; None for a page without a page raster (b'; S13p, S13v, S13w: figures)."""
     from PIL import Image
 
-    images, out = iter(_rasters(pdf)), []
-    for page in gt["pages"]:
+    out = []
+    for page, parts in zip(gt["pages"], _page_images(pdf), strict=True):
         if page["raster_px"] is None:
             out.append(None)
             continue
         enc = next(d for d in page["degradations"] if d["step"] == "encoding")
-        parts = [next(images) for _ in range(enc.get("tiles", 1))]
-        whole = Image.new("L", (parts[0].width, sum(p.height for p in parts)))
-        y = 0
-        for part in parts:
-            whole.paste(part, (0, y))
-            y += part.height
-        assert list(whole.size) == page["raster_px"]
+        whole = Image.new("L", tuple(page["raster_px"]))
+        if enc.get("pieces"):
+            assert len(parts) == len(enc["pieces"])
+            for part, (x0, y0, x1, y1) in zip(parts, enc["pieces"]):
+                assert part.size == (x1 - x0, y1 - y0)
+                whole.paste(part, (x0, y0))
+        else:
+            assert len(parts) == enc.get("tiles", 1)
+            y = 0
+            for part in parts:
+                whole.paste(part, (0, y))
+                y += part.height
+            assert (parts[0].width, y) == tuple(page["raster_px"])
         out.append(whole)
-    assert next(images, None) is None
     return out
 
 
