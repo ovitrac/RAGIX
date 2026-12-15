@@ -6,6 +6,20 @@ All notable changes to the **RAGIX** project will be documented here.
 
 ---
 
+## Unreleased — saqqara: PDF runs placed under every pypdf from 6.16.2; floor and CI at both ends
+
+- The default PDF reader placed a run assembled from several strings at its second string under
+  pypdf 7.2.0 and later ("Valeur mesuree" read at x = 132 instead of 72): pypdf now flushes a run
+  inside the next `Tj` rather than at the move that ends it. `adapters/pdf.py` commits a run's start
+  only once the operator that shows its first string has returned (K2.26).
+- The `saqqara` extra requires `pypdf>=6.16.2` (was 6.17.0): `tests/saqqara` passes under 6.16.2 to
+  7.4.0 and fails K2.26 under 6.16.1 and older. `docs/KOAS_SAQQARA_DEV.md` §10.3 and §11 item 15
+  record the measurement.
+- CI (`guard`): after the gates on the newest pypdf, the `tests/saqqara` gates run again on the
+  floor the `saqqara` extra declares, read from `pyproject.toml`.
+
+---
+
 ## Unreleased — docs: the agent-operated kernels deck
 
 - `docs/marketing/koas_kernels/`: an 18-slide technical deck on the KOAS kernel concept — validated
