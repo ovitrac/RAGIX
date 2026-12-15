@@ -417,35 +417,56 @@ COVERAGE_TAU = 0.5
 LOW_OCR_THRESHOLD = 0.9233621579332985
 
 
-#: The text-layer route's three thresholds (FREEZE_S2 1.6 and §7 M3; INTERFACES GC34, v1.0.116).
-#: A page that shows characters goes to perception for `invisible-text-layer` iff (R1 or R1′) and
-#: R2, each read as "value ≥ threshold": R1 is the share of codes shown in mode 3
-#: (chars_invisible / chars_shown), R1′ the share in a visible mode covered by an image placed
-#: later (chars_covered / chars_shown), and R2 the largest share of the page box one image covers
-#: (full_page_image). Fitted on the G2 calibration split by the placement rule M3 shares with M6
-#: (GC52, v1.0.115). Every class separates, so each value is its gap's midpoint (S-2, the workspace
-#: measurement's `out/fit.json` aba8663d8526d4e5): R1 and R1′ on (0.0, 1.0], S13c′ against the
-#: layers hidden by mode (S13a, S13e p1) and by z-order (S13d); R2 on (0.12514247704569487, 1.0],
-#: S13b and S13b′ against those four pages, written at full precision.
+#: The text-layer route's five thresholds (FREEZE_S2 1.6 and §7 M3; INTERFACES GC34 and GC54). A
+#: page that shows characters goes to perception for `invisible-text-layer` iff its layer is hidden
+#: by mode on an image (R1 and the on-image share) or by z-order under one large image (R1′ and
+#: R2); failing that, for `undecodable-text-layer` iff R3. Each reads "value ≥ threshold":
+#:
+#: - R1, the share of codes shown in mode 3 (chars_invisible / chars_shown), and the share of those
+#:   whose box lies inside the union of the page's image placements (chars_invisible_on_image /
+#:   chars_invisible), so that a logo or a letterhead elsewhere on the page does not count;
+#: - R1′, the share shown in a visible mode and covered by an image placed later (chars_covered /
+#:   chars_shown), and R2, the largest share of the page box one image placement covers
+#:   (full_page_image); never the union (images_cover, recorded only) while placement boxes are
+#:   not cut to their clip path;
+#: - R3, the share of codes the font maps to no Unicode value (chars_unmapped / chars_shown).
+#:
+#: All five are ruled (GC54), none refitted. R1, R1′ and R2 keep G2's values (S-2, the workspace
+#: measurement's `out/fit.json` aba8663d8526d4e5: R1 and R1′ on (0.0, 1.0], R2 on
+#: (0.12514247704569487, 1.0]): no row of the 181 calibration pages (set_g2 125, set_g3 56)
+#: falsifies them, so GC34 v1.0.115's reopen rule is not met (`G2_prep/S2_route_fix/`). The
+#: on-image threshold is the midpoint of its gap on those pages, (0.0, 1.0]: S13b′ at 0 against
+#: S13a, S13b, S13e, S13f and S13h at 1.0. R3 is S13k's drawn lower bound, not a midpoint.
 INVISIBLE_SHARE_THRESHOLD = 0.5
 COVERED_SHARE_THRESHOLD = 0.5
 IMAGE_COVER_THRESHOLD = 0.5625712385228474
+INVISIBLE_ON_IMAGE_THRESHOLD = 0.5
+UNMAPPED_SHARE_THRESHOLD = 0.25
 
-#: The five per-page keys the probe measures and the route reads (FREEZE_S2 1.6).
+#: The eight per-page keys the probe measures and the route record carries (FREEZE_S2 1.6;
+#: INTERFACES GC34 and GC53), in the probe's order. The rule validates all eight and reads six.
 _TEXT_LAYER_ROUTE_KEYS = ("chars_shown", "chars_invisible", "chars_covered", "chars_clip_only",
-                          "full_page_image")
+                          "full_page_image", "images_cover", "chars_invisible_on_image",
+                          "chars_unmapped")
+#: The keys validated as covers, finite numbers in [0, 1]; the others are counts.
+_TEXT_LAYER_COVER_KEYS = ("full_page_image", "images_cover")
 
 
 def text_layer_route(page_inputs: dict[str, Any]) -> Optional[str]:
-    """The reason the text-layer rule gives one page: `"invisible-text-layer"`, or None.
+    """The reason the text-layer rule gives one page: `"invisible-text-layer"`,
+    `"undecodable-text-layer"`, or None.
 
-    It reads only the five keys the probe measures (`adapters/text_layer_probe.py`), never the
-    layer's text. A page that shows no character gives None: it has no layer to distrust, and the
-    route's other reason, no-text-layer, comes from the native reader. Otherwise the page routes
-    iff its mode-3 share reaches INVISIBLE_SHARE_THRESHOLD or its covered share reaches
-    COVERED_SHARE_THRESHOLD, and one image covers at least IMAGE_COVER_THRESHOLD of its page box.
-    `chars_clip_only` is checked and never enters the rule: mode 7 is recorded only (FREEZE_S2 §7
-    M6).
+    It reads only the keys the probe measures (`adapters/text_layer_probe.py`), never the layer's
+    text. A page that shows no character gives None: it has no layer to distrust, and the route's
+    other reason, no-text-layer, comes from the native reader. Otherwise the page gives
+    `invisible-text-layer` iff its mode-3 share reaches INVISIBLE_SHARE_THRESHOLD and the share of
+    its mode-3 codes lying on its images reaches INVISIBLE_ON_IMAGE_THRESHOLD, or its covered share
+    reaches COVERED_SHARE_THRESHOLD and one image covers at least IMAGE_COVER_THRESHOLD of its page
+    box; failing that, `undecodable-text-layer` iff its unmapped share reaches
+    UNMAPPED_SHARE_THRESHOLD. The invisible reason is tested first (INTERFACES v1.0.120, P3
+    amended): both send the page to perception, and the order fixes only the reason reported.
+    `chars_clip_only` and `images_cover` are checked and never enter the rule: mode 7 is recorded
+    only (FREEZE_S2 §7 M6), and so is the union of the placements (GC54).
 
     It never decides on a value it cannot trust (INTERFACES GC34, QS-3). A missing or null key, a
     bool, a count that is not a non-negative integer, or a cover that is not a finite number in
@@ -462,7 +483,7 @@ def text_layer_route(page_inputs: dict[str, Any]) -> Optional[str]:
             raise ValueError(f"text_layer_route: {key} is null")
         if isinstance(value, bool):
             raise ValueError(f"text_layer_route: {key} is a bool: {value!r}")
-        if key == "full_page_image":
+        if key in _TEXT_LAYER_COVER_KEYS:
             if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0.0 <= value <= 1.0:
                 raise ValueError(f"text_layer_route: {key} is not a finite number in [0, 1]: {value!r}")
         elif not isinstance(value, int) or value < 0:
@@ -471,10 +492,15 @@ def text_layer_route(page_inputs: dict[str, Any]) -> Optional[str]:
     shown = values["chars_shown"]
     if shown == 0:
         return None
-    hidden = (values["chars_invisible"] / shown >= INVISIBLE_SHARE_THRESHOLD
-              or values["chars_covered"] / shown >= COVERED_SHARE_THRESHOLD)
-    if hidden and values["full_page_image"] >= IMAGE_COVER_THRESHOLD:
+    invisible = values["chars_invisible"]
+    by_mode = (invisible > 0 and invisible / shown >= INVISIBLE_SHARE_THRESHOLD
+               and values["chars_invisible_on_image"] / invisible >= INVISIBLE_ON_IMAGE_THRESHOLD)
+    by_order = (values["chars_covered"] / shown >= COVERED_SHARE_THRESHOLD
+                and values["full_page_image"] >= IMAGE_COVER_THRESHOLD)
+    if by_mode or by_order:
         return "invisible-text-layer"
+    if values["chars_unmapped"] / shown >= UNMAPPED_SHARE_THRESHOLD:
+        return "undecodable-text-layer"
     return None
 
 
