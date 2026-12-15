@@ -348,12 +348,41 @@ def test_k6_8_the_same_picture_is_one_asset_across_formats(office):
     assert len(set(assets.values())) == 1, assets
 
 
-def test_k6_8_no_renderer_is_imported_to_read_a_part():
-    """The office path touches nothing that rasterises anything."""
-    import sys
+OFFICE_PROBE = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import generators as G
+from ragix_kernels.saqqara.adapters import read_path
+from ragix_kernels.saqqara.assets import AssetStore
+root = Path(sys.argv[2])
+read = {}
+for name in sys.argv[3:]:
+    path = G.FIXTURES[name](G.fixture_path(name, root))
+    read[name] = len(read_path(path, store=AssetStore(root / f"{name}.assets")))
+print(json.dumps({"read": read,
+                  "loaded": [m for m in ("pypdfium2", "fitz", "pymupdf") if m in sys.modules]}))
+"""
 
-    assert "pypdfium2" not in sys.modules
-    assert "fitz" not in sys.modules and "pymupdf" not in sys.modules
+
+def test_k6_8_no_renderer_is_imported_to_read_a_part(tmp_path):
+    """The office path touches nothing that rasterises anything.
+
+    Asked of a fresh interpreter that reads the three office fixtures itself: this
+    process's modules depend on which tests ran before it (GC18).
+    """
+    import os
+    import subprocess
+
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+           "PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
+    done = subprocess.run(
+        [sys.executable, "-c", OFFICE_PROBE, str(ROOT / "tests" / "saqqara"), str(tmp_path), *OFFICE],
+        capture_output=True, text=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr
+    report = json.loads(done.stdout.strip().splitlines()[-1])
+    assert set(report["read"]) == set(OFFICE) and all(report["read"].values()), report
+    assert report["loaded"] == [], report
 
 
 # The seven tests above assert on records. Records are the *reader's* contract; a

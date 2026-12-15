@@ -104,6 +104,12 @@ SCOPED_PREFIXES = (
     "ragix_kernels/tender/",
     "tests/tender/",
     "examples/saqqara/",
+    # WP-SCAN (synthetic scans, perception, evaluation). Every document under
+    # tests/perceive/ is generated at test time, never committed; the
+    # evaluation tool is a single file, so its prefix is the file path itself.
+    "tests/perceive/",
+    "ragix_kernels/perceive/",
+    "tools/scan_eval.py",
 )
 
 #: Addresses that carry no deployment information.
@@ -381,6 +387,31 @@ def selftest() -> int:
             # an earlier release that these rules were never applied to.
             planted.write_bytes(b"%PDF-1.4\n\x00 binary payload\n")
             check(f"binary[{short}]", scan([rel], root), True)
+
+            # Two known false positives, recorded as expected positives (WP-SCAN
+            # GC36 (2)). Both are plain code that a tier-2 rule matches: a
+            # thread-local object reads as a host name, and a four-part version pin
+            # reads as an address. The ruling changed the content, not the guard,
+            # and no waiver exists. Each check names the rule it expects, so a later
+            # change of rule or scope that silences these texts, or makes them fire
+            # for another reason, fails here instead of passing unnoticed.
+            for text, rule in (("_tls = threading.local()\n", "host-or-machine-name"),
+                               ('PIN = "4.14.0.94"\n', "routable-address")):
+                planted.write_text(text, encoding="utf-8")
+                found = scan([rel], root)
+                check(f"known-false-positive:{rule}[{short}]",
+                      found if found == [f"{rel}:1: rule {rule}"] else [], True)
+
+        # ---- a prefix that names a file is proved on that exact path too: the
+        # loop above plants `<prefix>planted.py`, which shares the prefix but is
+        # not the file the scope was declared for.
+        for prefix in (p for p in SCOPED_PREFIXES if not p.endswith("/")):
+            exact = root / prefix
+            exact.parent.mkdir(parents=True, exist_ok=True)
+            exact.write_text("endpoint = 'http://100.64.0.1:8080'\n", encoding="utf-8")
+            check(f"tier2-exact[{prefix}]", scan([prefix], root), True)
+            exact.write_text("# Author: Someone | Adservio | 2026\n", encoding="utf-8")
+            check(f"author-exemption-exact[{prefix}]", scan([prefix], root), False)
 
         # ---- scope really is a scope: tier 2 must not fire outside it
         other = root / "elsewhere.py"
