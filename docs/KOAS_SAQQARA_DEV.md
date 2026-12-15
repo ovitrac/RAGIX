@@ -1143,12 +1143,23 @@ pypdf 6.17.0, pypdfium2 5.13.0, PyMuPDF 1.27.2.2, LibreOffice 26.8 on the path, 
 readers' tests ran. `python -m pytest tests/saqqara -p no:cacheprovider -rsx`: **1860 collected,
 1850 passed, 9 skipped, 1 xfailed**; `tests/tender`: 148 passed.
 
-Why the `saqqara` extra requires `pypdf>=6.17.0`: the same suite under pypdf 6.13.3 failed one test,
+Why the `saqqara` extra requires `pypdf>=6.16.2`: the same suite under pypdf 6.13.3 failed one test,
 `test_k2_26_a_run_reads_at_the_same_point_however_the_page_is_transformed`. There, the run that opens
 a new text object on the previous run's baseline ("Premier Second" in the fixture) was placed 154 pt
 below its start, on the identity page and on the transformed one, and the scaled page read
 "Valeurmesuree" without its space; every other run was placed exactly. The position fix of K2.26
-relies on the order in which pypdf calls the reader. Versions 6.14 to 6.16 were not measured.
+relies on the runs pypdf assembles and on the matrices it hands the reader.
+
+Remeasured on 2026-12-15, after continuous integration installed pypdf 7.3.1 and failed the same
+test. From 7.2.0, pypdf flushes a run inside the next `Tj`, after the reader's hook before that
+operator, where 6.17.0 flushed it at the move that ends the run (`Td`, `Tm`, `ET`); the reader took
+the start of the run's second string ("Valeur mesuree" read at x = 132 instead of 72). It now commits
+a run's start only once the operator that shows its first string has returned. With that reader,
+`tests/saqqara` (in `ragix-env`, each pypdf overlaid on the same install) gives 1867 passed,
+9 skipped and 1 xfailed under pypdf 6.16.2, 6.17.0, 6.18.1, 6.21.4, 7.0.0, 7.1.1, 7.2.0, 7.3.1 and
+7.4.0, and fails the K2.26 test under 6.16.1 and 6.16.0. Older releases fail it on their own text:
+6.15.0 reports the text matrix after `'` 154 pt low, 6.0.0 and 6.15.0 read "Valeurmesuree" on the
+scaled page, and 3.17.4, 4.0.0 and 5.0.0 join "Zero" and "Premier Second" there into one run.
 
 | skipped | where | reason as reported |
 |---|---|---|
@@ -1243,10 +1254,12 @@ Parametrisation makes the collected count larger than the sum of functions.
     the output file.
 14. **The connection is not shared across threads.** `SqliteDocumentStore` opens one `sqlite3`
     connection with the module's defaults.
-15. **K2.26 relies on pypdf's call order.** Under pypdf 6.13.3 one construct, a run that opens a new
-    text object on the previous run's baseline, was misplaced (§10.3); under 6.17.0 it is exact, so
-    the `saqqara` extra requires `pypdf>=6.17.0`. Continuous integration installs the newest pypdf
-    and runs the K2.26 test, so a release that changes the call order shows as a failing gate.
+15. **K2.26 relies on pypdf's runs and matrices.** Under pypdf 6.13.3 one construct, a run that opens
+    a new text object on the previous run's baseline, was misplaced (§10.3); from 6.16.2 it is exact,
+    so the `saqqara` extra requires `pypdf>=6.16.2`. Continuous integration runs the gates on the
+    newest pypdf and again on that floor, so a release that changes what the reader is handed shows
+    as a failing gate. It did on 2026-12-15: pypdf 7.2.0 moved the flush of a run into the next `Tj`,
+    and the reader no longer depends on whether the flush comes before that operator or inside it.
 16. **Text inside a form XObject is read twice (H2).** Once run by run in the form's own space and
     once whole under the outer matrices, with sizes and widths missing the form's scale: the
     running header and footer of a browser-printed PDF are duplicated and misplaced.

@@ -88,3 +88,11 @@ jobs:
       # effect is invisible to a suite where some other test did the importing.
       - name: The demo, on this install and nothing more
         run: bash examples/saqqara/run_demo.sh
+
+      # The gates above ran on the newest pypdf. The saqqara extra declares a floor, and a
+      # floor nobody installs says nothing: the gates run again on it, read from pyproject.toml.
+      - name: Gates on the oldest pypdf the saqqara extra allows
+        run: |
+          floor=$(python3 -c "import re, tomllib; extra = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['saqqara']; print(next(re.fullmatch(r'pypdf>=([0-9.]+)', s).group(1) for s in extra if s.startswith('pypdf>=')))")
+          python3 -m pip install "pypdf==$floor"
+          python3 -m pytest tests/saqqara -q

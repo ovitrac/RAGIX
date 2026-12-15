@@ -657,6 +657,16 @@ class PdfAdapter(Adapter):
         inside it, so only once it returns are the matrices those of the run's
         start. A `'` that does not move (zero leading) and continues a run keeps the
         start already held.
+
+        A run begun by `Tj` or `TJ` is committed the same way: the matrices before
+        the operator are held, and become the run's start only once it returns, if
+        no start is held by then. When the library flushes the previous run is its
+        own affair. pypdf 6.17.0 flushes it at the move that ends it (`Td`, `Tm`,
+        `ET`), pypdf 7.3.1 inside the next `Tj`, after the hook before that
+        operator. A start taken before the operator is refused in the second case,
+        the previous run's start being still held, and the run reads at its second
+        string. Committed after it, the start is right in both, and a string that
+        continues a run finds its start already held.
         """
         placements: list[tuple[str, float, float, float, str]] = []
 
@@ -685,12 +695,19 @@ class PdfAdapter(Adapter):
         # The matrices in force at the first string each run shows.
         shown: list[tuple[list, list]] = []
 
+        # The matrices before a `Tj` or `TJ`, held until the operator returns.
+        pending: list[tuple[list, list]] = []
+
         def before(operator, operands, cm, tm):
-            if operator in (b"Tj", b"TJ") and not shown and _shows_a_character(operator, operands):
-                shown.append((list(cm), list(tm)))
+            if operator in (b"Tj", b"TJ") and _shows_a_character(operator, operands):
+                pending[:] = [(list(cm), list(tm))]
 
         def after(operator, operands, cm, tm):
-            if operator in (b"'", b'"') and not shown and _shows_a_character(operator, operands):
+            if operator in (b"Tj", b"TJ"):
+                if pending and not shown:
+                    shown.append(pending[0])
+                pending.clear()
+            elif operator in (b"'", b'"') and not shown and _shows_a_character(operator, operands):
                 shown.append((list(cm), list(tm)))
 
         try:
