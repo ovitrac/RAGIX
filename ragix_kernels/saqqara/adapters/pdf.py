@@ -42,6 +42,7 @@ the provenance of everything it read, through its version (`0.9.0+pymupdf-<versi
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
@@ -104,6 +105,40 @@ _PAINT_OPS: dict[bytes, tuple[bool, bool]] = {
 #: below it is a COUNTED skip, so the limit can be raised on evidence rather
 #: than on the absence of any.
 MAX_FORM_DEPTH = 6
+
+#: The parsing work the reader allows one content stream, in pypdf's own unit
+#: (operands, operators and the elements of nested arrays and dictionaries).
+#: pypdf 6.21.0 and later cap it at 2,000,000 per stream and raise past it;
+#: earlier versions have no cap. A dense vector plot passes the default, and the drawing walk,
+#: which iterated outside its `try`, then failed the whole document for one
+#: heavy page. Ten times the default, for the reader's own calls only, and put
+#: back after each one; a stream still over it is a stream the reader cannot
+#: read, counted as `xobject-unresolvable` like any other.
+PARSE_BUDGET = 20_000_000
+
+
+@contextmanager
+def _parse_budget():
+    """Run one pypdf parse with the reader's budget, then restore the caller's.
+
+    A no-op where pypdf has no such cap (before 6.21.0), and where the caller already
+    allows more. pypdf keeps its configuration in a context variable, so it is
+    set and put back around each parse and never held across a `yield`.
+    """
+    try:
+        from pypdf import get_configuration, overwrite_configuration
+    except ImportError:
+        yield
+        return
+    previous = get_configuration()
+    if getattr(previous, "stream_parsing_work_maximum_count", PARSE_BUDGET) >= PARSE_BUDGET:
+        yield
+        return
+    overwrite_configuration(stream_parsing_work_maximum_count=PARSE_BUDGET)
+    try:
+        yield
+    finally:
+        overwrite_configuration(configuration=previous)
 
 
 #: The transformation that changes nothing, and the starting state of every stream.
@@ -475,7 +510,14 @@ class PdfAdapter(Adapter):
         """
         found: list[tuple[str, object, tuple[float, float, float, float]]] = []
         drawings: list[dict] = []
-        self._descend(page.get_contents(), page.get("/Resources"), page.pdf,
+        try:
+            source = page.get_contents()
+        except Exception:
+            # pypdf decompresses here: past its output limit, or under a filter it
+            # does not know, the page's own stream is one the reader cannot open.
+            self._skip("xobject-unresolvable")
+            return found, drawings
+        self._descend(source, page.get("/Resources"), page.pdf,
                       _IDENTITY, 0, (), found, drawings)
         return found, drawings
 
@@ -515,6 +557,11 @@ class PdfAdapter(Adapter):
 
         try:
             content = ContentStream(source, pdf)
+            # pypdf parses on first access, so the parse sits inside the `try`:
+            # a stream it refuses, past its parsing cap among others, is the
+            # same loss as one it cannot open.
+            with _parse_budget():
+                operations = content.operations
         except Exception:
             # A stream the reader cannot open is a resource it cannot honour, and
             # every placement inside it is one it will not see. Counted as such.
@@ -524,7 +571,7 @@ class PdfAdapter(Adapter):
         stack: list[tuple[float, ...]] = []
         points: list[tuple[float, float]] = []
         ops = 0
-        for operands, operator in content.operations:
+        for operands, operator in operations:
             if operator in _PATH_OPS:
                 # Construction happens in the space in force NOW: a `cm` after the
                 # path is built moves later marks, not this one.
@@ -583,9 +630,12 @@ class PdfAdapter(Adapter):
 
         try:
             content = ContentStream(page.get_contents(), page.pdf)
+            with _parse_budget():
+                operations = content.operations
         except Exception:
+            # The drawing walk has already counted this stream as unreadable.
             return 0
-        return sum(1 for _, operator in content.operations
+        return sum(1 for _, operator in operations
                    if operator == b"INLINE IMAGE")
 
     def _figures(self, page, number: int, found) -> Iterator[Mastaba]:
@@ -711,8 +761,9 @@ class PdfAdapter(Adapter):
                 shown.append((list(cm), list(tm)))
 
         try:
-            page.extract_text(visitor_text=visitor, visitor_operand_before=before,
-                              visitor_operand_after=after)
+            with _parse_budget():
+                page.extract_text(visitor_text=visitor, visitor_operand_before=before,
+                                  visitor_operand_after=after)
         except Exception:
             placements = []
             if geometry is not None:
@@ -737,7 +788,8 @@ class PdfAdapter(Adapter):
         placements, joined, join_counts = self._text(page, number)
 
         try:
-            image_count = len(page.images)
+            with _parse_budget():
+                image_count = len(page.images)
         except Exception:
             image_count = 0
 

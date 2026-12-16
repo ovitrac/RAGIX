@@ -6,6 +6,22 @@ All notable changes to the **RAGIX** project will be documented here.
 
 ---
 
+## Unreleased — saqqara: one unreadable page no longer loses its document
+
+- pypdf 6.21.0 and later cap the parsing work per content stream (2,000,000 units by default) and
+  raise past it. The default PDF reader's drawing walk parsed outside its `try`, so a single dense
+  vector plot failed the whole document (`unreadable-file`); ten real documents did under pypdf
+  7.4.0 and read under 6.17.0. `adapters/pdf.py` now parses with its own budget, `PARSE_BUDGET`
+  (20,000,000), for its own calls only, and counts a stream still over it as `xobject-unresolvable`.
+  Before pypdf 6.21.0 there is no cap, and nothing changes there.
+- The same walk opened a page's content outside any `try`. A page that decompresses past pypdf's
+  limit (75 MB), or uses a filter pypdf does not know, also failed its document, on every pypdf; it
+  is now counted the same way and the other pages are read.
+- `tests/saqqara/test_pdf_parse_budget.py` lowers both caps so a small page crosses them; CI runs it
+  on the newest pypdf and on the floor. `docs/KOAS_SAQQARA_DEV.md` §10.3 and §11 item 21.
+
+---
+
 ## Unreleased — saqqara: PDF runs placed under every pypdf from 6.16.2; floor and CI at both ends
 
 - The default PDF reader placed a run assembled from several strings at its second string under
