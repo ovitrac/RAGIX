@@ -15,11 +15,13 @@ text in a Type3 bitmap font with no /ToUnicode (undecodable_char_share, the same
 amendment), recomputed here with pypdf 6.17.0's own _cmap, the probe's source.
 The L6 twins store S01 turned 180 or 270 degrees (with the /Rotate that restores
 it) or seen through an off-origin CropBox; each is its base in the displayed frame.
-set_g3.json lists every document above with its split (38 documents and 56 pages
-per split), on seeds no other set, walk, top-up or reservation takes; its hashes
-join expected_sha256.json, and SCAN_BASELINE=1 rebuilds all 76 documents. L5's
-test rows sit at 6004-6007 (N81): no test here probes, routes, extracts or prints a
-value of them; they are hashed and checked for schema and labels only.
+set_g3.json lists every document above, and stage 8's S13m to S13z (calibration
+only, test_scan_stage8.py), with its split: 99 documents and 117 pages in
+calibration, 38 and 56 in test, on seeds no other set, walk, top-up or reservation
+takes; its hashes join expected_sha256.json, and SCAN_BASELINE=1 rebuilds all 137
+documents. L5's test rows sit at 6004-6007 (N81): no test here probes, routes,
+extracts or prints a value of them; they are hashed and checked for schema and
+labels only.
 """
 
 from __future__ import annotations
