@@ -859,7 +859,7 @@ Options outside `store/defaults.yaml`: `saqqara_index` takes `config` (a user fi
 |---|---|---|
 | `image-part-empty`, `image-part-unreadable` (`PART_SKIPS`) | `xlsx.py`, `docx.py`, `pptx.py` | no: pictures are read only with an asset store |
 | `inline-image-not-extracted`, `xobject-empty`, and `xobject-unresolvable` when a picture's bytes cannot be read | `pdf.py` `_figures` | no, for the same reason |
-| `form-cycle`, `form-too-deep` (`MAX_FORM_DEPTH` = 6), and `xobject-unresolvable` when a content stream or a `Do` target cannot be resolved | `pdf.py` `_descend`/`_enter`, on every page | yes, counted on the adapter and not reported |
+| `form-cycle`, `form-too-deep` (`MAX_FORM_DEPTH` = 6), and `xobject-unresolvable` when a content stream or a `Do` target cannot be resolved, or a stream cannot be parsed within `PARSE_BUDGET` | `pdf.py` `_descend`/`_enter`, on every page | yes, counted on the adapter and not reported |
 | `no-text-layer` | `pdf.py` | yes, and listed in the register through the page's facts (§8.3) |
 
 `_skip` raises `ValueError` for a reason outside the reader's `skip_reasons`. A run does not report
@@ -1161,6 +1161,15 @@ a run's start only once the operator that shows its first string has returned. W
 6.15.0 reports the text matrix after `'` 154 pt low, 6.0.0 and 6.15.0 read "Valeurmesuree" on the
 scaled page, and 3.17.4, 4.0.0 and 5.0.0 join "Zero" and "Premier Second" there into one run.
 
+pypdf 6.21.0 and later also cap the parsing work per content stream
+(`stream_parsing_work_maximum_count`, 2,000,000 by default) and raise `LimitReachedError` past it;
+6.16.2 to 6.20.1 have no cap. A survey of real files found ten documents, dense vector plots, over
+the default: pypdf 6.17.0 read them, and under 7.4.0 the reader failed each whole document, since its
+drawing walk iterated the stream outside its `try` (`unreadable-file`). The reader now parses with its
+own budget, `PARSE_BUDGET` = 20,000,000, set for its own calls and restored after each one, and a
+stream still over it is counted as `xobject-unresolvable`; the rest of the document is read. The
+tests lower both caps so that a small page crosses them (`tests/saqqara/test_pdf_parse_budget.py`).
+
 | skipped | where | reason as reported |
 |---|---|---|
 | 1 | `test_k0_spec.py` | no .git/hooks in this checkout (a git worktree) |
@@ -1277,3 +1286,11 @@ Parametrisation makes the collected count larger than the sum of functions.
     `converter-unavailable`.
 20. **The Explorer's PDF path is PyMuPDF only.** `digest_pdf` always reads through
     `MuPdfTextReader`, and the `explorer` extra pins `pymupdf==1.27.2.2` for reproducible geometry.
+21. **A content stream has a parsing budget.** Under pypdf 6.21.0 and later the reader parses each
+    stream with `PARSE_BUDGET` (20,000,000 of pypdf's units, ten times its default) and puts the
+    caller's configuration back after each call; earlier versions have no cap at all. A stream over the
+    budget is counted as `xobject-unresolvable` and yields no drawing or placement; if it is a page's
+    own stream, that page also reads without text (`needs_ocr: true`, item 18), and the other pages
+    are read as usual (§10.3). A page whose content pypdf cannot open at all, past its decompression
+    limit (75 MB) or under a filter it does not know, is counted and read the same way, on every
+    pypdf.
