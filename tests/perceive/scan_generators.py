@@ -50,9 +50,9 @@ import platform
 import re
 import unicodedata
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 GENERATOR_NAME = "scan_generators"
 GENERATOR_VERSION = "0.1.0"
@@ -428,6 +428,7 @@ class Type0Font:
     cid_to_gid: bytes | None
     tounicode: bytes | None
     codes: dict[str, int]  # character -> code
+    entries: dict[int, str] = field(default_factory=dict)  # set_g3 S18e: what a non-empty /ToUnicode maps
 
 
 def _stream_obj(payload: bytes, extra: str = "") -> bytes:
@@ -1730,7 +1731,7 @@ def _page_truth(page: DesignPage, *, file_page, D, UC, P, raster, mediabox, crop
             rec.update({"bbox_design_pt": _qbox(_poly_box(back)), "bbox_scan_pt": _qbox(b0),
                         "polygon_scan_pt": _qpoly(_box_poly(b0)),
                         "bbox_unrotated_pt": _qbox(_poly_box([_apply(UC, x, y) for x, y in back]))})
-        elif line.get("_courier") or line.get("_t3"):  # a native line: drawn by the PDF, never clipped
+        elif line.get("_courier") or line.get("_t3") or line.get("_mixed"):  # a native line: drawn by the PDF, never clipped
             rec.update(boxes(line["box"], raster_element=False))
         else:
             rec.update(boxes(line.get("poly") or line["box"]))
@@ -3112,6 +3113,10 @@ def _layer_design(b: DocBuilder, page: DesignPage) -> None:
             if ln.get("_outlined"):  # set_g3 S13p/S13r: drawn as paths; the layer holds its exact mode-3 copy
                 lines.append({"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": [], "mode": 3})
                 continue
+            if ln.get("_lost"):  # set_g3 S18: the layer's text, U+FFFD where a code has no Unicode value
+                text = "".join("\ufffd" if i in ln["_lost"] else ch for i, ch in enumerate(ln["text"]))
+                lines.append({"claims": ln["_key"], "text": text, "place": ln["_key"], "errors": [], "mode": spec["mode"]})
+                continue
             errs = ([{"type": "misplace", "detail": {"line": ln["_key"], "frame": "upright-normalised"}}]
                     if q == "misaligned" else [])
             lines.append({"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": errs,
@@ -3199,9 +3204,11 @@ def _courier_line(text: str, x0: float, top: float, x1: float, size: float, page
 TYPE3_EM_PX = 64
 
 
-def type3_font(fonts: FontSet, chars: str, prefix: str) -> Type3Font:
+def type3_font(fonts: FontSet, chars: str, prefix: str, names: dict[str, str] | None = None) -> Type3Font:
     """One Type3 font for ``chars`` (codes in order of first appearance). The build
-    refuses a glyph name that pypdf's glyph list knows: it would map."""
+    refuses a glyph name that pypdf's glyph list knows: it would map. ``names`` (set_g3
+    S18) gives a character its glyph name: one of the glyph list, which must then map to
+    that character, or one outside it."""
     np, Image, ImageDraw = _require_deps()[:3]
     try:
         from pypdf._codecs import adobe_glyphs
@@ -3210,8 +3217,10 @@ def type3_font(fonts: FontSet, chars: str, prefix: str) -> Type3Font:
     order = list(dict.fromkeys(chars))
     if not 1 <= len(order) <= 255:
         raise ScanGenError(f"a Type3 font carries 1 to 255 glyphs, not {len(order)}")
-    names = [f"/{prefix}{i}" for i in range(1, len(order) + 1)]
-    known = [n for n in names if n in adobe_glyphs]
+    given = names or {}
+    names = [given.get(ch) or f"/{prefix}{i}" for i, ch in enumerate(order, start=1)]
+    known = [n for n, ch in zip(names, order, strict=True) if n in adobe_glyphs
+             and not (ch in given and adobe_glyphs[n] == ch)]
     if known:
         raise ScanGenError(f"Type3 glyph names in the Adobe Glyph List would map to Unicode: {known}")
     pil = _font(fonts, "sans", TYPE3_EM_PX)
@@ -3316,8 +3325,14 @@ def _ttf_metrics(path: str) -> dict:
     return out
 
 
+TYPE0_OTHERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+TYPE0_ENTRIES = 20  # entries of a /ToUnicode that skips every code shown
+
+
 def type0_font(fonts: FontSet, chars: str, codes: str) -> Type0Font:
-    """The Type0 font for ``chars``, in the "unicode" or the "gid" coding (see above)."""
+    """The Type0 font for ``chars``, in the "unicode" or the "gid" coding (see above), or in the
+    "skip" coding (set_g3 S18e): glyph-id codes and a /ToUnicode with entries, all for glyphs
+    outside ``chars``."""
     path = str(fonts.paths["mono"])
     t = _ttf_metrics(path)
     k = 1000.0 / t["upem"]
@@ -3336,20 +3351,31 @@ def type0_font(fonts: FontSet, chars: str, codes: str) -> Type0Font:
         c2g, tounicode = bytes(cid_to_gid), None
     elif codes == "gid":
         code, c2g, tounicode = dict(gid), None, b""
+    elif codes == "skip":
+        code, c2g = dict(gid), None
+        others = [ch for ch in TYPE0_OTHERS if ch not in gid and ord(ch) in t["cmap"]
+                  and t["cmap"][ord(ch)] not in gid.values()][:TYPE0_ENTRIES]
+        entries = {t["cmap"][ord(ch)]: ch for ch in others}
+        tounicode = ("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /S18 def\n"
+                     "/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                     f"{len(entries)} beginbfchar\n"
+                     + "".join(f"<{g:04x}> <{ord(ch):04x}>\n" for g, ch in sorted(entries.items()))
+                     + "endbfchar\nendcmap\nend\nend\n").encode("ascii")
     else:
         raise ScanGenError(f"unknown Type0 coding {codes!r}")
     bbox = tuple(int(math.floor(v * k)) if i < 2 else int(math.ceil(v * k)) for i, v in enumerate(t["bbox"]))
     return Type0Font(Path(path).stem.replace(" ", ""), t["data"], {code[ch]: width[ch] for ch in order},
-                     float(_num(t["ascender"] * k)), float(_num(t["descender"] * k)), bbox, c2g, tounicode, code)
+                     float(_num(t["ascender"] * k)), float(_num(t["descender"] * k)), bbox, c2g, tounicode, code,
+                     entries if codes == "skip" else {})
 
 
 def type0_decoded(font: Type0Font, ch: str) -> str:
     """What a code of ``font`` decodes to, from the font as written (Coord's ruling on N96): the
     /ToUnicode value when one is usable; otherwise, for Identity-H, the code read as UTF-16BE.
-    This generator writes no usable /ToUnicode (none, or an empty one)."""
-    if font.tounicode:
-        raise ScanGenError("a non-empty /ToUnicode is not written by this generator")
-    return chr(font.codes[ch])
+    This generator writes none, an empty one, or one whose ``entries`` skip codes (S18e)."""
+    if font.tounicode and not font.entries:
+        raise ScanGenError("a /ToUnicode whose entries are not recorded")
+    return font.entries.get(font.codes[ch], chr(font.codes[ch]))
 
 
 def _type0_line(font: Type0Font, text: str, x0: float, top: float, x1: float, size: float,
@@ -3366,6 +3392,129 @@ def _type0_line(font: Type0Font, text: str, x0: float, top: float, x1: float, si
     hexcodes = "".join(f"{font.codes[ch]:04x}" for ch in text)
     ops = f"BT /T0 {_num(s)} Tf {_num(tz)} Tz 0 Tr 1 0 0 1 {_num(x)} {_num(yb)} Tm <{hexcodes}> Tj ET\n".encode("ascii")
     return ops, box
+
+
+# set_g3 S18 (N102, N109-N113): lines some of whose characters are shown by unmapped codes
+# (``_lost``: their indices). "one": the whole line in one Type3 font that names its other glyphs by
+# the Adobe Glyph List. "type3", "type0": the other characters in Courier and the lost ones in a
+# second font, each run a string with its own Tm.
+
+
+def _agl_names(chars: Iterable[str]) -> dict[str, str]:
+    """The glyph list's usual name of each character: without a digit, then the shortest, then the first in
+    order (pypdf's list also has names such as /a32, for the space)."""
+    from pypdf._codecs import adobe_glyphs
+
+    def rank(name: str) -> tuple[bool, int, str]:
+        return any(c.isdigit() for c in name), len(name), name
+
+    want, out = set(chars), {}
+    for name, ch in adobe_glyphs.items():
+        if ch in want and (ch not in out or rank(name) < rank(out[ch])):
+            out[ch] = name
+    if want - set(out):
+        raise ScanGenError(f"no Adobe Glyph List name for {sorted(want - set(out))}")
+    return out
+
+
+def _mixed_runs(text: str, lost: frozenset[int], spaces: bool) -> list[tuple[str, int, int]]:
+    """The line cut into runs ("lost" | "kept" | "move", start, end): a space stays in a "kept" run,
+    or, when the line shows no space code (``spaces`` False), is a "move" of its own."""
+    def kind(i: int) -> str:
+        return "lost" if i in lost else "move" if text[i] == " " and not spaces else "kept"
+
+    runs: list[tuple[str, int, int]] = []
+    for i in range(len(text)):
+        if runs and runs[-1][0] == kind(i):
+            runs[-1] = (runs[-1][0], runs[-1][1], i + 1)
+        else:
+            runs.append((kind(i), i, i + 1))
+    return runs
+
+
+def _mixed_line(font: "Type3Font | Type0Font", text: str, lost: frozenset[int], x0: float, top: float, x1: float,
+                size: float, page_h: float, *, spaces: bool, gap: float, st: Stream) -> tuple[bytes, list[float], int]:
+    """One line in Courier with its lost characters in ``font``, on the Courier baseline and in the
+    Courier box, fitted to [x0, x1] by one ``Tz``. Between two runs of one word the pen moves by a gap
+    drawn in [-gap, gap] em. Returns the operators, the box as written and the codes shown."""
+    s, yb = float(_num(size)), float(_num(page_h - top - COURIER_ASCENT_EM * float(_num(size))))
+    type3 = isinstance(font, Type3Font)
+
+    def natural(kind: str, a: int, b: int) -> float:
+        if kind != "lost":
+            return COURIER_ADVANCE_EM * s * (b - a)
+        return sum(font.widths[font.codes[ch] - 1] if type3 else font.widths[font.codes[ch]] for ch in text[a:b]) * s / 1000.0
+
+    runs = _mixed_runs(text, lost, spaces)
+    gaps = [0.0] + [st.uniform(-gap, gap) * s if "move" not in (p[0], r[0]) and " " not in (text[p[2] - 1], text[r[1]])
+                    else 0.0 for p, r in zip(runs, runs[1:])]
+    tz = float(_num(100.0 * (x1 - x0 - sum(gaps)) / sum(natural(*r) for r in runs)))
+    ops, x, shown, first = [], float(_num(x0)), 0, float(_num(x0))
+    for (kind, a, b), g in zip(runs, gaps, strict=True):
+        x += g
+        if kind != "move":
+            x = float(_num(x))
+            if kind == "kept":
+                name, shown_text = "/F1", pdf_text_string(text[a:b])
+            elif type3:
+                name, shown_text = "/T1", f"<{bytes(font.codes[ch] for ch in text[a:b]).hex()}>".encode("ascii")
+            else:
+                name, shown_text = "/T0", ("<" + "".join(f"{font.codes[ch]:04x}" for ch in text[a:b]) + ">").encode("ascii")
+            ops.append(f"BT {name} {_num(s)} Tf {_num(tz)} Tz 0 Tr 1 0 0 1 {_num(x)} {_num(yb)} Tm ".encode("ascii")
+                       + shown_text + b" Tj ET\n")
+            shown += b - a
+        x += natural(kind, a, b) * tz / 100.0
+    box = [first, page_h - (yb + COURIER_ASCENT_EM * s), x, page_h - (yb - COURIER_DESCENT_EM * s)]
+    return b"".join(ops), box, shown
+
+
+S18_WORD = re.compile(r"[^\W\d_]+")  # a word: a run of letters
+S18_NUMBER = re.compile(r"\d+(?:[.,/:\-]\d+)*")  # a number, with its inner separators; two digits or more
+S18_MIN_LETTERS = 4  # words_lost_share; C's own length filter, in positions
+
+
+def loss_shares(lines: Iterable[tuple[str, frozenset[int]]]) -> dict[str, Any]:
+    """What unmapped codes cost a page, from its drawn lines (text, lost indices), as exact counts:
+    ``words``, ``words_all`` and ``numbers`` as (holding a lost character, all), and ``letters`` as
+    the reviewer's C (N106): positions of the words that hold a lost character, over the positions of
+    all words, a word being a run of letters and lost characters of S18_MIN_LETTERS or more."""
+    n = {"words": [0, 0], "words_all": [0, 0], "numbers": [0, 0], "letters": [0, 0]}
+    for text, lost in lines:
+        for m in S18_WORD.finditer(text):
+            hit = any(i in lost for i in range(*m.span()))
+            for key in ("words", "words_all")[0 if len(m.group()) >= S18_MIN_LETTERS else 1:]:
+                n[key][0] += hit
+                n[key][1] += 1
+        for m in S18_NUMBER.finditer(text):
+            if sum(ch.isdigit() for ch in m.group()) >= 2:
+                n["numbers"][0] += any(i in lost for i in range(*m.span()))
+                n["numbers"][1] += 1
+        i = 0
+        while i < len(text):
+            j = i
+            while j < len(text) and (j in lost or text[j].isalpha()):
+                j += 1
+            if j - i >= S18_MIN_LETTERS:
+                n["letters"][0] += (j - i) * any(k in lost for k in range(i, j))
+                n["letters"][1] += j - i
+            i = max(j, i + 1)
+    return {k: tuple(v) for k, v in n.items()}
+
+
+#: S18's reference (N112, N113), ruled by Olivier on 2026-12-16: the share of words lost, or of numbers
+#: lost, from which the reference says perceive. Provisional.
+S18_LAMBDA = 0.15
+#: Numbers a page must show for its lost numbers to decide. A convention, accepted and not measured.
+S18_MIN_NUMBERS = 5
+
+
+def s18_reference(shares: dict[str, Any], lam: float = S18_LAMBDA, *, numbers: bool = True,
+                  min_numbers: int = S18_MIN_NUMBERS) -> str:
+    """``route_reference`` of an S18 page from its stored shares: perceive iff words_lost_share >= lam,
+    or numbers_lost_share >= lam on a page that shows at least ``min_numbers`` numbers."""
+    by_words = shares["words_lost_share"] >= lam
+    by_numbers = numbers and shares["numbers_shown"] >= max(min_numbers, 1) and shares["numbers_lost_share"] >= lam
+    return "perceive" if by_words or by_numbers else "native"
 
 
 # set_g3 S13p/S13r: a line drawn as filled paths, no character code. Each glyph of the pinned
@@ -3590,10 +3739,16 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
         if not exact:  # the line's own size, centred on its box: pypdf breaks lines at 0.8 em of drop
             size = tl["font"]["size_pt"]
             y0 = (y0 + y1) / 2.0 - (COURIER_ASCENT_EM + COURIER_DESCENT_EM) * size / 2.0
-        ops, box, adv = _courier_line(ll["text"], x0, y0, x1, size, mh, ll["mode"])
+        mixed = by_key[ll["place"]].get("_mixed") if ll.get("place") else None
+        if mixed:  # set_g3 S18: written by _native_page, its codes and unmapped codes counted there
+            ops, box, shown_codes, lost_codes = mixed
+            adv = (box[2] - box[0]) / len(ll["text"])
+        else:
+            ops, box, adv = _courier_line(ll["text"], x0, y0, x1, size, mh, ll["mode"])
+            shown_codes, lost_codes = len(ll["text"]), 0
         lid = f"p{fp}-x{k}"
         hidden = ll["mode"] == 3 or (before and under_image(box))
-        text_items.append((ops, ll["mode"], len(ll["text"]), box, hidden, adv, False))
+        text_items.append((ops, ll["mode"], shown_codes, box, hidden, adv, lost_codes))
         for s, e in _word_spans(ll["text"]):
             words.append((ll["text"][s:e], [box[0] + s * adv, box[1], box[0] + e * adv, box[3]]))
         layer_out.append({"id": lid, "text": ll["text"], "claims_line": ids[ll["claims"]] if ll["claims"] else None,
@@ -3612,9 +3767,11 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
         if ln.get("_t3") or ln.get("_t0"):
             if before:
                 raise ScanGenError("Type3 or Type0 text is not drawn before an image")
-            text_items.append((ln.get("_t3") or ln.get("_t0"), 0, len(ln["text"]), ln["box"], False, None, True))
+            text_items.append((ln.get("_t3") or ln.get("_t0"), 0, len(ln["text"]), ln["box"], False, None, len(ln["text"])))
             if ln.get("_t0"):
                 misread += sum(type0_decoded(sp.type0, ch) != ch for ch in ln["text"])
+        elif ln.get("_mixed") and sp.type0 is not None:  # set_g3 S18e
+            misread += sum(type0_decoded(sp.type0, ln["text"][i]) != ln["text"][i] for i in ln["_lost"])
     if paths and before:
         raise ScanGenError("outlined lines are not drawn before an image")
     content = ([("raw", t[0]) for t in text_items if invisible or not t[4]] + images if before else
@@ -3672,7 +3829,7 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
                            f"{covered if before else hidden3}")
     # set_g3 case (iv): a code is undecodable when its font maps it to no Unicode value (S2's
     # chars_unmapped): every code shown in the Type3 font, and no other
-    unmapped = sum(t[2] for t in text_items if t[6])
+    unmapped = sum(t[6] for t in text_items)
     und = spec.get("undecodable")
     if und:
         lo, hi, closed = und
@@ -3686,6 +3843,44 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
         truth["rule_inputs"]["misread_char_share"] = q6(misread / shown)
     # route_reference, extended by set_g3-A: fixed per recipe on case (iv) pages
     truth["route_reference"] = spec.get("route") or ("perceive" if is_scan and not faithful else "native")
+    if spec.get("s18"):  # set_g3-C: what the unmapped codes cost; the reference follows from it
+        n = loss_shares((ln["text"], ln.get("_lost") or frozenset()) for ln in page.lines)
+        truth["rule_inputs"]["hit_letter_share"] = q6(n["letters"][0] / n["letters"][1])
+        shares = {"unmapped_chars": "".join(sorted({ln["text"][i] for ln in page.lines for i in ln.get("_lost") or ()})),
+                  "words_lost_share": q6(n["words"][0] / n["words"][1]),
+                  "words_lost_all_share": q6(n["words_all"][0] / n["words_all"][1]),
+                  "numbers_lost_share": q6(n["numbers"][0] / n["numbers"][1]) if n["numbers"][1] else None,
+                  "numbers_shown": n["numbers"][1]}
+        for key, value in (("words_range", shares["words_lost_share"]), ("numbers_range", shares["numbers_lost_share"])):
+            if spec["s18"].get(key) and not spec["s18"][key][0] <= value <= spec["s18"][key][1]:
+                raise ScanGenError(f"{key[:-6]} lost {value} outside {spec['s18'][key]}")
+        truth["text_layer"].update(shares)
+        truth["route_reference"] = s18_reference(shares)
+
+
+def _s18_fonts(page: DesignPage, s18: dict) -> tuple[Type3Font | None, Type0Font | None]:
+    """The font that shows an S18 page's lost characters: (Type3, None) or (None, Type0). Every lost
+    code is unmapped and no other: checked against the glyph list, or the /ToUnicode's entries."""
+    from pypdf._codecs import adobe_glyphs
+
+    lines = [ln for ln in page.lines if ln.get("_lost")]
+    lost = {ln["text"][i] for ln in lines for i in ln["_lost"]}
+    chars = "".join(ch for ln in lines for i, ch in enumerate(ln["text"]) if s18["font"] == "one" or i in ln["_lost"])
+    if s18["font"] == "type0":
+        font = type0_font(page.fonts, chars, "skip")
+        if set(font.codes.values()) & set(font.entries):
+            raise ScanGenError("the /ToUnicode maps a code the page shows")
+        return None, font
+    if s18["font"] == "one":  # one code per character: lost on every damaged line, or on none
+        both = lost & {ch for ln in lines for i, ch in enumerate(ln["text"]) if i not in ln["_lost"]}
+        if both:
+            raise ScanGenError(f"a character is both lost and kept in one font: {sorted(both)}")
+    names = _agl_names(set(chars) - lost) | {ch: n for ch, n in (s18.get("names") or {}).items() if ch in lost}
+    font = type3_font(page.fonts, chars, s18.get("prefix", "g"), names)
+    wrong = [ch for ch, code in font.codes.items() if (font.names[code - 1] in adobe_glyphs) is (ch in lost)]
+    if wrong:
+        raise ScanGenError(f"a lost character is shown by a mapped code, or a kept one by an unmapped code: {wrong}")
+    return font, None
 
 
 def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, ids: dict[str, str]) -> ScanPage:
@@ -3700,10 +3895,27 @@ def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, i
     font3 = type3_font(page.fonts, "".join(ln["text"] for ln in t3), page.layer["type3_prefix"]) if t3 else None
     t0 = [ln for ln in page.lines if ln.get("_type0")]
     font0 = type0_font(page.fonts, "".join(ln["text"] for ln in t0), page.layer["type0_codes"]) if t0 else None
+    s18 = page.layer.get("s18")
+    if s18:  # set_g3 S18: one Type3 font for the lines with lost characters, or a second font for those characters
+        font3, font0 = _s18_fonts(page, s18)
+        s18_gaps = Stream(seed, f"content:{s18.get('stream', doc_key)}:gaps:{page.tag}")
     outlined: list[bytes] = []
     for ln in page.lines:
         x, y = ln["_origin"]
         size = ln["font"]["size_pt"]
+        if ln.get("_lost"):
+            if s18["font"] == "one":
+                ops, box = _type3_line(font3, ln["text"], x, y, size, mh)
+                shown_codes = len(ln["text"])
+            else:
+                x1 = x + page.text_width(ln["text"], _family_key(ln["font"]), size)
+                ops, box, shown_codes = _mixed_line(font3 or font0, ln["text"], ln["_lost"], x, y, x1, size, mh,
+                                                    spaces=s18.get("spaces", True), gap=s18["gap"], st=s18_gaps)
+                ln["font"] = {"family": "Courier", "size_pt": size, "weight": "regular"}
+            if box[2] > mw - page.margin / 2.0:
+                raise ScanGenError(f"a line with lost characters runs into the margin: {box}")
+            ln["box"], ln["angle"], ln["_mixed"] = box, 0.0, (ops, box, shown_codes, len(ln["_lost"]))
+            continue
         if ln.get("_type3"):  # set_g3 S13k/S13l: the design font's glyphs, as Type3 bitmaps
             ops, box = _type3_line(font3, ln["text"], x, y, size, mh)
             if box[2] > mw - page.margin / 2.0:
@@ -4525,6 +4737,322 @@ def doc_s13z(b: DocBuilder) -> None:
     _s13k_page(b, "S13z", S13Z_SHARE, "r17z", font="gid", route="perceive")
 
 
+# -- set_g3 S18 (GC56 (2); reviewer N102, N109-N113): pages that lose words or numbers to unmapped
+# codes, and pages that only look so -----------------------------------------------------------
+# Calibration split only, every row "fit": "open". The reference follows from the page's own loss
+# (s18_reference), never from the recipe. At one stratum S18a to S18e aim at the same u = unmapped
+# codes / codes shown; S18d and S18e hold the same text and the same lost letters.
+
+S18_STRATA = ((0.05, 0.0875), (0.0875, 0.125), (0.125, 0.1625), (0.1625, 0.20))  # u, half-open
+S18_TOL = 0.002  # how far a page's u may lie from its target before the draw is repeated
+S18_DRAWS = 200
+S18C_REPEATED = ("\u2605", "\u2610", "\u2022", "\u00b7")  # rating star, box, bullet, leader dot
+S18C_MIXED = S13L_SYMBOLS + ("\u2605",)
+S18C_RUN = (4, 10)  # symbols per run
+S18_ROW_WIDTH = 276.0  # the symbols' column, pt
+S18D_GAPS = (0.05, 0.15)  # em: the widest gap inside a word, stratum 0-1 and 2-3
+S18F_PAIRS = ("()", "[]", "\u201c\u201d")
+S18F_OPERATORS = "+\u2212\u00d7\u00b1\u2264\u2265<>"
+S18F_VARIABLES = "abcdefghkmnpqrstuvwxyz"
+S18F_MARKS = ((0.02, 0.05), (0.05, 0.0875))  # u, brackets on words
+S18F_FORMULAS = ((0.05, 0.0875), (0.0875, 0.125))
+S18G_ALL = ((0.02, 0.05),) + S18_STRATA[:3]  # u, every number lost
+S18G_PART = ((0.10, 0.14), (0.16, 0.19), (0.21, 0.235), (0.25, 0.40))  # numbers lost, closed
+S18G_NUMBERS = (40, 80)
+S18G_COLUMN = 130.0  # the readings' column, from the margin
+S18G_UNITS = ("bar", "mm", "kg", "kPa", "N", "L")  # no unit of four letters: none is a word of words_lost_share
+S18G_NAMES = {d: f"/{n}.taboldstyle" for d, n in zip("0123456789", (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"), strict=True)}
+
+
+def _s18_target(b: DocBuilder, stratum: int) -> float:
+    """The u that every page of S18a to S18e aims at in this stratum."""
+    return q6(Stream(b.seed // G3_SEED_SPAN, f"content:S18:u{stratum}").uniform(*S18_STRATA[stratum]))
+
+
+def _s18_fit(draw: Callable[[], tuple[float, Any] | None], target: float, bounds: tuple[float, float], name: str) -> Any:
+    """The plan of the first draw whose share lies within S18_TOL of ``target``, else of the closest
+    of S18_DRAWS draws; a share outside ``bounds`` (half-open) is never taken."""
+    best = None
+    for _ in range(S18_DRAWS):
+        got = draw()
+        if got and bounds[0] <= got[0] < bounds[1] and (best is None or abs(got[0] - target) < abs(best[0] - target)):
+            best = got
+            if abs(best[0] - target) <= S18_TOL:
+                break
+    if best is None:
+        raise ScanGenError(f"{name}: no draw has a share in {bounds}")
+    return best[1]
+
+
+def _s18_open(b: DocBuilder) -> DesignPage:
+    page = b.new_page(recipes=("R17",))
+    page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
+    page.y += 26.0
+    return page
+
+
+def _s18_close(page: DesignPage, bounds: tuple[float, float], **s18: Any) -> None:
+    """S13k's page number, and the layer: u inside ``bounds``, the font that shows the lost characters."""
+    yf = page.h_pt - page.margin + 16.0
+    page.text(page.w_pt - page.margin - page.text_width(OVERLAY_PAGE, "sans", BAND_SIZE), yf, OVERLAY_PAGE,
+              size=BAND_SIZE, role="footer")
+    page.layer = {"quality": "native", "mode": 0, "native": True, "undecodable": (*bounds, False), "s18": s18}
+
+
+def _s18_codes(page: DesignPage) -> int:
+    """The codes the page shows besides what is still to be drawn: its lines, the page number, the label."""
+    return sum(len(ln["text"]) for ln in page.lines) + len(OVERLAY_PAGE) + len(LABEL_TEXT)
+
+
+def _s18_lose_letters(page: DesignPage, body: list[dict], st: Stream, part: float | None, target: float,
+                      bounds: tuple[float, float], name: str, *, spaces: bool = True) -> None:
+    """Letters lost inside the words of ``body``. ``part`` None (spread): as few letters of the alphabet
+    as the target needs, on every body line. Otherwise that part of the alphabet (0.5 dense, 1.0
+    whole), on as few body lines. ``spaces`` False: a line with lost letters shows no space code."""
+    letters = sorted({ch for ln in body for ch in ln["text"] if ch.isalpha()})
+    total = _s18_codes(page)
+
+    def plan(lines: list[dict], lost: set[str]) -> tuple[float, Any]:
+        n = sum(ch in lost for ln in lines for ch in ln["text"])
+        moved = 0 if spaces else sum(ln["text"].count(" ") for ln in lines if set(ln["text"]) & lost)
+        return n / (total - moved), (lines, lost)
+
+    def draw() -> tuple[float, Any]:
+        order = st.sample(letters, len(letters))
+        if part is None:
+            plans = (plan(body, set(order[:k])) for k in range(1, len(order) + 1))
+        else:
+            lost = set(order[:round_half_up(part * len(order))])
+            lines = st.sample(body, len(body))
+            plans = (plan(lines[:k], lost) for k in range(1, len(lines) + 1))
+        near = None
+        for got in plans:
+            if near is None or abs(got[0] - target) < abs(near[0] - target):
+                near = got
+            if got[0] >= target:
+                break
+        return near
+
+    lines, lost = _s18_fit(draw, target, bounds, name)
+    for ln in lines:
+        ln["_lost"] = frozenset(i for i, ch in enumerate(ln["text"]) if ch in lost)
+
+
+def doc_s18a(b: DocBuilder) -> None:
+    """S18a: letters lost inside words, one Type3 font that names its other glyphs by the Adobe Glyph
+    List, one string per line. seed % 12 gives the cell (spread, dense, whole) and the stratum of u."""
+    i = b.seed % 12
+    cell, stratum = i // 4, (i + i // 4) % 4
+    page, st = _s18_open(b), b.st("r17-18a:1")
+    body = _body_paragraphs(page, st, b.lang, n_par=4)
+    _s18_lose_letters(page, body, st, (None, 0.5, 1.0)[cell], _s18_target(b, stratum), S18_STRATA[stratum], "S18a")
+    _s18_close(page, S18_STRATA[stratum], font="one", prefix="g")
+
+
+def _s18_checklist(b: DocBuilder, name: str, stratum: int, cells: tuple[int, int], cell: Callable[[Stream], str]) -> None:
+    """S13l's checklist with its spaces mapped: rows of symbol groups, ``cells`` groups per row as the
+    column allows, until the target is reached. One Type3 font (glyph names /s1, /s2, ..., /space)."""
+    page, st = _s18_open(b), b.st(f"r17-{name[1:].lower()}:1")
+    _body_paragraphs(page, st, b.lang, n_par=1, per=(2, 3))
+    page.y += 6.0
+    base, target = _s18_codes(page), _s18_target(b, stratum)
+
+    def draw() -> tuple[float, Any] | None:
+        rows, codes, lost = [], base, 0
+        for label in st.sample(CHECK_LABELS[b.lang], len(CHECK_LABELS[b.lang])):
+            codes += len(label)
+            rows.append((label, []))
+            for _ in range(st.randint(*cells)):
+                new = rows[-1][1] + [cell(st)]
+                if page.text_width(" ".join(new), "sans", 10.0) > S18_ROW_WIDTH:
+                    break
+                rows[-1] = (label, new)
+                codes += len(new[-1]) + (len(new) > 1)
+                lost += len(new[-1])
+                if lost / codes >= target:
+                    return lost / codes, rows
+        return None
+
+    for label, groups in _s18_fit(draw, target, S18_STRATA[stratum], name):
+        page.text(page.margin, page.y, label, size=10.0)
+        if groups:
+            ln = page.text(page.margin + S13L_COLUMN, page.y, " ".join(groups), size=10.0)
+            ln["_lost"] = frozenset(i for i, ch in enumerate(ln["text"]) if ch != " ")
+        page.y += 15.0
+    _s18_close(page, S18_STRATA[stratum], font="one", prefix="s", words_range=(0.0, 0.0))
+
+
+def doc_s18b(b: DocBuilder) -> None:
+    """S18b: single symbols, mapped spaces between them; no word is lost. seed % 4 gives the stratum."""
+    _s18_checklist(b, "S18b", b.seed % 4, S13L_CELLS, lambda st: st.choice(S13L_SYMBOLS))
+
+
+def doc_s18c(b: DocBuilder) -> None:
+    """S18c: runs of 4 to 10 symbols, no word lost. seed % 4 gives the stratum, (seed // 4) % 2 the kind:
+    one glyph repeated in each run, or glyphs mixed (two or more different ones)."""
+    def run(st: Stream) -> str:
+        n = st.randint(*S18C_RUN)
+        if (b.seed // 4) % 2 == 0:
+            return st.choice(S18C_REPEATED) * n
+        while True:
+            text = "".join(st.choice(S18C_MIXED) for _ in range(n))
+            if len(set(text)) > 1:
+                return text
+
+    _s18_checklist(b, "S18c", b.seed % 4, (1, 3), run)
+
+
+def _s18_second_font(b: DocBuilder, font: str) -> None:
+    """S18d and S18e: S18a's dense cell with the lost letters in a second font, from S18d's streams.
+    seed % 4 gives the stratum; odd strata show no space code on a line with lost letters, strata 2
+    and 3 draw the wide gaps inside words."""
+    i = b.seed % 4
+    b._fields = _draw_fields(Stream(b.seed, "content:S18d:fields"), b.lang)
+    page, st = _s18_open(b), Stream(b.seed, "content:S18d:r17-18d:1")
+    body = _body_paragraphs(page, st, b.lang, n_par=4)
+    spaces = i % 2 == 0
+    _s18_lose_letters(page, body, st, 0.5, _s18_target(b, i), S18_STRATA[i], b.base, spaces=spaces)
+    _s18_close(page, S18_STRATA[i], font=font, prefix="g", gap=S18D_GAPS[i // 2], spaces=spaces, stream="S18d")
+
+
+def doc_s18d(b: DocBuilder) -> None:
+    """S18d: the second font is Type3, its glyph names outside the Adobe Glyph List."""
+    _s18_second_font(b, "type3")
+
+
+def doc_s18e(b: DocBuilder) -> None:
+    """S18e: the second font is Type0 (glyph-id codes), with a /ToUnicode that has entries and skips
+    every code shown. misread_char_share: what those codes read as, as UTF-16BE."""
+    _s18_second_font(b, "type0")
+
+
+def doc_s18f(b: DocBuilder) -> None:
+    """S18f: unmapped marks attached to mapped characters, in a second font (Type3); no word is lost.
+    seed % 4: 0 and 1, a pair of brackets or quotes around words of the body; 2 and 3, formulas of
+    one-letter variables joined by operators. u in S18F_MARKS or S18F_FORMULAS."""
+    i = b.seed % 4
+    bounds = (S18F_MARKS + S18F_FORMULAS)[i]
+    page, st = _s18_open(b), b.st("r17-18f:1")
+    target, base = q6(st.uniform(*bounds)), _s18_codes(page)
+    if i < 2:
+        pair = st.choice(S18F_PAIRS)
+        texts = [" ".join(st.choice(BODY[b.lang]) for _ in range(st.randint(3, 5))) for _ in range(st.randint(2, 3))]
+        spots = [(k, *m.span()) for k, t in enumerate(texts) for m in re.finditer(r"(?<!\S)[^\W\d_]{2,}(?![^\s.,])", t)]
+
+        def draw() -> tuple[float, Any]:
+            order, near = st.sample(spots, len(spots)), None
+            for n in range(1, len(order) + 1):
+                out = list(texts)
+                for k, a, z in sorted(order[:n], reverse=True):  # from the end: the earlier spans hold
+                    out[k] = out[k][:a] + pair[0] + out[k][a:z] + pair[1] + out[k][z:]
+                u = 2 * n / (base + sum(len(ln) for t in out for ln in page.wrap(t)))
+                if near is None or abs(u - target) < abs(near[0] - target):
+                    near = (u, out)
+                if u >= target:
+                    break
+            return near
+
+        lines = []
+        for t in _s18_fit(draw, target, bounds, "S18f"):
+            lines += page.flow(t)
+            page.y += 8.0
+        lost = set(pair)
+    else:
+        _body_paragraphs(page, st, b.lang, n_par=2)
+        page.y += 6.0
+        base = _s18_codes(page)
+
+        def draw() -> tuple[float, Any]:
+            rows, ops = [[]], 0
+            while True:
+                n = st.randint(2, 6)
+                if len(rows[-1]) == 3:
+                    rows.append([])
+                rows[-1].append("=".join([st.choice(S18F_VARIABLES), st.choice(S18F_VARIABLES)]) + "".join(
+                    st.choice(S18F_OPERATORS) + st.choice(S18F_VARIABLES) for _ in range(n - 1)))
+                ops += n
+                u = ops / (base + sum(len(", ".join(r)) for r in rows))
+                if u >= target:
+                    return u, [", ".join(r) for r in rows]
+
+        lines = []
+        for t in _s18_fit(draw, target, bounds, "S18f"):
+            lines.append(page.text(page.margin, page.y, t, size=10.0))
+            page.y += 15.0
+        lost = set(S18F_OPERATORS) | {"="}
+    for ln in lines:
+        ln["_lost"] = frozenset(j for j, ch in enumerate(ln["text"]) if ch in lost)
+    _s18_close(page, bounds, font="type3", prefix="g", gap=S18D_GAPS[0], words_range=(0.0, 0.0))
+
+
+def _s18_number(st: Stream, lang: str) -> str:
+    """A reading of 2 to 5 digits; from 3 digits on, one in four has a decimal separator."""
+    n = st.randint(2, 5)
+    digits = str(st.randint(1, 9)) + "".join(str(st.randint(0, 9)) for _ in range(n - 1))
+    if n >= 3 and st.bernoulli(0.25):
+        return digits[:-1] + ("." if lang == "en" else ",") + digits[-1]
+    return digits
+
+
+def doc_s18g(b: DocBuilder) -> None:
+    """S18g: readings whose digits are unmapped, in a second font (Type3, names of old-style figures);
+    separators and units mapped; no word is lost. seed % 8: 0 to 3, every number lost, u in S18G_ALL;
+    4 to 7, 40 to 80 numbers of which a share in S18G_PART is lost."""
+    i = b.seed % 8
+    page, st = _s18_open(b), b.st("r17-18g:1")
+    _body_paragraphs(page, st, b.lang, n_par=3 if i < 2 else 2)
+    page.y += 6.0
+    base = _s18_codes(page)
+    labels = st.sample(CHECK_LABELS[b.lang], len(CHECK_LABELS[b.lang]))
+
+    def rows_of(numbers: list[tuple[str, bool]]) -> list[tuple[str, str, frozenset[int]]]:
+        """Five readings per row: (label, text, the indices of the lost digits)."""
+        rows = []
+        for k in range(0, len(numbers), 5):
+            text, lost = "", set()
+            for j, (value, gone) in enumerate(numbers[k:k + 5]):
+                text += "; " if j else ""
+                lost |= {len(text) + c for c, ch in enumerate(value) if gone and ch.isdigit()}
+                text += f"{value} {S18G_UNITS[(k // 5 + j) % len(S18G_UNITS)]}"
+            rows.append((labels[(k // 5) % len(labels)], text, frozenset(lost)))
+        return rows
+
+    def share(rows: list[tuple[str, str, frozenset[int]]]) -> float:
+        return sum(len(r[2]) for r in rows) / (base + sum(len(r[0]) + len(r[1]) for r in rows))
+
+    if i < 4:
+        bounds, numbers_range = S18G_ALL[i], (1.0, 1.0)
+        target = q6(st.uniform(*bounds))
+
+        def draw() -> tuple[float, Any]:
+            numbers: list[tuple[str, bool]] = []
+            while True:
+                numbers.append((_s18_number(st, b.lang), True))
+                rows = rows_of(numbers)
+                if share(rows) >= target:
+                    return share(rows), rows
+
+        rows = _s18_fit(draw, target, bounds, "S18g")
+    else:
+        bounds, numbers_range = (0.0, S18_STRATA[-1][1]), S18G_PART[i - 4]
+        n, wanted = st.randint(*S18G_NUMBERS), st.uniform(*numbers_range)
+        k = min((j for j in range(n + 1) if numbers_range[0] <= j / n <= numbers_range[1]),
+                key=lambda j: (abs(j / n - wanted), j))
+        gone = set(st.sample(range(n), k))
+        rows = rows_of([(_s18_number(st, b.lang), j in gone) for j in range(n)])
+    for label, text, lost in rows:
+        page.text(page.margin, page.y, label, size=10.0)
+        page.text(page.margin + S18G_COLUMN, page.y, text, size=10.0)["_lost"] = lost
+        page.y += 15.0
+    _s18_close(page, bounds, font="type3", prefix="g", gap=S18D_GAPS[0], names=S18G_NAMES, words_range=(0.0, 0.0),
+               numbers_range=numbers_range)
+
+
+#: Documents per recipe, all on the calibration split (N81).
+S18_K = {"S18a": 12, "S18b": 4, "S18c": 8, "S18d": 4, "S18e": 4, "S18f": 4, "S18g": 8}
+
+
 # ------------------------------------------------------------------- registry
 
 
@@ -4592,7 +5120,10 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
 ] + [_r(n, f, ("R17",), "office", 1) for n, f in
      (("S13m", doc_s13m), ("S13n", doc_s13n), ("S13o", doc_s13o), ("S13p", doc_s13p), ("S13q", doc_s13q),
       ("S13r", doc_s13r), ("S13s", doc_s13s), ("S13t", doc_s13t), ("S13u", doc_s13u), ("S13v", doc_s13v),
-      ("S13w", doc_s13w), ("S13x", doc_s13x), ("S13y", doc_s13y), ("S13z", doc_s13z))] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
+      ("S13w", doc_s13w), ("S13x", doc_s13x), ("S13y", doc_s13y), ("S13z", doc_s13z),
+      # N102: calibration only, every row "open"
+      ("S18a", doc_s18a), ("S18b", doc_s18b), ("S18c", doc_s18c), ("S18d", doc_s18d), ("S18e", doc_s18e),
+      ("S18f", doc_s18f), ("S18g", doc_s18g))] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
   + [_r(f"{d}s", None, (), p, n, "sideways90", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6))]
@@ -4603,6 +5134,7 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
 G3_RECIPES = ("S13f", "S13g", "S13h", "S13i", "S13j", "S13k", "S13l", "S17", "S01r180", "S01r270", "S01crop")  # set_g3's documents, added stage by stage
 G3_RECIPES += ("S13m", "S13n", "S13o", "S13p", "S13q", "S13r", "S13s", "S13t", "S13u", "S13v", "S13w", "S13x", "S13y",
                "S13z")  # stage 8 (GC53; reviewer N91, N93-N96)
+G3_RECIPES += tuple(S18_K)  # GC56 (2); reviewer N102, N109-N113
 
 
 # ------------------------------------------------------------------- generate
@@ -5022,7 +5554,10 @@ G3_CASES = (("L5 (i)", ("S13f", "S13g"), 4), ("L5 (ii)", ("S13h",), 4), ("L5 (ii
             ("N94 (i) near R1", ("S13s",), {"calibration": 4, "test": 0}),
             ("N95 (iv) near 0.25", ("S13t", "S13u"), {"calibration": 4, "test": 0}),
             ("N91 (clip, mask)", ("S13v", "S13w", "S13x"), {"calibration": 3, "test": 0}),
-            ("N96 (Type0)", ("S13y", "S13z"), {"calibration": 3, "test": 0}))
+            ("N96 (Type0)", ("S13y", "S13z"), {"calibration": 3, "test": 0})) + tuple(
+                (f"N102 ({what})", recipes, {"calibration": S18_K[recipes[0]], "test": 0}) for what, recipes in (
+                    ("letters", ("S18a",)), ("symbols", ("S18b",)), ("symbol runs", ("S18c",)),
+                    ("second font", ("S18d", "S18e")), ("attached marks", ("S18f",)), ("digits", ("S18g",))))
 #: "fit": "apart" (N98): the route keys cannot tell the page from its opposite; its route is reported beside its
 #: reference and may be wrong, as FREEZE_S4 :132 has S13a'. "fit": "boundary" (N103): the page has a decidable
 #: reference that the coded rule must meet, so it counts in the route check, but it was drawn at a threshold's
@@ -5035,6 +5570,11 @@ G3_APART = {"S13r": "N98: a native outlined page whose exact mode-3 copy lies wh
 G3_BOUNDARY = {"S13t": "N103: drawn at tau3 = 0.25's boundary (provisional, Olivier), it tests the code there and is "
                        "not evidence for choosing tau3",
                "S13u": "N103: as S13t, on the other side of tau3 = 0.25"}
+#: "fit": "open" (N102, Coord 2026-12-16): the route is reported beside the reference, outside the pass count and every
+#: fit. R3 at 0.25 keeps every S18 page native, so a native page that agrees with its reference is not a pass.
+G3_OPEN = dict.fromkeys(S18_K, f"N102: the reference follows from the page's own loss (perceive from {S18_LAMBDA} of the "
+                               f"words, or of the numbers when {S18_MIN_NUMBERS} or more are shown; provisional), and no "
+                               "coded rule reads that loss yet")
 #: Seeds retired for a case family in one split, with the reason (N81, Olivier): L5's test seeds
 #: 6000-6003 were read in Coord's stage checks, so L5's test rows take 6004-6007. L6's and R1's test
 #: rows stay at 6000-6001.
@@ -5123,6 +5663,8 @@ def g3_set() -> dict:
                         row["fit"] = "apart"
                     elif recipe in G3_BOUNDARY:
                         row["fit"] = "boundary"
+                    elif recipe in G3_OPEN:
+                        row["fit"] = "open"
                     docs.append(row)
     totals = {split: {"documents": sum(d["split"] == split for d in docs),
                       "pages": sum(d["pages"] for d in docs if d["split"] == split)} for split in SPLITS}
@@ -5144,11 +5686,15 @@ def g3_set() -> dict:
                                         for k, v in G3_APART.items())
                             + ". A row marked \"fit\": \"boundary\" has a decidable reference that the coded rule "
                             "must meet: it counts in the route check and enters no fit: "
-                            + "; ".join(f"{k}: {v}" for k, v in G3_BOUNDARY.items()) + "."),
+                            + "; ".join(f"{k}: {v}" for k, v in G3_BOUNDARY.items())
+                            + ". S18a to S18g (GC56 (2); reviewer N102, N109-N113), calibration split only: pages "
+                            "that lose words or numbers to unmapped codes, and pages that only look so. A row marked "
+                            "\"fit\": \"open\" is reported beside its reference, outside the pass count and every fit: "
+                            + f"{', '.join(G3_OPEN)}: {G3_OPEN['S18a']}."),
             "seed_rule": (f"calibration {G3_SEED0['calibration']}-{G3_SEED0['calibration'] + G3_SEED_SPAN - 1}, "
                           f"test {G3_SEED0['test']}-{G3_SEED0['test'] + G3_SEED_SPAN - 1}; each recipe takes the "
                           "first k seeds of its split that are not retired for it (k = 4 for L5, 2 for L6 and "
-                          "R1; stage 8: k per recipe on the calibration split, 0 on the test split); an L6 base "
+                          "R1; stage 8 and S18: k per recipe on the calibration split, 0 on the test split); an L6 base "
                           "and its twins share a seed; even seeds are English, odd seeds French. "
                           "Retired: " + "; ".join(f"{fam}'s {sp} split {_ranges(set(s))}: {why}"
                                                   for (fam, sp), (s, why) in G3_RETIRED.items())
