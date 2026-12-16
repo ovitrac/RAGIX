@@ -15,11 +15,11 @@ text in a Type3 bitmap font with no /ToUnicode (undecodable_char_share, the same
 amendment), recomputed here with pypdf 6.17.0's own _cmap, the probe's source.
 The L6 twins store S01 turned 180 or 270 degrees (with the /Rotate that restores
 it) or seen through an off-origin CropBox; each is its base in the displayed frame.
-set_g3.json lists every document above, and stage 8's S13m to S13z (calibration
-only, test_scan_stage8.py), with its split: 99 documents and 117 pages in
-calibration, 38 and 56 in test, on seeds no other set, walk, top-up or reservation
-takes; its hashes join expected_sha256.json, and SCAN_BASELINE=1 rebuilds all 137
-documents. L5's test rows sit at 6004-6007 (N81): no test here probes, routes,
+set_g3.json lists every document above, stage 8's S13m to S13z (calibration
+only, test_scan_stage8.py) and S18a to S18g (calibration only, test_scan_s18.py),
+with its split: 143 documents and 161 pages in calibration, 38 and 56 in test, on
+seeds no other set, walk, top-up or reservation takes; its hashes join
+expected_sha256.json, and SCAN_BASELINE=1 rebuilds all 181 documents. L5's test rows sit at 6004-6007 (N81): no test here probes, routes,
 extracts or prints a value of them; they are hashed and checked for schema and
 labels only.
 """
@@ -1008,12 +1008,17 @@ STAGE8_K = {"S13m": 6, "S13n": 4, "S13o": 8, "S13p": 10, "S13q": 4, "S13r": 2, "
             "S13v": 3, "S13w": 3, "S13x": 3, "S13y": 3, "S13z": 3}  # README S4_images_cover §4, §8 (approved)
 
 
-def test_set_g3_has_99_and_38_documents_117_and_56_pages(g3_set):
+S18_K = {"S18a": 12, "S18b": 4, "S18c": 8, "S18d": 4, "S18e": 4, "S18f": 4, "S18g": 8}  # README S4_n102_proposal §1 (approved)
+
+
+def test_set_g3_has_143_and_38_documents_161_and_56_pages(g3_set):
     """Coord's ruling (2026-12-13): L5 S13f to S13l at k = 4 (28 one-page documents), L6 S01 and
     its three twins at 2 seeds (8 documents of 3 pages), S17 at 2 seeds (2 documents of 2 pages),
-    per split. Stage 8 (GC53; reviewer N91, N93-N96): 61 one-page documents, calibration only."""
+    per split. Stage 8 (GC53; reviewer N91, N93-N96): 61 one-page documents, calibration only.
+    S18 (GC56 (2); reviewer N102, N109-N113): 44 one-page documents, calibration only."""
     assert G3_SET_RECIPES == set(G.G3_RECIPES) | {"S01"}
-    want_totals = {"calibration": (99, 117), "test": (38, 56)}
+    want_totals = {"calibration": (143, 161), "test": (38, 56)}
+    calibration_k = STAGE8_K | S18_K
     for split in G.SPLITS:
         rows = _rows(g3_set, split)
         assert (len(rows), sum(d["pages"] for d in rows)) == want_totals[split]
@@ -1022,8 +1027,8 @@ def test_set_g3_has_99_and_38_documents_117_and_56_pages(g3_set):
             assert g3_set["k"][case] == k
             for recipe in recipes:
                 kk = k[split] if isinstance(k, dict) else k
-                if recipe in STAGE8_K:
-                    assert kk == (STAGE8_K[recipe] if split == "calibration" else 0), recipe
+                if recipe in calibration_k:
+                    assert kk == (calibration_k[recipe] if split == "calibration" else 0), recipe
                 else:
                     assert kk == (4 if case.startswith("L5") else 2)
                 seeds = [d["seed"] for d in _rows(g3_set, split, recipe)]
@@ -1031,7 +1036,7 @@ def test_set_g3_has_99_and_38_documents_117_and_56_pages(g3_set):
                 assert seeds == G.g3_seeds(case, split, kk) == list(range(want, want + kk)), (split, recipe)
                 assert {d["case"] for d in _rows(g3_set, split, recipe)} <= {case}
         assert {d["language"] for d in rows} == {"en", "fr"}
-    assert set(STAGE8_K) == {r for case, rs, k in G.G3_CASES if isinstance(k, dict) for r in rs}
+    assert set(calibration_k) == {r for case, rs, k in G.G3_CASES if isinstance(k, dict) for r in rs}
 
 
 def test_set_g3_rows_name_their_document(g3_set):
@@ -1136,10 +1141,10 @@ def test_a_document_per_recipe_hashes_as_recorded(scan_doc, scan_fonts, g3_set, 
     """expected_sha256.json holds a document's PDF and truth hashes per recipe, and the truth carries
     the split label and page count its row gives: L6's and R1's first test document, L5's first
     calibration document (N81: the default run builds no L5 test row; SCAN_BASELINE=1 hashes them); stage 8
-    recipes, their first calibration document (no test row)."""
+    and S18 recipes, their first calibration document (no test row)."""
     entry = _this_toolchain(scan_fonts)
     cal = recipe in {r for case, rs, k in G.G3_CASES if case.startswith("L5") or isinstance(k, dict) for r in rs}
-    d = _rows(g3_set, "calibration" if cal else "test", recipe)[0]  # stage 8: calibration only
+    d = _rows(g3_set, "calibration" if cal else "test", recipe)[0]  # stage 8, S18: calibration only
     doc = scan_doc(d["doc_id"])
     assert entry["documents"][d["doc_id"]] == {"pdf_sha256": doc.manifest["sha256"],
                                                "gt_sha256": doc.manifest["gt_sha256"]}
