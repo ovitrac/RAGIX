@@ -380,17 +380,21 @@ class PdfImage:
     colorspace: str  # DeviceGray | DeviceRGB
     bpc: int  # 8 or 1
     filter: str  # DCTDecode | FlateDecode
+    smask: "PdfImage | None" = None  # set_g3 S13w: a DeviceGray soft mask, written as its own XObject
 
 
 @dataclass
 class PdfPage:
     mediabox: tuple[float, float]
     images: list[PdfImage]
-    content: list[tuple]  # ("image", index, (a, b, c, d, e, f)) | ("raw", bytes)
+    # ("image", index, (a, b, c, d, e, f)) or ("image", index, m, (x, y, w, h)): the last is a clip
+    # rectangle in user space, written "re W n" before the cm (set_g3 S13v, S13x) | ("raw", bytes)
+    content: list[tuple]
     rotate: int = 0
     cropbox: tuple[float, float, float, float] | None = None
     uses_courier: bool = False
     type3: Type3Font | None = None  # set_g3 S13k/S13l: resource /T1
+    type0: "Type0Font | None" = None  # set_g3 S13y/S13z: resource /T0
 
 
 @dataclass
@@ -404,6 +408,25 @@ class Type3Font:
     widths: list[float]
     procs: list[bytes]
     bbox: tuple[int, int, int, int]
+    codes: dict[str, int]  # character -> code
+
+
+@dataclass
+class Type0Font:
+    """A Type0 font as written (set_g3 N96): Identity-H, two-byte codes, a CIDFontType2
+    descendant with the pinned TrueType program embedded as /FontFile2. ``cid_to_gid``
+    None writes /CIDToGIDMap /Identity (the codes are glyph ids); otherwise the stream maps
+    each CID (a Unicode value) to its glyph id. ``tounicode`` None writes no /ToUnicode;
+    b"" writes an empty one. ``widths`` and the band are in 1/1000 em, as written."""
+
+    base_font: str
+    program: bytes
+    widths: dict[int, float]  # code -> /W width
+    ascent: float
+    descent: float
+    bbox: tuple[int, int, int, int]
+    cid_to_gid: bytes | None
+    tounicode: bytes | None
     codes: dict[str, int]  # character -> code
 
 
@@ -422,6 +445,27 @@ def _type3_objects(font: Type3Font, add) -> int:
             f" /FirstChar 1 /LastChar {n} /Widths [" + " ".join(_num(w) for w in font.widths) + "]"
             " /Resources << >> >>")
     return add(body.encode("ascii"))
+
+
+def _type0_objects(font: Type0Font, add) -> int:
+    """The embedded program, the descriptor, the CIDToGIDMap and ToUnicode streams when
+    present, the CIDFontType2 descendant, then the Type0 font; returns its object number."""
+    program = add(_stream_obj(zlib.compress(font.program, 9), f" /Length1 {len(font.program)} /Filter /FlateDecode"))
+    descriptor = add((f"<< /Type /FontDescriptor /FontName /{font.base_font} /Flags 33 /FontBBox ["
+                      + " ".join(str(v) for v in font.bbox) + f"] /ItalicAngle 0 /Ascent {_num(font.ascent)}"
+                      f" /Descent {_num(font.descent)} /CapHeight {_num(font.ascent)} /StemV 80"
+                      f" /FontFile2 {program} 0 R >>").encode("ascii"))
+    if font.cid_to_gid is None:
+        c2g = "/Identity"
+    else:
+        c2g = f"{add(_stream_obj(zlib.compress(font.cid_to_gid, 9), ' /Filter /FlateDecode'))} 0 R"
+    w = " ".join(f"{c} [{_num(font.widths[c])}]" for c in sorted(font.widths))
+    cid = add((f"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{font.base_font} /CIDSystemInfo"
+               f" << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {descriptor} 0 R"
+               f" /W [{w}] /CIDToGIDMap {c2g} >>").encode("ascii"))
+    tu = "" if font.tounicode is None else f" /ToUnicode {add(_stream_obj(font.tounicode))} 0 R"
+    return add((f"<< /Type /Font /Subtype /Type0 /BaseFont /{font.base_font} /Encoding /Identity-H"
+                f" /DescendantFonts [{cid} 0 R]{tu} >>").encode("ascii"))
 
 
 def build_pdf(pages: list[PdfPage], title: str) -> bytes:
@@ -448,18 +492,28 @@ def build_pdf(pages: list[PdfPage], title: str) -> bytes:
                 f" /Type /XObject /Subtype /Image /Width {im.width} /Height {im.height}"
                 f" /ColorSpace /{im.colorspace} /BitsPerComponent {im.bpc} /Filter /{im.filter}"
             )
+            if im.smask is not None:  # set_g3 S13w: the mask first, then the image that names it
+                sm = im.smask
+                mask_obj = add(_stream_obj(sm.data, f" /Type /XObject /Subtype /Image /Width {sm.width}"
+                                                    f" /Height {sm.height} /ColorSpace /DeviceGray"
+                                                    f" /BitsPerComponent {sm.bpc} /Filter /{sm.filter}"))
+                extra += f" /SMask {mask_obj} 0 R"
             img_objs.append(add(_stream_obj(im.data, extra)))
         ops = bytearray()
         for item in page.content:
             if item[0] == "image":
-                _, idx, m = item
-                ops += ("q " + " ".join(_num(v) for v in m) + f" cm /Im{idx + 1} Do Q\n").encode("ascii")
+                idx, m = item[1], item[2]
+                clip = item[3] if len(item) > 3 else None
+                ops += ("q " + ("" if clip is None else " ".join(_num(v) for v in clip) + " re W n ")
+                        + " ".join(_num(v) for v in m) + f" cm /Im{idx + 1} Do Q\n").encode("ascii")
             else:
                 ops += item[1]
         contents = add(_stream_obj(bytes(ops)))
         fonts = [f"/F1 {font_obj} 0 R"] if page.uses_courier else []
         if page.type3 is not None:
             fonts.append(f"/T1 {_type3_objects(page.type3, add)} 0 R")
+        if page.type0 is not None:
+            fonts.append(f"/T0 {_type0_objects(page.type0, add)} 0 R")
         res = "<< /XObject << " + " ".join(f"/Im{i + 1} {o} 0 R" for i, o in enumerate(img_objs)) + " >>"
         if fonts:
             res += " /Font << " + " ".join(fonts) + " >>"
@@ -708,6 +762,7 @@ class DesignPage:
         self.text_layer: dict | None = None
         self.layer: dict | None = None  # R17: the text layer this page carries (see _layer_design)
         self.tiles = 1  # R17 b: the stored raster cut into this many horizontal strips
+        self.cut: dict | None = None  # set_g3 GC53: the stored raster cut into pieces (see _cut_rects)
         self.counter: dict | None = None
         self.unreadable_counter = False
         self.dpi_override: int | None = None
@@ -1178,12 +1233,32 @@ def _inv(m):
 def placement_rect(page) -> tuple[float, float, float, float] | None:
     """set_g3 S13h/S13i: the placed image as written, (x0, bottom, width, height) in
     user space, centred on ``page.placement["page_pt"]`` at ``scale``; None when
-    the scan fills its page."""
+    the scan fills its page. S13q gives its lower-left corner in ``at`` instead."""
     if not page.placement:
         return None
     (pw, ph), s = page.placement["page_pt"], page.placement["scale"]
     iw, ih = float(_num(s * page.w_pt)), float(_num(s * page.h_pt))
+    if page.placement.get("at"):
+        return float(_num(page.placement["at"][0])), float(_num(page.placement["at"][1])), iw, ih
     return float(_num((pw - iw) / 2.0)), float(_num((ph - ih) / 2.0)), iw, ih
+
+
+def _cut_rects(cut: dict, w: int, h: int) -> list[tuple[int, int, int, int]]:
+    """set_g3 GC53: the pieces of a w x h stored raster, (x0, y0, x1, y1) in px, top-left
+    origin, in drawing order. ``grid``: rows x cols tiles, row by row (strips are a grid of
+    one column or one row). ``overlap``: n pieces along ``axis`` (h: stacked, v: side by side),
+    each but the last running ``band`` of a piece's length into the next one."""
+    if cut["kind"] == "grid":
+        ys = [round_half_up(i * h / cut["rows"]) for i in range(cut["rows"] + 1)]
+        xs = [round_half_up(j * w / cut["cols"]) for j in range(cut["cols"] + 1)]
+        return [(xs[j], ys[i], xs[j + 1], ys[i + 1]) for i in range(cut["rows"]) for j in range(cut["cols"])]
+    if cut["kind"] == "overlap":
+        n, length = cut["n"], (h if cut["axis"] == "h" else w)
+        ends = [round_half_up(i * length / n) for i in range(n + 1)]
+        band = max(1, round_half_up(cut["band"] * length / n))
+        spans = [(ends[i], min(length, ends[i + 1] + band) if i < n - 1 else length) for i in range(n)]
+        return [(0, a, w, b) if cut["axis"] == "h" else (a, 0, b, h) for a, b in spans]
+    raise ScanGenError(f"unknown cut {cut['kind']!r}")
 
 
 def _turn_ccw(k: int, w: float, h: float):
@@ -1268,6 +1343,23 @@ class ScanPage:
     content: list[tuple]
     uses_courier: bool = False
     type3: Type3Font | None = None
+    type0: Type0Font | None = None
+    invisible: tuple[int, int] = (0, 0)  # set_g3-B: (mode-3 codes on the images' union, mode-3 codes)
+
+
+def _inside_union(box: tuple[float, float, float, float], rects: list[tuple[float, float, float, float]]) -> bool:
+    """True when ``box`` lies wholly inside the union of ``rects`` (closed, user space): every cell of
+    the grid cut by the box's and the rectangles' edges, inside the box, lies in some rectangle."""
+    x0, y0, x1, y1 = box
+    xs = sorted({x0, x1} | {v for r in rects for v in (r[0], r[2]) if x0 < v < x1})
+    ys = sorted({y0, y1} | {v for r in rects for v in (r[1], r[3]) if y0 < v < y1})
+    for i in range(len(xs) - 1):
+        cx = (xs[i] + xs[i + 1]) / 2.0
+        for j in range(len(ys) - 1):
+            cy = (ys[j] + ys[j + 1]) / 2.0
+            if not any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in rects):
+                return False
+    return True
 
 
 def _geometry(img, ops, *, mask: bool = False):
@@ -1375,6 +1467,12 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
     H_img = img.height
     rows = [round_half_up(k * H_img / page.tiles) for k in range(page.tiles + 1)]
     parts = [img.crop((0, rows[k], img.width, rows[k + 1])) for k in range(page.tiles)] if page.tiles > 1 else [img]
+    pieces = None
+    if page.cut:  # set_g3 GC53: tiles, strips or overlapping pieces, each encoded alone
+        if page.tiles > 1:
+            raise ScanGenError("a page is cut either into R17 b's strips or into pieces")
+        pieces = _cut_rects(page.cut, img.width, H_img)
+        parts = [img.crop(r) for r in pieces]
     quality = None
     if img.mode != "1" and pre.jpeg:
         quality = pre.jpeg[0] if len(pre.jpeg) == 1 else (
@@ -1404,12 +1502,14 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
         degradations.append({"step": "encoding", "format": "flate", "bits": 8})
     if page.tiles > 1:
         degradations[-1]["tiles"] = page.tiles
+    if pieces:
+        degradations[-1]["pieces"] = [list(r) for r in pieces]
     if len(decoded) == 1:
         stored = decoded[0]
-    else:
+    else:  # pasted in drawing order: where pieces overlap, the later one is what a renderer shows
         stored = Image.new("RGB" if img.mode == "RGB" else "L", img.size)
         for k, part in enumerate(decoded):
-            stored.paste(part.convert(stored.mode), (0, rows[k]))
+            stored.paste(part.convert(stored.mode), (pieces[k][0], pieces[k][1]) if pieces else (0, rows[k]))
     stored = stored.convert("RGB") if stored.mode == "RGB" else stored.convert("L")
 
     # page boxes and display
@@ -1448,14 +1548,35 @@ def scan_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, pres
                         k_raster=k_total, k_pixels=k_recipe, content_rotation=content_rotation, angle_offset=angle_offset,
                         degradations=degradations, ids=ids, ops=ops, stored=stored)
     truth["storage"] = storage  # a page field (FREEZE_S4 :101); the storage turn is not one of the steps
-    if storage == "cropinset":  # the inset keeps every item inside the crop: refused otherwise
+    if storage == "cropinset" or (placed and page.placement.get("at")):  # every item stays on the page
         outside = [box for box in _scan_boxes(truth)
                    if box[0] < -0.01 or box[1] < -0.01 or box[2] > dw + 0.01 or box[3] > dh + 0.01]
         if outside:
-            raise ScanGenError(f"cropinset: {len(outside)} truth boxes leave the CropBox, first {outside[0]}")
-    if placed:
+            where = "the CropBox" if storage == "cropinset" else "the page"
+            raise ScanGenError(f"{storage if storage == 'cropinset' else 'offset scan'}: {len(outside)} truth boxes "
+                               f"leave {where}, first {outside[0]}")
+    if pieces:  # each piece where its pixels fall in the whole image's placement; an inner edge on the
+        # 1/16 pt grid (exact in decimal and in binary), so pieces that meet in the raster meet in the file;
+        # an outer edge is the placement's (the page's) own
+        X, Y, Wp, Hp = (x0p, ybp, iwp, ihp) if placed else (0.0, 0.0, mw, mh)
+        W_img = img.width
+
+        def edge(v: float, px: int, n: int) -> float:
+            return v if px in (0, n) else math.floor(v * 16.0 + 0.5) / 16.0
+
+        content = []
+        for k, r in enumerate(pieces):
+            x0e = X if r[0] == 0 else edge(X + Wp * r[0] / W_img, r[0], W_img)
+            x1e = X + Wp if r[2] == W_img else edge(X + Wp * r[2] / W_img, r[2], W_img)
+            y0e = Y if r[3] == H_img else edge(Y + Hp * (H_img - r[3]) / H_img, r[3], H_img)
+            y1e = Y + Hp if r[1] == 0 else edge(Y + Hp * (H_img - r[1]) / H_img, r[1], H_img)
+            content.append(("image", k, (x1e - x0e, 0, 0, y1e - y0e, x0e, y0e)))
+    elif placed:
         content = [("image", k, (iwp, 0, 0, ihp * (rows[k + 1] - rows[k]) / H_img, x0p,
                                  ybp + ihp * (H_img - rows[k + 1]) / H_img)) for k in range(len(pdf_images))]
+        if page.placement.get("clip_inset"):  # set_g3 S13x: the placement clipped inside the scan's margin
+            d = float(_num(page.placement["clip_inset"]))
+            content = [it + ((x0p + d, ybp + d, iwp - 2.0 * d, ihp - 2.0 * d),) for it in content]
     else:
         content = [("image", k, (mw, 0, 0, mh * (rows[k + 1] - rows[k]) / H_img, 0, mh * (H_img - rows[k + 1]) / H_img))
                    for k in range(len(pdf_images))]
@@ -2986,7 +3107,10 @@ def _layer_design(b: DocBuilder, page: DesignPage) -> None:
         raise ScanGenError("an R17 overlay goes with a poor layer")
     if q in ("good", "native", "misaligned"):
         for ln in page.lines:
-            if ln.get("_type3"):  # set_g3 S13k/S13l: shown in a Type3 font, decodable to no text
+            if ln.get("_type3") or ln.get("_type0"):  # set_g3 S13k/S13l, S13y/S13z: shown in their own font
+                continue
+            if ln.get("_outlined"):  # set_g3 S13p/S13r: drawn as paths; the layer holds its exact mode-3 copy
+                lines.append({"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": [], "mode": 3})
                 continue
             errs = ([{"type": "misplace", "detail": {"line": ln["_key"], "frame": "upright-normalised"}}]
                     if q == "misaligned" else [])
@@ -3039,7 +3163,7 @@ def _layer_design(b: DocBuilder, page: DesignPage) -> None:
         hidden = sum(len(ll["text"]) for ll in lines if ll["mode"] == 3 or spec.get("before_image"))
         spec["overlay"]["hidden"] = hidden
         lines += [{"claims": ln["_key"], "text": ln["text"], "place": ln["_key"], "errors": [], "mode": 0}
-                  for ln in _overlay_lines(b, page, hidden, spec["overlay"]["target"])]
+                  for ln in _overlay_lines(b, page, hidden, spec["overlay"]["target"], spec["overlay"].get("share", S13F_SHARE))]
     spec["lines"] = lines
 
 
@@ -3131,6 +3255,205 @@ def _type3_line(font: Type3Font, text: str, x0: float, top: float, size: float,
     codes = bytes(font.codes[ch] for ch in text).hex()
     ops = f"BT /T1 {_num(s)} Tf 100 Tz 0 Tr 1 0 0 1 {_num(x)} {_num(yb)} Tm <{codes}> Tj ET\n".encode("ascii")
     return ops, box
+
+
+# set_g3 N96: text shown in a Type0 font, Identity-H, with the pinned DejaVu Sans Mono embedded
+# as /FontFile2. "unicode" codes are the characters' Unicode values (a CIDToGIDMap stream maps
+# them to glyphs) and the font has no /ToUnicode; "gid" codes are glyph ids (/CIDToGIDMap
+# /Identity) and the font has an empty /ToUnicode. The TrueType tables are read by hand
+# (struct only): no new dependency, and the font file is already in the toolchain fingerprint.
+
+_TTF_CACHE: dict[str, dict] = {}
+
+
+def _ttf_metrics(path: str) -> dict:
+    """unitsPerEm, the bounding box, ascender and descender, advances and the format-4
+    (3, 1) cmap of a TrueType file, read from its tables."""
+    if path in _TTF_CACHE:
+        return _TTF_CACHE[path]
+    import struct
+
+    data = Path(path).read_bytes()
+    n = struct.unpack(">H", data[4:6])[0]
+    tables = {data[12 + 16 * i:16 + 16 * i].decode("latin-1"): struct.unpack(">II", data[20 + 16 * i:28 + 16 * i])
+              for i in range(n)}
+    head, hhea, hmtx, cmap = (tables[t][0] for t in ("head", "hhea", "hmtx", "cmap"))
+    upem = struct.unpack(">H", data[head + 18:head + 20])[0]
+    bbox = struct.unpack(">hhhh", data[head + 36:head + 44])
+    ascender, descender = struct.unpack(">hh", data[hhea + 4:hhea + 8])
+    n_metrics = struct.unpack(">H", data[hhea + 34:hhea + 36])[0]
+    advances = [struct.unpack(">H", data[hmtx + 4 * i:hmtx + 4 * i + 2])[0] for i in range(n_metrics)]
+    sub = None
+    for i in range(struct.unpack(">H", data[cmap + 2:cmap + 4])[0]):
+        pid, eid, off = struct.unpack(">HHI", data[cmap + 4 + 8 * i:cmap + 12 + 8 * i])
+        if (pid, eid) == (3, 1) and struct.unpack(">H", data[cmap + off:cmap + off + 2])[0] == 4:
+            sub = cmap + off
+    if sub is None:
+        raise ScanGenError(f"{Path(path).name}: no format-4 (3, 1) cmap")
+    seg = struct.unpack(">H", data[sub + 6:sub + 8])[0] // 2
+    ends = struct.unpack(f">{seg}H", data[sub + 14:sub + 14 + 2 * seg])
+    o = sub + 16 + 2 * seg
+    starts = struct.unpack(f">{seg}H", data[o:o + 2 * seg])
+    deltas = struct.unpack(f">{seg}h", data[o + 2 * seg:o + 4 * seg])
+    ro = o + 4 * seg
+    ranges = struct.unpack(f">{seg}H", data[ro:ro + 2 * seg])
+    cmap_map: dict[int, int] = {}
+    for k in range(seg):
+        for c in range(starts[k], ends[k] + 1):
+            if c == 0xFFFF:
+                continue
+            if ranges[k] == 0:
+                g = (c + deltas[k]) & 0xFFFF
+            else:
+                at = ro + 2 * k + ranges[k] + 2 * (c - starts[k])
+                g = struct.unpack(">H", data[at:at + 2])[0]
+                g = (g + deltas[k]) & 0xFFFF if g else 0
+            if g:
+                cmap_map[c] = g
+    out = {"data": data, "upem": upem, "bbox": bbox, "ascender": ascender, "descender": descender,
+           "advances": advances, "cmap": cmap_map}
+    _TTF_CACHE[path] = out
+    return out
+
+
+def type0_font(fonts: FontSet, chars: str, codes: str) -> Type0Font:
+    """The Type0 font for ``chars``, in the "unicode" or the "gid" coding (see above)."""
+    path = str(fonts.paths["mono"])
+    t = _ttf_metrics(path)
+    k = 1000.0 / t["upem"]
+    order = sorted(set(chars))
+    missing = [ch for ch in order if ord(ch) not in t["cmap"] or ord(ch) > 0xFFFF]
+    if missing:
+        raise ScanGenError(f"the mono font has no glyph for {missing!r}")
+    gid = {ch: t["cmap"][ord(ch)] for ch in order}
+    adv = t["advances"]
+    width = {ch: float(_num(adv[min(gid[ch], len(adv) - 1)] * k)) for ch in order}
+    if codes == "unicode":
+        code = {ch: ord(ch) for ch in order}
+        cid_to_gid = bytearray(2 * (max(code.values()) + 1))
+        for ch in order:
+            cid_to_gid[2 * code[ch]:2 * code[ch] + 2] = gid[ch].to_bytes(2, "big")
+        c2g, tounicode = bytes(cid_to_gid), None
+    elif codes == "gid":
+        code, c2g, tounicode = dict(gid), None, b""
+    else:
+        raise ScanGenError(f"unknown Type0 coding {codes!r}")
+    bbox = tuple(int(math.floor(v * k)) if i < 2 else int(math.ceil(v * k)) for i, v in enumerate(t["bbox"]))
+    return Type0Font(Path(path).stem.replace(" ", ""), t["data"], {code[ch]: width[ch] for ch in order},
+                     float(_num(t["ascender"] * k)), float(_num(t["descender"] * k)), bbox, c2g, tounicode, code)
+
+
+def type0_decoded(font: Type0Font, ch: str) -> str:
+    """What a code of ``font`` decodes to, from the font as written (Coord's ruling on N96): the
+    /ToUnicode value when one is usable; otherwise, for Identity-H, the code read as UTF-16BE.
+    This generator writes no usable /ToUnicode (none, or an empty one)."""
+    if font.tounicode:
+        raise ScanGenError("a non-empty /ToUnicode is not written by this generator")
+    return chr(font.codes[ch])
+
+
+def _type0_line(font: Type0Font, text: str, x0: float, top: float, x1: float, size: float,
+                page_h: float) -> tuple[bytes, list[float]]:
+    """One line in the Type0 font at ``size``, ``Tz`` fitting it to the design line's [x0, x1] (the
+    mono font is wider than the design font), its box's top at ``top`` (top-left frame). The box
+    is recomputed from the numbers as written: /W, Tz, and the descriptor's band."""
+    s, x = float(_num(size)), float(_num(x0))
+    asc, desc = font.ascent / 1000.0, font.descent / 1000.0
+    yb = float(_num(page_h - top - asc * s))
+    natural = sum(font.widths[font.codes[ch]] for ch in text) * s / 1000.0
+    tz = float(_num(100.0 * (x1 - x0) / natural))
+    box = [x, page_h - (yb + asc * s), x + natural * tz / 100.0, page_h - (yb + desc * s)]
+    hexcodes = "".join(f"{font.codes[ch]:04x}" for ch in text)
+    ops = f"BT /T0 {_num(s)} Tf {_num(tz)} Tz 0 Tr 1 0 0 1 {_num(x)} {_num(yb)} Tm <{hexcodes}> Tj ET\n".encode("ascii")
+    return ops, box
+
+
+# set_g3 S13p/S13r: a line drawn as filled paths, no character code. Each glyph of the pinned
+# DejaVu Sans Mono, rasterised at OUTLINE_EM_PX px per em, becomes rectangles (runs of ink,
+# merged down the rows), set in the slot the line's Courier box gives each character and
+# scaled so that the font's band fits the Courier band.
+
+OUTLINE_EM_PX = 32
+_GLYPH_RUNS: dict[tuple[str, str], tuple[float, list[tuple[int, int, int, int]]]] = {}
+
+
+def _glyph_runs(fonts: FontSet, ch: str):
+    """(advance px, rectangles (x, y, w, h) in px, y up from the baseline) of one glyph."""
+    key = (str(fonts.paths["mono"]), ch)
+    if key not in _GLYPH_RUNS:
+        np, Image, ImageDraw = _require_deps()[:3]
+        pil = _font(fonts, "mono", OUTLINE_EM_PX)
+        left, top, right, bottom = pil.getbbox(ch, anchor="ls")
+        rects: list[tuple[int, int, int, int]] = []
+        if right > left and bottom > top:
+            im = Image.new("L", (right - left, bottom - top), 0)
+            ImageDraw.Draw(im).text((-left, -top), ch, font=pil, fill=255, anchor="ls")
+            ink = np.asarray(im) >= 128
+            open_runs: dict[tuple[int, int], int] = {}  # (c0, c1) -> first row
+            for r in range(ink.shape[0] + 1):
+                row = ink[r] if r < ink.shape[0] else np.zeros(ink.shape[1], bool)
+                runs, c = set(), 0
+                while c < row.size:
+                    if row[c]:
+                        c1 = c
+                        while c1 < row.size and row[c1]:
+                            c1 += 1
+                        runs.add((c, c1))
+                        c = c1
+                    else:
+                        c += 1
+                for run in [k for k in open_runs if k not in runs]:
+                    r0 = open_runs.pop(run)
+                    rects.append((left + run[0], -(top + r), run[1] - run[0], r - r0))
+                for run in runs:
+                    open_runs.setdefault(run, r)
+        _GLYPH_RUNS[key] = (pil.getlength(ch), sorted(rects))
+    return _GLYPH_RUNS[key]
+
+
+def _outlined_line(fonts: FontSet, text: str, x0: float, top: float, x1: float, size: float, page_h: float) -> bytes:
+    """The operators of one outlined line in the Courier box of ``_courier_line``."""
+    s = float(_num(size))
+    ascent_px, descent_px = _font(fonts, "mono", OUTLINE_EM_PX).getmetrics()
+    sy = (COURIER_ASCENT_EM + COURIER_DESCENT_EM) * s / (ascent_px + descent_px)
+    yb = float(_num(page_h - top - COURIER_ASCENT_EM * s))  # the Courier baseline
+    slot = (float(_num(x1)) - float(_num(x0))) / len(text)
+    out = []
+    for j, ch in enumerate(text):
+        adv_px, rects = _glyph_runs(fonts, ch)
+        if not rects:
+            continue
+        sx = slot / adv_px
+        out.append(f"q {_num(sx)} 0 0 {_num(sy)} {_num(float(_num(x0)) + j * slot)} "
+                   f"{_num(yb - COURIER_DESCENT_EM * s + descent_px * sy)} cm "
+                   + " ".join(f"{x} {y} {w} {h} re" for x, y, w, h in rects) + " f Q")
+    return ("0 g\n" + "\n".join(out) + "\n").encode("ascii")
+
+
+def _figure_image(fig: dict, st: Stream) -> PdfImage:
+    """set_g3 S13p, S13v, S13w: a figure at 150 dpi, never darker than grey 150 (no dark pixel):
+    a "photo" (smooth blobs on a mid-tone ground) or a "logo" (pale stripes); with a uniform
+    soft mask when ``alpha`` is given."""
+    np, Image = _require_deps()[:2]
+    x0, top, x1, bottom = fig["rect"]
+    bw, bh = max(1, round_half_up((x1 - x0) * 150 / 72.0)), max(1, round_half_up((bottom - top) * 150 / 72.0))
+    yy, xx = np.mgrid[0:bh, 0:bw]
+    if fig["style"] == "photo":
+        arr = np.full((bh, bw), float(st.randint(175, 215)))
+        for _ in range(5):
+            cx, cy = st.uniform(0, bw), st.uniform(0, bh)
+            r, amp = st.uniform(0.15, 0.5) * max(bw, bh), st.uniform(-35.0, 30.0)
+            arr = arr + amp * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * r * r))
+        arr = np.clip(np.floor(arr + 0.5), 150, 245)
+    else:
+        period, phase = st.randint(10, 16), st.randint(0, 9)
+        arr = np.where(((xx + yy + phase) % period) < 3, 224, 240)
+    im = Image.fromarray(arr.astype(np.uint8), "L")
+    smask = None
+    if fig.get("alpha") is not None:
+        level = round_half_up(fig["alpha"] * 255.0)
+        smask = PdfImage(zlib.compress(bytes([level]) * (bw * bh), 9), bw, bh, "DeviceGray", 8, "FlateDecode")
+    return PdfImage(zlib.compress(im.tobytes(), 9), bw, bh, "DeviceGray", 8, "FlateDecode", smask)
 
 
 def _strict(text: str) -> str:
@@ -3233,15 +3556,25 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
     by_key = {ln["_key"]: ln for ln in page.lines}
     text_items, layer_out, words, injected = [], [], [], []
     images = [it for it in sp.content if it[0] == "image"]
+    paths = [it for it in sp.content if it[0] == "raw"]  # set_g3 S13p/S13r: outlined lines, after the images
     before = spec.get("before_image", False)
     rects = []  # image placements in user space, as written (axis-aligned: b = c = 0)
-    for _, _i, m in images:
-        a, _b, _c, d, e, f = (float(_num(v)) for v in m)
+    painted = []  # what each opaque image paints: its placement within its clip (set_g3-B); none if masked
+    for it in images:
+        a, _b, _c, d, e, f = (float(_num(v)) for v in it[2])
         rects.append((e, f, e + a, f + d))
+        if sp.images[it[1]].smask is not None:
+            continue
+        r = rects[-1]
+        if len(it) > 3:  # a clip rectangle "x y w h re W n", as written
+            cx, cy, cw, ch = (float(_num(v)) for v in it[3])
+            r = (max(r[0], cx), max(r[1], cy), min(r[2], cx + cw), min(r[3], cy + ch))
+        if r[2] > r[0] and r[3] > r[1]:
+            painted.append(r)
 
-    def under_image(box):  # a text box (top-left frame) inside a placement drawn after it
+    def under_image(box):  # a text box (top-left frame) inside what an image drawn after it paints
         ux0, uy0, ux1, uy1 = box[0], mh - box[3], box[2], mh - box[1]
-        return any(r[0] <= ux0 and ux1 <= r[2] and r[1] <= uy0 and uy1 <= r[3] for r in rects)
+        return any(r[0] <= ux0 and ux1 <= r[2] and r[1] <= uy0 and uy1 <= r[3] for r in painted)
 
     for k, ll in enumerate(spec["lines"], start=1):
         tl = by_id[ids[ll["place"]]] if ll.get("place") else None
@@ -3274,13 +3607,18 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
                     v = [ids[x] for x in v]
                 detail[f] = v
             injected.append({"layer_line": lid, "type": err["type"], "detail": detail})
-    for ln in page.lines:  # set_g3 S13k/S13l: visible Type3 text, in no layer line
-        if ln.get("_t3"):
+    misread = 0
+    for ln in page.lines:  # set_g3 S13k/S13l: visible Type3 text; S13y/S13z: visible Type0 text; in no layer line
+        if ln.get("_t3") or ln.get("_t0"):
             if before:
-                raise ScanGenError("Type3 text is not drawn before an image")
-            text_items.append((ln["_t3"], 0, len(ln["text"]), ln["box"], False, None, True))
+                raise ScanGenError("Type3 or Type0 text is not drawn before an image")
+            text_items.append((ln.get("_t3") or ln.get("_t0"), 0, len(ln["text"]), ln["box"], False, None, True))
+            if ln.get("_t0"):
+                misread += sum(type0_decoded(sp.type0, ch) != ch for ch in ln["text"])
+    if paths and before:
+        raise ScanGenError("outlined lines are not drawn before an image")
     content = ([("raw", t[0]) for t in text_items if invisible or not t[4]] + images if before else
-               images + [("raw", t[0]) for t in text_items if invisible or not t[4]])
+               images + paths + [("raw", t[0]) for t in text_items if invisible or not t[4]])
     sp.content, sp.uses_courier = content, True
     # rule inputs, from the numbers as written (P-S4.25 recomputes them from the file)
     shown = sum(t[2] for t in text_items)
@@ -3298,6 +3636,8 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
         "quality": q, "error_model": spec["error_model"], "layer_lines": layer_out, "injected_errors": injected,
         "layer_cer_design": q6(cer) if cer is not None else None,
     }
+    if spec.get("outlined"):  # set_g3-B: the lines drawn as filled paths, whose mode-3 copy is the text
+        truth["text_layer"]["outlined_lines"] = [ids[k] for k in spec["outlined"]]
     truth["rule_inputs"] = {"mode3_char_share": q6(hidden3 / shown) if shown else None,
                             "max_image_cover": q6(cover), "layer_occluded": occluded}
     # set_g3 case (iii): a character is covered when its box (its line's box cut into equal
@@ -3306,6 +3646,26 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
                   if under_image([t[3][0] + j * t[5], t[3][1], t[3][0] + (j + 1) * t[5], t[3][3]]))
     if spec.get("covered_key"):
         truth["rule_inputs"]["covered_char_share"] = q6(covered / shown) if shown else None
+    # set_g3-B: a mode-3 code lies on an image when its box (equal advances) lies inside the union of
+    # the image placements as written (unit squares under cm, clips and masks not read), any z-order
+    on_image = sum(1 for t in text_items if t[1] == 3 for j in range(t[2])
+                   if _inside_union((t[3][0] + j * t[5], mh - t[3][3], t[3][0] + (j + 1) * t[5], mh - t[3][1]), rects))
+    sp.invisible = (on_image, hidden3)
+    if spec.get("clip_clear"):  # S13v: the clip meets no text box
+        clips = [(float(_num(it[3][0])), float(_num(it[3][1])), float(_num(it[3][0])) + float(_num(it[3][2])),
+                  float(_num(it[3][1])) + float(_num(it[3][3]))) for it in images if len(it) > 3]
+        for t in text_items:
+            u = (t[3][0], mh - t[3][3], t[3][2], mh - t[3][1])
+            if any(min(u[2], c[2]) > max(u[0], c[0]) and min(u[3], c[3]) > max(u[1], c[1]) for c in clips):
+                raise ScanGenError(f"the clip meets a text box: {t[3]}")
+    placed = sum(1 for t in text_items if t[5] is not None for j in range(t[2])
+                 if _inside_union((t[3][0] + j * t[5], mh - t[3][3], t[3][0] + (j + 1) * t[5], mh - t[3][1]), rects))
+    for key, value in (("covered_range", covered), ("mode3_range", hidden3), ("placed_range", placed)):
+        if spec.get(key):  # set_g3 stage 8: the realised share lies in the recipe's range, else refused
+            lo, hi = spec[key]
+            share = value / shown
+            if not lo <= share <= hi:
+                raise ScanGenError(f"{key[:-6]} share {share:.6f} outside [{lo}, {hi}]")
     ov = spec.get("overlay")
     if ov and ov["hidden"] != (covered if before else hidden3):
         raise ScanGenError(f"the overlay was sized for {ov['hidden']} hidden characters; the file holds "
@@ -3322,6 +3682,8 @@ def _attach_layer(sp: ScanPage, page: DesignPage, ids: dict[str, str], *, invisi
         truth["rule_inputs"]["undecodable_char_share"] = q6(share)
     elif unmapped:
         raise ScanGenError("Type3 text on a page that does not declare its undecodable share")
+    if sp.type0 is not None:  # set_g3-B, N96: codes whose decoded value differs from the character drawn
+        truth["rule_inputs"]["misread_char_share"] = q6(misread / shown)
     # route_reference, extended by set_g3-A: fixed per recipe on case (iv) pages
     truth["route_reference"] = spec.get("route") or ("perceive" if is_scan and not faithful else "native")
 
@@ -3336,6 +3698,9 @@ def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, i
     mw, mh = page.w_pt, page.h_pt
     t3 = [ln for ln in page.lines if ln.get("_type3")]
     font3 = type3_font(page.fonts, "".join(ln["text"] for ln in t3), page.layer["type3_prefix"]) if t3 else None
+    t0 = [ln for ln in page.lines if ln.get("_type0")]
+    font0 = type0_font(page.fonts, "".join(ln["text"] for ln in t0), page.layer["type0_codes"]) if t0 else None
+    outlined: list[bytes] = []
     for ln in page.lines:
         x, y = ln["_origin"]
         size = ln["font"]["size_pt"]
@@ -3345,9 +3710,21 @@ def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, i
                 raise ScanGenError(f"a Type3 line runs into the margin: {box}")
             ln["box"], ln["angle"], ln["_t3"] = box, 0.0, ops
             continue
+        if ln.get("_type0"):  # set_g3 S13y/S13z: the pinned mono font, embedded, in a Type0 font
+            ops, box = _type0_line(font0, ln["text"], x, y, x + page.text_width(ln["text"], _family_key(ln["font"]), size),
+                                   size, mh)
+            if box[2] > mw - page.margin / 2.0:
+                raise ScanGenError(f"a Type0 line runs into the margin: {box}")
+            ln["box"], ln["angle"], ln["_t0"] = box, 0.0, ops
+            ln["font"] = {"family": FAMILY_NAMES["mono"], "size_pt": size, "weight": "regular"}
+            continue
         w = page.text_width(ln["text"], _family_key(ln["font"]), size)
         _ops, box, _adv = _courier_line(ln["text"], x, y, x + w, size, mh, 0)
         ln["box"], ln["angle"], ln["_courier"] = box, 0.0, (x, y, x + w, size)
+        if ln.get("_outlined"):  # set_g3 S13p/S13r: filled paths in the Courier box, no character code
+            outlined.append(_outlined_line(page.fonts, ln["text"], x, y, x + w, size, mh))
+            ln["font"] = {"family": FAMILY_NAMES["mono"], "size_pt": size, "weight": "regular"}
+            continue
         ln["font"] = {"family": "Courier", "size_pt": size, "weight": "regular"}
     I = _mat(1, 0, 0, 0, 1, 0)
     images, content, dpi, raster, P, steps = [], [], None, (mw, mh), I, []
@@ -3381,13 +3758,26 @@ def _native_page(page: DesignPage, *, doc_key: str, seed: int, file_page: int, i
         raster = (bw, bh)
         P = _mat(bw / (x1 - x0), 0, -x0 * bw / (x1 - x0), 0, bh / (bottom - top), -top * bh / (bottom - top))
         steps = [{"step": "encoding", "format": "flate", "bits": 8}]
+    elif page.layer.get("images"):  # set_g3 S13p, S13v, S13w: figures, not a page raster
+        for k, fig in enumerate(page.layer["images"]):
+            x0, top, x1, bottom = fig["rect"]
+            images.append(_figure_image(fig, Stream(seed, f"content:{doc_key}:figure{k}:{page.tag}")))
+            m = (x1 - x0, 0, 0, bottom - top, x0, mh - bottom)
+            if fig.get("clip"):
+                cx0, ctop, cx1, cbottom = fig["clip"]
+                content.append(("image", k, m, (cx0, mh - cbottom, cx1 - cx0, cbottom - ctop)))
+            else:
+                content.append(("image", k, m))
+        steps = [{"step": "encoding", "format": "flate", "bits": 8}]
+    if outlined:  # after the images, so that a figure lies under the outlined text
+        content.append(("raw", b"".join(outlined)))
     truth = _page_truth(page, file_page=file_page, D=I, UC=I, P=P, raster=raster, mediabox=(mw, mh), crop=None,
                         rotate=0, display=(mw, mh), dpi=dpi, k_raster=0, k_pixels=0, content_rotation=0,
                         angle_offset=0.0, degradations=steps, ids=ids, ops=[], stored=None)
     truth["storage"] = "upright"
-    if not images:  # b': no stored image at all
+    if not images or page.layer.get("images"):  # b': no stored image; S13p, S13v, S13w: figures, no page raster
         truth.update(scan_dpi=None, raster_px=None, affine_design_to_scanpx=None, content_rotation_raster=None)
-    return ScanPage(images, (mw, mh), 0, None, truth, content, type3=font3)
+    return ScanPage(images, (mw, mh), 0, None, truth, content, type3=font3, type0=font0)
 
 
 def _r17_page(b: DocBuilder, *, layer: dict | None, recipes: Sequence[str] = ("R17",), stamp: bool = False,
@@ -3518,10 +3908,12 @@ def _overlay_counts(st: Stream, v: int, hi: int = OVERLAY_LEGEND[1]) -> list[int
     return [first] + fixed + [rest - first]
 
 
-def _overlay_lines(b: DocBuilder, page: DesignPage, hidden: int, target: float) -> list[dict]:
+def _overlay_lines(b: DocBuilder, page: DesignPage, hidden: int, target: float,
+                   share: tuple[float, float] = S13F_SHARE) -> list[dict]:
     """S13f's visible lines, drawn by the PDF over the image: ``v`` characters in
-    all, so that hidden / (hidden + v) is the target, nudged into S13F_SHARE."""
-    lo, hi = S13F_SHARE
+    all, so that hidden / (hidden + v) is the target, nudged into ``share`` (S13F_SHARE;
+    S13s's narrower range)."""
+    lo, hi = share
     v = round(hidden * (1.0 - target) / target)
     while v > 0 and hidden / (hidden + v) < lo:
         v -= 1
@@ -3602,10 +3994,10 @@ def doc_s13f(b: DocBuilder) -> None:
     page.layer = {"quality": "poor", "mode": 3, "overlay": {"target": target}}
 
 
-def _sized_body(b: DocBuilder, page: DesignPage, st: Stream) -> float:
-    """S13f, S13i: a target share drawn in S13F_SHARE, and a title and body whose
-    length lets 1 to 4 visible lines (OVERLAY_V characters) reach it."""
-    target = q6(st.uniform(*S13F_SHARE))
+def _sized_body(b: DocBuilder, page: DesignPage, st: Stream, share: tuple[float, float] = S13F_SHARE) -> float:
+    """S13f, S13i: a target share drawn in ``share`` (S13F_SHARE; S13s's narrower range), and
+    a title and body whose length lets 1 to 4 visible lines (OVERLAY_V characters) reach it."""
+    target = q6(st.uniform(*share))
     k = (1.0 - target) / target
     v_goal = st.uniform(max(OVERLAY_V[0], S13F_HIDDEN[0] * k), min(OVERLAY_V[1], S13F_HIDDEN[1] * k))
     h_goal = v_goal / k
@@ -3779,9 +4171,17 @@ def doc_s13k(b: DocBuilder) -> None:
     are shown in a Type3 bitmap font (glyph names /1, /2, ..., no /ToUnicode)
     until the drawn share is reached; the title, the page number and the label
     stay in Courier. undecodable_char_share in [0.25, 1.0]."""
+    _s13k_page(b, "S13k", S13K_SHARE, "r17k")
+
+
+def _s13k_page(b: DocBuilder, name: str, share: tuple[float, float], purpose: str, font: str = "type3",
+               route: str = "perceive") -> DesignPage:
+    """S13k's page with its share range (S13t: a narrower one), stream and fixed route; ``font``
+    "type3", or "unicode" / "gid" for S13y / S13z's Type0 font. Closed range. A body line that
+    would carry the share past its upper end is skipped (never with S13k's, which ends at 1.0)."""
     page = b.new_page(recipes=("R17",))
-    st = b.st(f"r17k:{page.tag}")
-    target = q6(st.uniform(*S13K_SHARE))
+    st = b.st(f"{purpose}:{page.tag}")
+    target = q6(st.uniform(*share))
     page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
     page.y += 26.0
     body = _body_paragraphs(page, st, b.lang, n_par=4)
@@ -3790,16 +4190,24 @@ def doc_s13k(b: DocBuilder) -> None:
               size=BAND_SIZE, role="footer")
     total = sum(len(ln["text"]) for ln in page.lines) + len(LABEL_TEXT)  # the label comes at finalize
     n3 = 0
+    lo, hi = share
     for ln in body:
         if n3 / total >= target:
             break
-        ln["_type3"] = True
+        if (n3 + len(ln["text"])) / total > hi:
+            continue
+        ln["_type3" if font == "type3" else "_type0"] = True
         n3 += len(ln["text"])
-    lo, hi = S13K_SHARE
     if not lo <= n3 / total <= hi:
-        raise ScanGenError(f"S13k: share {n3 / total:.6f} with {n3} of {total} characters in Type3")
-    page.layer = {"quality": "native", "mode": 0, "native": True, "type3_prefix": "",
-                  "undecodable": (lo, hi, True), "route": "perceive"}
+        raise ScanGenError(f"{name}: share {n3 / total:.6f} with {n3} of {total} characters in "
+                           f"{'Type3' if font == 'type3' else 'Type0'}")
+    if font == "type3":
+        page.layer = {"quality": "native", "mode": 0, "native": True, "type3_prefix": "",
+                      "undecodable": (lo, hi, True), "route": route}
+    else:
+        page.layer = {"quality": "native", "mode": 0, "native": True, "type0_codes": font,
+                      "undecodable": (lo, hi, True), "route": route}
+    return page
 
 
 def doc_s13l(b: DocBuilder) -> None:
@@ -3808,10 +4216,15 @@ def doc_s13l(b: DocBuilder) -> None:
     (glyph names /s1, /s2, ..., no /ToUnicode). Rows are added, the last one
     trimmed, until the drawn share is reached. undecodable_char_share in
     [0.005, 0.25)."""
+    _s13l_page(b, "S13l", S13L_SHARE, "r17l")
+
+
+def _s13l_page(b: DocBuilder, name: str, share_range: tuple[float, float], purpose: str) -> None:
+    """S13l's page with its half-open share range (S13u: a narrower one) and stream."""
     page = b.new_page(recipes=("R17",))
-    st = b.st(f"r17l:{page.tag}")
-    target = q6(st.uniform(*S13L_SHARE))
-    lo, hi = S13L_SHARE
+    st = b.st(f"{purpose}:{page.tag}")
+    target = q6(st.uniform(*share_range))
+    lo, hi = share_range
     page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
     page.y += 26.0
     _body_paragraphs(page, st, b.lang, n_par=1, per=(2, 3))
@@ -3840,9 +4253,276 @@ def doc_s13l(b: DocBuilder) -> None:
         if reached:
             break
     if not lo <= share(n) < hi:
-        raise ScanGenError(f"S13l: share {share(n):.6f} with {n} symbol codes and {courier} in Courier")
+        raise ScanGenError(f"{name}: share {share(n):.6f} with {n} symbol codes and {courier} in Courier")
     page.layer = {"quality": "native", "mode": 0, "native": True, "type3_prefix": "s",
                   "undecodable": (lo, hi, False), "route": "native"}
+
+
+# -- set_g3 stage 8 (GC53; reviewer N91, N93-N96): the text-layer route's calibration pages -----
+# Calibration split only. S13m, S13n, S13o and S13q cut a poor mode-3 scan into several images
+# (images_cover, R3); S13p and S13r draw a share of a native page's lines as filled paths with an
+# exact mode-3 copy (S13p over figures, S13r over a full-page background: apart, N98); S13s, S13t
+# and S13u narrow S13f, S13k and S13l near their thresholds; S13v, S13w and S13x clip or mask an
+# image drawn after the text; S13y and S13z show text in a Type0 font. Shares and covers are drawn,
+# realised from below and checked (ScanGenError), as for S13f-S13l.
+
+S13M_STRIPS = (2, 16)  # strips per layout
+S13M_GRID = (2, 4)  # rows and columns of a grid
+S13N_PIECES = (2, 4)
+S13N_BAND = (0.02, 0.2)  # how far a piece runs into the next one, as a share of a piece's length
+S13O_LOW = (0.12, 0.2, "[]")  # images_cover: the overlap with S13p's middle band (N93), seeds % 8 < 4
+S13O_HIGH = (0.2, 0.5, "(]")  # the other four seeds
+S13O_STRIPS = (2, 4)
+S13P_SHARE = (0.6, 0.9)  # closed: the outlined lines' mode-3 copy over all codes
+S13P_BANDS = ((0.02, 0.119, "[)"), (0.12, 0.2, "[]"), (0.2, 0.5, "(]"))  # by seed % 10: 0-2, 3-6, 7-9
+S13P_EDGE = (2, 6)  # seed % 10: one figure crosses a page edge (clipped by the page box)
+S13P_FIGURES = (1, 4)
+S13P_GAP = 6.0  # between figures, pt
+S13P_DRAWS = 20
+FIGURE_STYLES = ("photo", "logo")
+S13Q_SCALE = (0.95, 1.0)
+S13Q_OVER_X = (0.3, 0.6)  # the overflow past a vertical page edge, in scan margins
+S13Q_OVER_Y = (0.25, 0.35)  # past a horizontal edge
+S13Q_STRIPS = (2, 4)
+S13S_SHARE = (0.5, 0.6)  # closed
+S13T_SHARE = (0.25, 0.46)  # closed
+S13U_SHARE = (0.20, 0.24)  # half-open: [0.20, 0.24)
+S13V_COVER = (0.6, 0.9, "[]")
+S13V_PLACED = (0.5, 1.0)  # closed: the characters inside the placement box (clip not read)
+S13W_ALPHA = (0.1, 0.4)
+S13X_INSET = (0.2, 0.6)  # the clip's inset from the placement, in scan margins
+S13Y_SHARE = (0.5, 1.0)  # closed
+S13Z_SHARE = (0.25, 1.0)  # closed (S13k's)
+
+
+def _in_band(v: float, band: tuple[float, float, str]) -> bool:
+    lo, hi, kind = band
+    return (lo <= v if kind[0] == "[" else lo < v) and (v <= hi if kind[1] == "]" else v < hi)
+
+
+def doc_s13m(b: DocBuilder) -> None:
+    """S13m (GC53), must route: S13b's poor mode-3 scan cut into tiles, each its own image:
+    horizontal strips (seed % 3 == 0), vertical strips (1) or a grid (2). images_cover 1.0;
+    max_image_cover about 1/k."""
+    page = _r17_page(b, layer={"quality": "poor", "mode": 3})
+    st = b.st("r17m:cut")
+    layout = b.seed % 3
+    if layout == 0:
+        page.cut = {"kind": "grid", "rows": st.randint(*S13M_STRIPS), "cols": 1}
+    elif layout == 1:
+        page.cut = {"kind": "grid", "rows": 1, "cols": st.randint(*S13M_STRIPS)}
+    else:
+        page.cut = {"kind": "grid", "rows": st.randint(*S13M_GRID), "cols": st.randint(*S13M_GRID)}
+
+
+def doc_s13n(b: DocBuilder) -> None:
+    """S13n (GC53), must route: the scan in 2 to 4 overlapping pieces, stacked (even seeds) or side
+    by side (odd seeds), each but the last running 2-20 % of a piece into the next; identical
+    pixels overlap. images_cover 1.0; the single covers sum above 1."""
+    page = _r17_page(b, layer={"quality": "poor", "mode": 3})
+    st = b.st("r17n:cut")
+    page.cut = {"kind": "overlap", "axis": "h" if b.seed % 2 == 0 else "v", "n": st.randint(*S13N_PIECES),
+                "band": q6(st.uniform(*S13N_BAND[:2]))}
+
+
+def doc_s13o(b: DocBuilder) -> None:
+    """S13o (GC53, N93), must route: S13h's placed scan cut into 2 to 4 horizontal strips; the cover
+    drawn in [0.12, 0.2] (seed % 8 < 4) or (0.2, 0.5]; max_image_cover = cover / strips."""
+    band = S13O_LOW if b.seed % 8 < 4 else S13O_HIGH
+    st = b.st("r17o:geometry")
+    design, page_pt, s = _placed_geometry(b, st, band[:2])
+    page = _r17_page(b, layer={"quality": "poor", "mode": 3, "cover_range": band},
+                     size=None if design == A4_PT else design)
+    page.placement = {"page_pt": page_pt, "scale": s}
+    page.cut = {"kind": "grid", "rows": st.randint(*S13O_STRIPS), "cols": 1}
+
+
+def doc_s13q(b: DocBuilder) -> None:
+    """S13q (GC53), must route: the scan scaled by [0.95, 1.0] and offset past one vertical and one
+    horizontal page edge (by seed % 4) by part of its margin, a gap on the opposite sides, in 2 to 4
+    horizontal strips; every truth box stays on the page. images_cover after clipping by the page."""
+    page = _r17_page(b, layer={"quality": "poor", "mode": 3})
+    st = b.st("r17q:geometry")
+    s = st.uniform(*S13Q_SCALE)
+    w, h = page.w_pt, page.h_pt
+    ox = st.uniform(*S13Q_OVER_X) * s * page.margin
+    oy = st.uniform(*S13Q_OVER_Y) * s * page.margin
+    right, bottom = b.seed % 2 == 0, (b.seed // 2) % 2 == 0
+    x = w - s * w + ox if right else -ox
+    y = -oy if bottom else h - s * h + oy
+    page.placement = {"page_pt": (w, h), "scale": s, "at": (x, y)}
+    page.cut = {"kind": "grid", "rows": st.randint(*S13Q_STRIPS), "cols": 1}
+
+
+def _outlined_page(b: DocBuilder, purpose: str) -> tuple[DesignPage, list[str]]:
+    """S13p, S13r: a title and four paragraphs; body lines from the top are drawn as filled paths
+    until the share of codes in their exact mode-3 copy reaches a target drawn in S13P_SHARE
+    (closed); a line that would pass its upper end is skipped. The label comes at finalize."""
+    page = b.new_page(recipes=("R17",))
+    st = b.st(f"{purpose}:{page.tag}")
+    target = q6(st.uniform(*S13P_SHARE))
+    page.text(page.margin, page.y, b.fields.title, family="sans_bold", size=13.0, role="title")
+    page.y += 26.0
+    body = _body_paragraphs(page, st, b.lang, n_par=4)
+    total = sum(len(ln["text"]) for ln in page.lines) + len(LABEL_TEXT)
+    lo, hi = S13P_SHARE
+    n, keys = 0, []
+    for ln in body:
+        if n / total >= target:
+            break
+        if (n + len(ln["text"])) / total > hi:
+            continue
+        ln["_outlined"] = True
+        keys.append(ln["_key"])
+        n += len(ln["text"])
+    if not lo <= n / total <= hi:
+        raise ScanGenError(f"{purpose}: share {n / total:.6f} with {n} of {total} characters outlined")
+    return page, keys
+
+
+def _figures(page: DesignPage, st: Stream, band: tuple[float, float, str], edge: bool) -> list[dict]:
+    """S13p: 1 to 4 figures that do not overlap, whose area on the page is a cover drawn in ``band``;
+    with ``edge``, the first one crosses the right or the bottom page edge (60-80 % of it on the page).
+    A draw whose figures find no room is drawn again (at most S13P_DRAWS times), from the same stream."""
+    w, h = page.w_pt, page.h_pt
+    for _ in range(S13P_DRAWS):
+        target = st.uniform(band[0], band[1])
+        n = st.randint(*S13P_FIGURES)
+        weights = [st.uniform(0.5, 1.5) for _ in range(n)]
+        figs: list[dict] = []
+        for k in range(n):
+            area = target * w * h * weights[k] / sum(weights)
+            frac = st.uniform(0.6, 0.8) if edge and k == 0 else 1.0
+            side = st.choice(("right", "bottom")) if edge and k == 0 else None
+            ratio = st.uniform(0.6, 1.6)
+            fw = min(math.sqrt(area / frac * ratio), 0.9 * w)
+            fh = area / frac / fw
+            if fh > 0.9 * h:
+                break
+            for _ in range(400):
+                if side == "right":
+                    x0, top = w - frac * fw, st.uniform(0.0, h - fh)
+                elif side == "bottom":
+                    x0, top = st.uniform(0.0, w - fw), h - frac * fh
+                else:
+                    x0, top = st.uniform(0.0, w - fw), st.uniform(0.0, h - fh)
+                r = (x0, top, x0 + fw, top + fh)
+                if all(r[2] + S13P_GAP <= g["rect"][0] or g["rect"][2] + S13P_GAP <= r[0]
+                       or r[3] + S13P_GAP <= g["rect"][1] or g["rect"][3] + S13P_GAP <= r[1] for g in figs):
+                    break
+            else:
+                break
+            figs.append({"rect": tuple(float(_num(v)) for v in r), "style": st.choice(FIGURE_STYLES)})
+        if len(figs) == n:
+            return figs
+    raise ScanGenError(f"S13p: no room for the figures in {S13P_DRAWS} draws")
+
+
+def doc_s13p(b: DocBuilder) -> None:
+    """S13p (GC53, N93), native: a share of the body lines, drawn in [0.6, 0.9], is drawn as filled
+    paths (no character code) with an exact mode-3 copy over them; 1 to 4 figures under the text,
+    images_cover drawn by seed % 10 in [0.02, 0.119) (0-2), [0.12, 0.2] (3-6) or (0.2, 0.5] (7-9);
+    on seed % 10 in S13P_EDGE a figure crosses a page edge. A page whose copy lies wholly on the
+    figures is apart (N98, G3_APART): seed 5007."""
+    page, keys = _outlined_page(b, "r17p")
+    st = b.st(f"r17p:figures:{page.tag}")
+    band = S13P_BANDS[0 if b.seed % 10 < 3 else 1 if b.seed % 10 < 7 else 2]
+    figs = _figures(page, st, band, b.seed % 10 in S13P_EDGE)
+    page.layer = {"quality": "native", "mode": 0, "native": True, "images": figs, "outlined": keys,
+                  "mode3_range": S13P_SHARE, "cover_range": band}
+
+
+def doc_s13r(b: DocBuilder) -> None:
+    """S13r (N93), native, APART (N98): S13p's outlined lines and their exact mode-3 copy over a pale
+    full-page background (S13cp's pattern), so the copy lies wholly on an image
+    (invisible_on_image_share 1.0). Its route inputs equal a scan's; no key separates them. The
+    page is reported beside its reference and never used in a fit class (set_g3.json: "fit": "apart")."""
+    page, keys = _outlined_page(b, "r17r")
+    page.layer = {"quality": "native", "mode": 0, "native": True, "background": True, "outlined": keys,
+                  "mode3_range": S13P_SHARE}
+
+
+def doc_s13s(b: DocBuilder) -> None:
+    """S13s (N94), must route: S13f with its mode-3 share drawn in [0.5, 0.6]."""
+    page = b.new_page(recipes=("R17",))
+    st = b.st(f"r17s:{page.tag}")
+    target = _sized_body(b, page, st, S13S_SHARE)
+    page.layer = {"quality": "poor", "mode": 3, "overlay": {"target": target, "share": S13S_SHARE},
+                  "mode3_range": S13S_SHARE}
+
+
+def doc_s13t(b: DocBuilder) -> None:
+    """S13t (N95), must route (fixed, as S13k): S13k with its undecodable share in [0.25, 0.46]. Boundary
+    (N103): drawn around tau3 = 0.25, it tests the code at that boundary and is no evidence for the value."""
+    _s13k_page(b, "S13t", S13T_SHARE, "r17t")
+
+
+def doc_s13u(b: DocBuilder) -> None:
+    """S13u (N95), must not route (fixed, as S13l): S13l with its undecodable share in [0.20, 0.24). Boundary
+    (N103), as S13t."""
+    _s13l_page(b, "S13u", S13U_SHARE, "r17u")
+
+
+def _over_text_page(b: DocBuilder, purpose: str, *, clip: bool, alpha: bool) -> None:
+    """S13v, S13w: a native Courier page and one figure drawn after the text, the page's full width,
+    its height a cover drawn in [0.6, 0.9], placed so that its box holds at least half of the
+    characters; S13v clips it to the left margin, clear of every line; S13w gives it a uniform
+    soft mask. covered_char_share 0: the text stays visible."""
+    page = _r17_page(b, layer=None)
+    st = b.st(f"{purpose}:{page.tag}")
+    c = st.uniform(*S13V_COVER[:2])
+    w, h = page.w_pt, page.h_pt
+    fh = c * h
+    top = float(_num((h - fh) * st.uniform(0.3, 0.7)))
+    bottom = float(_num(top + fh))
+    fig = {"rect": (0.0, top, float(_num(w)), bottom), "style": st.choice(FIGURE_STYLES)}
+    if clip:
+        fig["clip"] = (4.0, top, float(_num(page.margin - 8.0)), bottom)
+    if alpha:
+        fig["alpha"] = q6(st.uniform(*S13W_ALPHA))
+    page.layer = {"quality": "native", "mode": 0, "native": True, "before_image": True, "covered_key": True,
+                  "images": [fig], "cover_range": S13V_COVER, "placed_range": S13V_PLACED,
+                  "covered_range": (0.0, 0.0), "clip_clear": clip}
+
+
+def doc_s13v(b: DocBuilder) -> None:
+    """S13v (N91), native: a figure drawn after the text over at least half of the characters,
+    clipped (re W n) to the left margin, clear of every line. images_cover (the placement box) in
+    [0.6, 0.9]; covered_char_share (clip-aware) 0."""
+    _over_text_page(b, "r17v", clip=True, alpha=False)
+
+
+def doc_s13w(b: DocBuilder) -> None:
+    """S13w (N91), native: a figure drawn after the text over at least half of the characters, with
+    a uniform soft mask (alpha in [0.1, 0.4]). images_cover in [0.6, 0.9]; covered_char_share 0."""
+    _over_text_page(b, "r17w", clip=False, alpha=True)
+
+
+def doc_s13x(b: DocBuilder) -> None:
+    """S13x (N91), must route: S13i (a poor mode-0 layer drawn before a placed scan, visible lines in
+    the border) whose placement is clipped, inset by 0.2-0.6 of the scan's margin: the clip still
+    holds every layer character. covered_char_share (clip-aware) in [0.5, 0.98]; cover in [0.6, 0.99]."""
+    design, page_pt, s = _placed_geometry(b, b.st("r17x:geometry"), S13I_COVER, OVERLAY_BORDER + 2.0)
+    page = b.new_page(recipes=("R17",), size=None if design == A4_PT else design)
+    st = b.st(f"r17x:{page.tag}")
+    page.placement = {"page_pt": page_pt, "scale": s, "clip_inset": st.uniform(*S13X_INSET) * s * page.margin}
+    target = _sized_body(b, page, st)
+    page.layer = {"quality": "poor", "mode": 0, "before_image": True, "overlay": {"target": target},
+                  "covered_key": True, "covered_range": S13F_SHARE}
+
+
+def doc_s13y(b: DocBuilder) -> None:
+    """S13y (N96), native (fixed): S13k's page with the body shown in a Type0 font (Identity-H,
+    DejaVu Sans Mono as FontFile2) whose codes are Unicode values, with no ToUnicode; share in
+    [0.5, 1.0]. misread_char_share 0: pypdf reads the codes as UTF-16BE."""
+    _s13k_page(b, "S13y", S13Y_SHARE, "r17y", font="unicode", route="native")
+
+
+def doc_s13z(b: DocBuilder) -> None:
+    """S13z (N96), must route (fixed): the same font with glyph-id codes (CIDToGIDMap /Identity) and
+    an empty ToUnicode; share in [0.25, 1.0]. misread_char_share: the codes whose UTF-16BE reading
+    differs from the character drawn."""
+    _s13k_page(b, "S13z", S13Z_SHARE, "r17z", font="gid", route="perceive")
 
 
 # ------------------------------------------------------------------- registry
@@ -3908,7 +4588,11 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
     _r("S13k", doc_s13k, ("R17",), "office", 1),
     _r("S13l", doc_s13l, ("R17",), "office", 1),
     _r("S17", doc_s17, ("R02", "R20"), "office", 2),
-] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
+    # set_g3 stage 8 (GC53; reviewer N91, N93-N96): calibration only
+] + [_r(n, f, ("R17",), "office", 1) for n, f in
+     (("S13m", doc_s13m), ("S13n", doc_s13n), ("S13o", doc_s13o), ("S13p", doc_s13p), ("S13q", doc_s13q),
+      ("S13r", doc_s13r), ("S13s", doc_s13s), ("S13t", doc_s13t), ("S13u", doc_s13u), ("S13v", doc_s13v),
+      ("S13w", doc_s13w), ("S13x", doc_s13x), ("S13y", doc_s13y), ("S13z", doc_s13z))] + [_r(f"{d}r", None, (), p, n, "rot90key", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6), ("S12", "office", 6))]
   + [_r(f"{d}s", None, (), p, n, "sideways90", d) for d, p, n in
      (("S01", "clean", 3), ("S05", "office", 6), ("S08", "fax", 3), ("S09", "office", 6))]
@@ -3917,6 +4601,8 @@ SCAN_RECIPES: dict[str, Recipe] = dict([
      (("r180", "rot180key"), ("r270", "rot270key"), ("crop", "cropinset"))])
 
 G3_RECIPES = ("S13f", "S13g", "S13h", "S13i", "S13j", "S13k", "S13l", "S17", "S01r180", "S01r270", "S01crop")  # set_g3's documents, added stage by stage
+G3_RECIPES += ("S13m", "S13n", "S13o", "S13p", "S13q", "S13r", "S13s", "S13t", "S13u", "S13v", "S13w", "S13x", "S13y",
+               "S13z")  # stage 8 (GC53; reviewer N91, N93-N96)
 
 
 # ------------------------------------------------------------------- generate
@@ -3984,6 +4670,59 @@ def split_of(recipe: str, preset: str, seed: int) -> str | None:
     return _split_index().get((recipe, preset, seed))
 
 
+_G3_KEYS: set[tuple[str, str, int]] | None = None
+
+
+def in_set_g3(recipe: str, preset: str, seed: int) -> bool:
+    """True for a document the committed set_g3.json lists: only its pages carry ``images_cover``
+    (amendment set_g3-B, scope B: G2's and G4's truth bytes do not move)."""
+    global _G3_KEYS
+    if _G3_KEYS is None:
+        path = GROUND_TRUTH_DIR / "set_g3.json"
+        _G3_KEYS = ({(d["recipe"], d["preset"], d["seed"]) for d in load_set(path)["documents"]}
+                    if path.is_file() else set())
+    return (recipe, preset, seed) in _G3_KEYS
+
+
+def _union_area(boxes: list[tuple[float, float, float, float]]) -> float:
+    """The exact area of a union of axis-aligned boxes: each cell of the compressed grid once."""
+    if not boxes:
+        return 0.0
+    xs = sorted({v for b in boxes for v in (b[0], b[2])})
+    ys = sorted({v for b in boxes for v in (b[1], b[3])})
+    area = 0.0
+    for i in range(len(xs) - 1):
+        cx = (xs[i] + xs[i + 1]) / 2.0
+        col = [b for b in boxes if b[0] <= cx <= b[2]]
+        for j in range(len(ys) - 1):
+            cy = (ys[j] + ys[j + 1]) / 2.0
+            if any(b[1] <= cy <= b[3] for b in col):
+                area += (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j])
+    return area
+
+
+def images_cover(sp: ScanPage) -> float:
+    """``images_cover`` (R-1, ruled; amendment set_g3-B): the share of the page box F = CropBox
+    ∩ MediaBox that the union of the page's image placements covers. Each placement is the
+    axis-aligned box of its unit square under its cm as written, clipped to F; overlaps count
+    once; clip paths and soft masks are not read. q6, never above 1."""
+    mw, mh = (float(_num(v)) for v in sp.mediabox)
+    frame = (0.0, 0.0, mw, mh)
+    if sp.cropbox is not None:
+        c = [float(_num(v)) for v in sp.cropbox]
+        frame = (max(0.0, c[0]), max(0.0, c[1]), min(mw, c[2]), min(mh, c[3]))
+    boxes = []
+    for it in sp.content:
+        if it[0] != "image":
+            continue
+        a, b, c, d, e, f = (float(_num(v)) for v in it[2])
+        xs, ys = (e, e + a, e + c, e + a + c), (f, f + b, f + d, f + b + d)
+        box = (max(min(xs), frame[0]), max(min(ys), frame[1]), min(max(xs), frame[2]), min(max(ys), frame[3]))
+        if box[2] > box[0] and box[3] > box[1]:
+            boxes.append(box)
+    return q6(min(1.0, _union_area(boxes) / ((frame[2] - frame[0]) * (frame[3] - frame[1]))))
+
+
 _DOC_ID = re.compile(r"^syn_(?P<recipe>[A-Za-z0-9]+)_(?P<preset>[a-z0-9_]+)_s(?P<seed>[0-9]+)$")
 _TWIN_SUFFIX = {"rot90key": "r", "sideways90": "s", "rot180key": "r180", "rot270key": "r270", "cropinset": "crop"}
 
@@ -4049,6 +4788,15 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet,
             _attach_layer(sp, page, ids, invisible=invisible_layer)
         sp.truth["design_page"] = di + 1
         scans.append(sp)
+    for page, sp in zip((b.pages[di] for di in b.file_order()), scans):  # stage 8: a drawn cover band, checked
+        band = (page.layer or {}).get("cover_range")
+        if band and not _in_band(images_cover(sp), band):
+            raise ScanGenError(f"images_cover {images_cover(sp)} outside {band}")
+    if in_set_g3(recipe, preset, seed):  # set_g3-B: images_cover, invisible_on_image_share on set_g3's pages only
+        for sp in scans:
+            sp.truth["rule_inputs"]["images_cover"] = images_cover(sp)
+            on, n3 = sp.invisible
+            sp.truth["rule_inputs"]["invisible_on_image_share"] = q6(on / n3) if n3 else None
     for sp in scans:  # cross-page references, now that every id exists
         for g in sp.truth["paragraphs"]:
             g["line_ids"] = [ids[k] for k in g["line_keys"]]
@@ -4060,7 +4808,7 @@ def build_document(recipe: str, preset: str, seed: int, *, fonts: FontSet,
     sequences, missing = b.sequences()
     doc_id = f"syn_{recipe}_{preset}_s{seed}"
     pdf = build_pdf([PdfPage(sp.mediabox, sp.images, sp.content, sp.rotate, sp.cropbox, sp.uses_courier,
-                             type3=sp.type3) for sp in scans], title=f"SYNTHETIC scan {doc_id}")
+                             type3=sp.type3, type0=sp.type0) for sp in scans], title=f"SYNTHETIC scan {doc_id}")
     f = b.fields if b.cover_printed else None
     gt = {
         "schema": GT_SCHEMA, "synthetic": True, "label": LABEL,
@@ -4261,9 +5009,32 @@ G3_SEED0 = {"calibration": 5000, "test": 6000}
 G3_SEED_SPAN = 100
 #: (case, recipes, seeds per split): k = 4 for L5, 2 for L6 and for S17 (R1, the challenge-test page).
 #: An L6 base and its twins share a seed.
+#: Stage 8 (GC53; reviewer N91, N93-N96): calibration only, k per split (0 on the test split).
 G3_CASES = (("L5 (i)", ("S13f", "S13g"), 4), ("L5 (ii)", ("S13h",), 4), ("L5 (iii)", ("S13i", "S13j"), 4),
             ("L5 (iv)", ("S13k", "S13l"), 4), ("L6", ("S01", "S01r180", "S01r270", "S01crop"), 2),
-            ("R1", ("S17",), 2))
+            ("R1", ("S17",), 2),
+            ("GC53 (tiles)", ("S13m",), {"calibration": 6, "test": 0}),
+            ("GC53 (overlap)", ("S13n",), {"calibration": 4, "test": 0}),
+            ("GC53 (placed strips)", ("S13o",), {"calibration": 8, "test": 0}),
+            ("GC53 (outlined)", ("S13p",), {"calibration": 10, "test": 0}),
+            ("GC53 (offset)", ("S13q",), {"calibration": 4, "test": 0}),
+            ("N93 (background)", ("S13r",), {"calibration": 2, "test": 0}),
+            ("N94 (i) near R1", ("S13s",), {"calibration": 4, "test": 0}),
+            ("N95 (iv) near 0.25", ("S13t", "S13u"), {"calibration": 4, "test": 0}),
+            ("N91 (clip, mask)", ("S13v", "S13w", "S13x"), {"calibration": 3, "test": 0}),
+            ("N96 (Type0)", ("S13y", "S13z"), {"calibration": 3, "test": 0}))
+#: "fit": "apart" (N98): the route keys cannot tell the page from its opposite; its route is reported beside its
+#: reference and may be wrong, as FREEZE_S4 :132 has S13a'. "fit": "boundary" (N103): the page has a decidable
+#: reference that the coded rule must meet, so it counts in the route check, but it was drawn at a threshold's
+#: boundary and enters no fit. A key is a recipe (every row) or (recipe, seed); test_stage8_apart_rows_are_the_rule
+#: checks the apart rows against the built pages.
+G3_APART = {"S13r": "N98: a native outlined page whose exact mode-3 copy lies wholly on an image has a scan's "
+                    "route inputs; no route key separates them",
+            ("S13p", 5007): "N98: its figure lies under every outlined line, so its exact mode-3 copy lies wholly "
+                            "on an image, as on S13r"}
+G3_BOUNDARY = {"S13t": "N103: drawn at tau3 = 0.25's boundary (provisional, Olivier), it tests the code there and is "
+                       "not evidence for choosing tau3",
+               "S13u": "N103: as S13t, on the other side of tau3 = 0.25"}
 #: Seeds retired for a case family in one split, with the reason (N81, Olivier): L5's test seeds
 #: 6000-6003 were read in Coord's stage checks, so L5's test rows take 6004-6007. L6's and R1's test
 #: rows stay at 6000-6001.
@@ -4335,7 +5106,7 @@ def g3_set() -> dict:
         for case, recipes, k in G3_CASES:
             for recipe in recipes:
                 spec = SCAN_RECIPES[recipe]
-                for seed in g3_seeds(case, split, k):
+                for seed in g3_seeds(case, split, k[split] if isinstance(k, dict) else k):
                     clash = sorted(name for name, seeds in used.items() if seed in seeds)
                     if clash:
                         raise ScanGenError(f"set_g3: seed {seed} is in use ({'; '.join(clash)})")
@@ -4348,6 +5119,10 @@ def g3_set() -> dict:
                            "twin_of": spec.twin_of, "split": split, "case": case}
                     if recipe == "S17":
                         row["expected"] = s17_expected(seed)
+                    if recipe in G3_APART or (recipe, seed) in G3_APART:
+                        row["fit"] = "apart"
+                    elif recipe in G3_BOUNDARY:
+                        row["fit"] = "boundary"
                     docs.append(row)
     totals = {split: {"documents": sum(d["split"] == split for d in docs),
                       "pages": sum(d["pages"] for d in docs if d["split"] == split)} for split in SPLITS}
@@ -4359,11 +5134,22 @@ def g3_set() -> dict:
                             "S2's probe exists, the fit reads the calibration split, the test split is read "
                             "once, as for G2. L5's test rows sit at 6004-6007 (N81, Olivier): 6000-6003 were "
                             "read in Coord's stage checks. S17's rows carry its two expected outcomes, around "
-                            "S1's fix 1; they are claims, and this set does not run the perceive kernel."),
+                            "S1's fix 1; they are claims, and this set does not run the perceive kernel. Stage 8 "
+                            "(GC53; reviewer N91, N93-N96), calibration split only: S13m-S13z, the text-layer "
+                            "route's pages (scans in several images, outlined text with an exact mode-3 copy, "
+                            "shares near R1 and 0.25, images clipped or masked after the text, Type0 text). "
+                            "A row marked \"fit\": \"apart\" (N98) is reported beside its reference, may route "
+                            "wrong and is never used in a fit class: "
+                            + "; ".join(f"{k if isinstance(k, str) else f'{k[0]} seed {k[1]}'}: {v}"
+                                        for k, v in G3_APART.items())
+                            + ". A row marked \"fit\": \"boundary\" has a decidable reference that the coded rule "
+                            "must meet: it counts in the route check and enters no fit: "
+                            + "; ".join(f"{k}: {v}" for k, v in G3_BOUNDARY.items()) + "."),
             "seed_rule": (f"calibration {G3_SEED0['calibration']}-{G3_SEED0['calibration'] + G3_SEED_SPAN - 1}, "
                           f"test {G3_SEED0['test']}-{G3_SEED0['test'] + G3_SEED_SPAN - 1}; each recipe takes the "
                           "first k seeds of its split that are not retired for it (k = 4 for L5, 2 for L6 and "
-                          "R1); an L6 base and its twins share a seed; even seeds are English, odd seeds French. "
+                          "R1; stage 8: k per recipe on the calibration split, 0 on the test split); an L6 base "
+                          "and its twins share a seed; even seeds are English, odd seeds French. "
                           "Retired: " + "; ".join(f"{fam}'s {sp} split {_ranges(set(s))}: {why}"
                                                   for (fam, sp), (s, why) in G3_RETIRED.items())
                           + "; L6's and R1's test rows stay at 6000-6001. Never a seed in use: "

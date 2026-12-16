@@ -353,7 +353,7 @@ def test_overlay_counts_carry_every_reachable_total():
 
 A4_Q2 = [G.q2(G.A4_PT[0]), G.q2(G.A4_PT[1])]
 LETTER_Q2 = [612.0, 792.0]
-R2_FITTED = 0.5625712385228474  # S2's fitted max_image_cover threshold (contract.py, blob 9bbc585f)
+R2_G2 = 0.5625712385228474  # G2's R2, kept by GC54: S2's IMAGE_COVER_THRESHOLD (contract.py, blob c3c4d2d5 at 61e823c4)
 
 
 def _one_image(wp):
@@ -446,14 +446,14 @@ def test_s13h_routes_on_r1_with_a_drawn_cover(scan_doc, seed):
 
 def test_placed_scans_spread_over_both_mismatches_and_r2(scan_doc):
     """Both mismatch directions occur in each block of seeds, and S13h's cover falls on both
-    sides of S2's fitted R2 (S2's ruling: [0.2, 0.99], so that a test draw can)."""
+    sides of G2's fitted R2 (S2's ruling: [0.2, 0.99], so that a test draw can)."""
     pairs = {(tuple(p["size_design_pt"]), tuple(p["mediabox_pt"]))
              for s in L5_SEEDS[4:] for p in scan_doc("S13h", "office", s).gt["pages"]}
     assert pairs == {(tuple(A4_Q2), tuple(A4_Q2)), (tuple(A4_Q2), tuple(LETTER_Q2)), (tuple(LETTER_Q2), tuple(A4_Q2))}
     covers = [scan_doc("S13h", "office", s).gt["pages"][0]["rule_inputs"]["max_image_cover"] for s in L5_SEEDS]
-    assert min(covers) < R2_FITTED < max(covers)
+    assert min(covers) < R2_G2 < max(covers)
     for half in (L5_SEEDS[:4], L5_SEEDS[4:]):
-        assert any(scan_doc("S13h", "office", s).gt["pages"][0]["rule_inputs"]["max_image_cover"] < R2_FITTED for s in half)
+        assert any(scan_doc("S13h", "office", s).gt["pages"][0]["rule_inputs"]["max_image_cover"] < R2_G2 for s in half)
 
 
 @pytest.mark.parametrize("seed", L5_SEEDS)
@@ -1002,22 +1002,34 @@ def test_set_g3_is_what_the_builder_writes(g3_set):
     assert g3_set["label"] == G.LABEL and g3_set["author"].endswith("| Adservio | 2026-12-14")
 
 
-def test_set_g3_has_38_documents_and_56_pages_per_split(g3_set):
+STAGE8_K = {"S13m": 6, "S13n": 4, "S13o": 8, "S13p": 10, "S13q": 4, "S13r": 2, "S13s": 4, "S13t": 4, "S13u": 4,
+            "S13v": 3, "S13w": 3, "S13x": 3, "S13y": 3, "S13z": 3}  # README S4_images_cover §4, §8 (approved)
+
+
+def test_set_g3_has_99_and_38_documents_117_and_56_pages(g3_set):
     """Coord's ruling (2026-12-13): L5 S13f to S13l at k = 4 (28 one-page documents), L6 S01 and
-    its three twins at 2 seeds (8 documents of 3 pages), S17 at 2 seeds (2 documents of 2 pages)."""
+    its three twins at 2 seeds (8 documents of 3 pages), S17 at 2 seeds (2 documents of 2 pages),
+    per split. Stage 8 (GC53; reviewer N91, N93-N96): 61 one-page documents, calibration only."""
     assert G3_SET_RECIPES == set(G.G3_RECIPES) | {"S01"}
+    want_totals = {"calibration": (99, 117), "test": (38, 56)}
     for split in G.SPLITS:
         rows = _rows(g3_set, split)
-        assert (len(rows), sum(d["pages"] for d in rows)) == (38, 56)
-        assert g3_set["totals"][split] == {"documents": 38, "pages": 56}
+        assert (len(rows), sum(d["pages"] for d in rows)) == want_totals[split]
+        assert g3_set["totals"][split] == dict(zip(("documents", "pages"), want_totals[split]))
         for case, recipes, k in G.G3_CASES:
-            assert k == (4 if case.startswith("L5") else 2) == g3_set["k"][case]
+            assert g3_set["k"][case] == k
             for recipe in recipes:
+                kk = k[split] if isinstance(k, dict) else k
+                if recipe in STAGE8_K:
+                    assert kk == (STAGE8_K[recipe] if split == "calibration" else 0), recipe
+                else:
+                    assert kk == (4 if case.startswith("L5") else 2)
                 seeds = [d["seed"] for d in _rows(g3_set, split, recipe)]
                 want = 6004 if (case.startswith("L5") and split == "test") else G.G3_SEED0[split]
-                assert seeds == G.g3_seeds(case, split, k) == list(range(want, want + k)), (split, recipe)
-                assert {d["case"] for d in _rows(g3_set, split, recipe)} == {case}
+                assert seeds == G.g3_seeds(case, split, kk) == list(range(want, want + kk)), (split, recipe)
+                assert {d["case"] for d in _rows(g3_set, split, recipe)} <= {case}
         assert {d["language"] for d in rows} == {"en", "fr"}
+    assert set(STAGE8_K) == {r for case, rs, k in G.G3_CASES if isinstance(k, dict) for r in rs}
 
 
 def test_set_g3_rows_name_their_document(g3_set):
@@ -1121,10 +1133,11 @@ def test_s17_rows_carry_both_expected_outcomes(scan_doc, g3_set):
 def test_a_document_per_recipe_hashes_as_recorded(scan_doc, scan_fonts, g3_set, recipe):
     """expected_sha256.json holds a document's PDF and truth hashes per recipe, and the truth carries
     the split label and page count its row gives: L6's and R1's first test document, L5's first
-    calibration document (N81: the default run builds no L5 test row; SCAN_BASELINE=1 hashes them)."""
+    calibration document (N81: the default run builds no L5 test row; SCAN_BASELINE=1 hashes them); stage 8
+    recipes, their first calibration document (no test row)."""
     entry = _this_toolchain(scan_fonts)
-    l5 = recipe in {r for case, rs, _ in G.G3_CASES if case.startswith("L5") for r in rs}
-    d = _rows(g3_set, "calibration" if l5 else "test", recipe)[0]
+    cal = recipe in {r for case, rs, k in G.G3_CASES if case.startswith("L5") or isinstance(k, dict) for r in rs}
+    d = _rows(g3_set, "calibration" if cal else "test", recipe)[0]  # stage 8: calibration only
     doc = scan_doc(d["doc_id"])
     assert entry["documents"][d["doc_id"]] == {"pdf_sha256": doc.manifest["sha256"],
                                                "gt_sha256": doc.manifest["gt_sha256"]}

@@ -109,6 +109,7 @@ def test_g2_registry_declares_every_document_of_section_7():
     names |= {f"S13{c}" for c in ("a", "ap", "b", "bp", "c", "cp", "d", "e")}
     names |= {"S01r", "S05r", "S08r", "S09r", "S12r", "S01s", "S05s", "S08s", "S09s"}
     g3 = {"S13f", "S13g", "S13h", "S13i", "S13j", "S13k", "S13l", "S17", "S01r180", "S01r270", "S01crop"}  # set_g3, added stage by stage (S4 proposal, pinned v1.0.116)
+    g3 |= {f"S13{c}" for c in "mnopqrstuvwxyz"}  # stage 8 (GC53; reviewer N91, N93-N96)
     assert set(G.G3_RECIPES) == g3
     assert set(G.SCAN_RECIPES) == names | set(G.G4_CELLS) | g3  # plus the G4 stamp set's four recipes
     assert sum(G.SCAN_RECIPES[k].pages for k in names) == 125  # S15 has 13 pages (GC28)

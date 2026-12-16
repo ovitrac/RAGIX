@@ -181,7 +181,7 @@
         "file_page": {"type": "integer", "minimum": 1},
         "design_page": {"type": "integer", "minimum": 1},
         "landscape": {"type": "boolean"},
-        "scan_dpi": {"description": "The stored image's resolution; null on a page without an image (R17 b').",
+        "scan_dpi": {"description": "The stored image's resolution; null on a page without an image (R17 b'), and (set_g3-B) on a native page whose images are figures, not a page raster (S13p, S13v, S13w).",
                      "type": ["integer", "null"], "minimum": 1},
         "size_design_pt": {"$ref": "#/$defs/size"},
         "size_scan_pt": {"$ref": "#/$defs/size"},
@@ -204,10 +204,10 @@
         "text_chars": {"type": "integer", "minimum": 0},
         "storage": {"$ref": "#/$defs/storage"},
         "text_layer": {"$ref": "#/$defs/textLayer"},
-        "route_reference": {"description": "perceive iff the page is a scan whose layer is not faithful. Amendment set_g3-A extends it on case (iv) pages, fixed per recipe: perceive on S13k (a native page whose text is mostly undecodable), native on S13l.",
+        "route_reference": {"description": "perceive iff the page is a scan whose layer is not faithful. Amendment set_g3-A extends it on case (iv) pages, fixed per recipe: perceive on S13k (a native page whose text is mostly undecodable), native on S13l. Amendment set_g3-B (stage 8) fixes it per recipe on S13t (perceive) and S13u (native), as on S13k and S13l, and on the Type0 pages S13y (native: its codes read right) and S13z (perceive).",
                             "enum": ["native", "perceive"]},
         "rule_inputs": {
-          "description": "The route's inputs, exact from the numbers as written (P-S4.25). Amendment set_g3-A (S4's L5/L6 proposal, pinned at INTERFACES v1.0.116; v1.0.118), additive: covered_char_share is written on case (iii) pages only (S13i, S13j), and makes G1_S4_synthetic.md:844 ('rule_inputs gives the covered character share exactly') true there; undecodable_char_share is written on case (iv) pages only (S13k, S13l). No G2 or G4 truth changes.",
+          "description": "The route's inputs, exact from the numbers as written (P-S4.25). Amendment set_g3-A (S4's L5/L6 proposal, pinned at INTERFACES v1.0.116; v1.0.118), additive: covered_char_share is written on case (iii) pages only (S13i, S13j), and makes G1_S4_synthetic.md:844 ('rule_inputs gives the covered character share exactly') true there; undecodable_char_share is written on case (iv) pages only (S13k, S13l). No G2 or G4 truth changes. Amendment set_g3-B (stage 8, GC53; reviewer N91, N93-N96), additive, set_g3 pages only (scope B): images_cover and invisible_on_image_share on every set_g3 page; misread_char_share on Type0 pages (S13y, S13z); covered_char_share becomes clip- and mask-aware (values on S13i and S13j unchanged) and is also written on S13v, S13w and S13x; undecodable_char_share is also written on S13t, S13u, S13y and S13z. No G2 or G4 truth changes.",
           "type": "object",
           "additionalProperties": false,
           "required": ["mode3_char_share", "max_image_cover", "layer_occluded"],
@@ -215,10 +215,16 @@
             "mode3_char_share": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
             "max_image_cover": {"type": "number", "minimum": 0, "maximum": 1},
             "layer_occluded": {"type": "boolean"},
-            "covered_char_share": {"description": "Characters whose box (the line's Courier box cut into equal advances) lies wholly inside an image placement drawn after the text, over characters shown; q6. Null when no character is shown.",
+            "covered_char_share": {"description": "Characters whose box (the line's Courier box cut into equal advances) lies wholly inside the region an opaque image drawn after the text paints, over characters shown; q6. Null when no character is shown. Set_g3-B: the painted region is the placement within its clip rectangle (re W n before Do), and an image with a soft mask covers nothing.",
                                    "type": ["number", "null"], "minimum": 0, "maximum": 1},
-            "undecodable_char_share": {"description": "Character codes shown in a font that maps them to no Unicode value (no /ToUnicode, and a glyph name outside the Adobe Glyph List), over codes shown; q6. S2's chars_unmapped / chars_shown, as pypdf 6.17.0's _cmap.get_encoding reads the font.",
-                                       "type": "number", "minimum": 0, "maximum": 1}
+            "undecodable_char_share": {"description": "Character codes shown in a font that maps them to no Unicode value (no /ToUnicode, and a glyph name outside the Adobe Glyph List), over codes shown; q6. S2's chars_unmapped / chars_shown, as pypdf 6.17.0's _cmap.get_encoding reads the font. Set_g3-B: every code shown in a Type0 font without a usable /ToUnicode counts (S13y, S13z).",
+                                       "type": "number", "minimum": 0, "maximum": 1},
+            "images_cover": {"description": "Set_g3-B (R-1, ruled): the area of the union of the page's image placements, each the axis-aligned box of the unit square under its cm as written (Do and inline images), clipped to F = CropBox ∩ MediaBox, over the area of F; overlaps count once; clip paths and soft masks are not read; 0.0 with no image; q6, never above 1. Compare with tolerance 1e-6.",
+                             "type": "number", "minimum": 0, "maximum": 1},
+            "invisible_on_image_share": {"description": "Set_g3-B (ruled): mode-3 codes whose box (the line's Courier box cut into equal advances) lies wholly inside the union of the image placements of images_cover (clips and masks not read, any drawing order), over mode-3 codes; q6. Null when the page shows no mode-3 code. S2's chars_invisible_on_image / chars_invisible.",
+                                         "type": ["number", "null"], "minimum": 0, "maximum": 1},
+            "misread_char_share": {"description": "Set_g3-B (N96), Type0 pages only: codes whose decoded value differs from the character drawn, over codes shown; q6. Decoded: the usable /ToUnicode value, else, for Identity-H or Identity-V, the code read as UTF-16BE. Defined from the generator; a test checks it against pypdf 6.17.0's extract_text.",
+                                   "type": "number", "minimum": 0, "maximum": 1}
           }
         },
         "affine_design_to_scan": {"$ref": "#/$defs/affine"},
@@ -259,7 +265,10 @@
          "properties": {"step": {"const": "encoding"}, "format": {"enum": ["jpeg", "flate"]},
                         "quality": {"type": "integer", "minimum": 1, "maximum": 100},
                         "bits": {"enum": [1, 8]},
-                        "tiles": {"type": "integer", "minimum": 2}}},
+                        "tiles": {"type": "integer", "minimum": 2},
+                        "pieces": {"description": "Set_g3-B (GC53): the stored raster's pieces, [x0, y0, x1, y1] in px (top-left origin, x1 and y1 exclusive), in drawing order; each piece is its own image. S13b keeps tiles.",
+                                   "type": "array", "minItems": 2,
+                                   "items": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "integer", "minimum": 0}}}}},
         {"type": "object", "additionalProperties": false, "required": ["step", "storage", "turn"],
          "properties": {"step": {"const": "storage"}, "storage": {"enum": ["rot90key", "sideways90", "rot180key", "rot270key"]},
                         "turn": {"enum": [90, 180, 270]}}}
@@ -565,7 +574,9 @@
               }
             },
             "injected_errors": {"type": "array", "items": {"$ref": "#/$defs/injectedError"}},
-            "layer_cer_design": {"type": "number", "minimum": 0}
+            "layer_cer_design": {"type": "number", "minimum": 0},
+            "outlined_lines": {"description": "Set_g3-B (S13p, S13r): the true lines drawn as filled paths (no character code), whose exact mode-3 copy is the layer's text.",
+                               "type": "array", "items": {"$ref": "#/$defs/lineId"}}
           }
         }
       ]
