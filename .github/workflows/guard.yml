@@ -102,7 +102,9 @@ jobs:
   # skips most of itself would still be green, so both are checked first. The tests that need
   # the Docling environment and its model weights skip here; they run where those are installed.
   perception:
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: the font pins are those of 24.04's fonts-dejavu 2.37-8, and 26.04
+    # ships a rebuild (2.37-8build1) with other bytes.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
