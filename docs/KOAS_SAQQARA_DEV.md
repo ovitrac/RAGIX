@@ -1134,7 +1134,10 @@ tracked file on each push and pull request; on a pull request it also scans ever
 commit message with `tools/check_forbidden.py --history`. It installs `.[saqqara,mcp,dev,regions]` on
 Python 3.12 (no `pymupdf`, so the opt-in reader's tests skip), runs `tests/saqqara`, the region data
 gates `tests/harvest/test_region_boundaries.py` and `tests/harvest/test_renderable_regions.py`, then
-`tests/tender`, and runs `examples/saqqara/run_demo.sh`.
+`tests/tender`, and runs `examples/saqqara/run_demo.sh`. A second job runs `tests/perceive`, after
+installing the pinned DejaVu fonts and Tesseract (`eng`, `fra`, `osd`) and checking that both are
+there, since those tests skip without them; the tests that need the Docling environment and its
+weights skip in CI.
 
 ### 10.3 The baseline at `3cb2ad6`
 

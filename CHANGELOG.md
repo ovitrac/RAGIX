@@ -6,6 +6,14 @@ All notable changes to the **RAGIX** project will be documented here.
 
 ---
 
+## Unreleased — CI: the perception tests run on every push
+
+- CI (`guard`) has a second job, `perception`, which runs `tests/perceive` with the pinned DejaVu
+  fonts and Tesseract installed, and fails if either is missing rather than skipping the tests that
+  need them. The tests of the Docling environment still skip there (no model weights in CI).
+
+---
+
 ## Unreleased — saqqara: PDF runs placed under every pypdf from 6.16.2; floor and CI at both ends
 
 - The default PDF reader placed a run assembled from several strings at its second string under
